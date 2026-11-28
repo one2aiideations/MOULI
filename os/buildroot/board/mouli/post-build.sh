@@ -2,6 +2,7 @@
 # Buildroot post-build: install the Rust moulid as init and add the model, if one was provided.
 #   MOULID_BIN   static moulid binary built by os/build.sh (required)
 #   MOULI_MODEL  optional GGUF to bake into the image
+#   MOULI_RELEASE_VERSION  optional release number, recorded in /etc/mouli-version
 set -eu
 TARGET_DIR="$1"
 if [ -z "${MOULID_BIN:-}" ] || [ ! -x "${MOULID_BIN}" ]; then
@@ -30,6 +31,7 @@ fi
 install -D -m 0755 "${MOULID_BIN}" "${TARGET_DIR}/sbin/moulid"
 ln -sf sbin/moulid "${TARGET_DIR}/init"          # initramfs: the kernel runs /init as PID 1
 ln -sf moulid "${TARGET_DIR}/sbin/init"
+"$(dirname "$0")/../../../tools/write-version.sh" "${TARGET_DIR}" "${MOULI_RELEASE_VERSION:-}"
 mkdir -p "${TARGET_DIR}/mouli/models" "${TARGET_DIR}/var/log"
 if [ -n "${MOULI_MODEL:-}" ] && [ -f "${MOULI_MODEL}" ]; then
     cp "${MOULI_MODEL}" "${TARGET_DIR}/mouli/models/"

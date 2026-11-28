@@ -195,5 +195,32 @@ class MakeRelease(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.out, "MOULI-Mail-Release-v1.0/01-ISO/MOULI-Mail.iso")))
 
 
+class WriteVersionTest(unittest.TestCase):
+    SCRIPT = os.path.join(HERE, "..", "tools", "write-version.sh")
+
+    def run_it(self, *args):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        r = subprocess.run([self.SCRIPT, d, *args], capture_output=True, text=True)
+        f = os.path.join(d, "etc", "mouli-version")
+        return r.returncode, (read(f) if os.path.exists(f) else None)
+
+    def test_two_parts_get_a_patch(self):
+        self.assertEqual(self.run_it("1.7"), (0, "1.7.0\n"))
+
+    def test_three_parts_are_kept(self):
+        self.assertEqual(self.run_it("1.7.2"), (0, "1.7.2\n"))
+
+    def test_nothing_given_writes_nothing(self):
+        self.assertEqual(self.run_it(), (0, None))
+        self.assertEqual(self.run_it(""), (0, None))
+
+    def test_bad_versions_fail_and_write_nothing(self):
+        for bad in ["1.7-rc1", "v1.7", "1", "1.2.3.4", "1..2", ".1.2", "1.2.", "1.7\n9"]:
+            code, text = self.run_it(bad)
+            self.assertNotEqual(code, 0, bad)
+            self.assertIsNone(text, bad)
+
+
 if __name__ == "__main__":
     unittest.main()
