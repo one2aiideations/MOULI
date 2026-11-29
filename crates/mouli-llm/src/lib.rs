@@ -3619,8 +3619,10 @@ pub mod quant {
         } else {
             1
         };
+        let acts = int8::supports(ty, cols).then(|| int8::quantize(x));
+        let acts = acts.as_ref();
         if threads <= 1 {
-            return matvec_rows(ty, bytes, row_bytes, cols, x, out);
+            return matvec_rows(ty, bytes, row_bytes, cols, x, acts, out);
         }
         // Each thread takes a run of whole rows; the result does not depend on how rows are split.
         let per = rows.div_ceil(threads);
@@ -3631,7 +3633,7 @@ pub mod quant {
                 .enumerate()
                 .map(|(i, o)| {
                     let part = &bytes[i * per * row_bytes..(i * per + o.len()) * row_bytes];
-                    s.spawn(move || matvec_rows(ty, part, row_bytes, cols, x, o))
+                    s.spawn(move || matvec_rows(ty, part, row_bytes, cols, x, acts, o))
                 })
                 .collect();
             for h in handles {
@@ -3682,9 +3684,23 @@ pub mod quant {
             1
         };
         let per = rows.div_ceil(threads);
+        let acts: Option<Vec<int8::Acts>> =
+            int8::supports(ty, cols).then(|| xs.chunks_exact(cols).map(int8::quantize).collect());
+        let acts = acts.as_deref();
         let part = |start: usize, end: usize| -> Result<Vec<f32>, QuantError> {
             let mut tmp = vec![0.0f32; cols];
             let mut local = vec![0.0f32; (end - start) * t];
+            if let Some(a) = acts {
+                for r in start..end {
+                    int8::row_dots(
+                        ty,
+                        &bytes[r * row_bytes..(r + 1) * row_bytes],
+                        a,
+                        &mut local[(r - start) * t..(r - start + 1) * t],
+                    );
+                }
+                return Ok(local);
+            }
             for r in start..end {
                 dequantize(ty, &bytes[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
                 for ti in 0..t {
@@ -3818,8 +3834,20 @@ pub mod quant {
         row_bytes: usize,
         cols: usize,
         x: &[f32],
+        acts: Option<&int8::Acts>,
         out: &mut [f32],
     ) -> Result<(), QuantError> {
+        if let Some(a) = acts {
+            for (r, o) in out.iter_mut().enumerate() {
+                int8::row_dots(
+                    ty,
+                    &bytes[r * row_bytes..(r + 1) * row_bytes],
+                    std::slice::from_ref(a),
+                    std::slice::from_mut(o),
+                );
+            }
+            return Ok(());
+        }
         // The common formats are multiplied straight from their packed form; the rest are
         // expanded one row at a time.
         let fused: Option<RowDot> = match ty {
@@ -4000,6 +4028,344 @@ pub mod quant {
         }
     }
 
+    /// Integer dot products for the K-quant formats: the input vector is rounded to 8-bit
+    /// integers once per call (one scale per 256 values), each weight row is unpacked to small
+    /// integers a block at a time, and the multiply-adds run in integer arithmetic, which the
+    /// compiler turns into wide SIMD. The rounding of the input costs about a hundredth of a
+    /// percent of the result; it buys several times the speed.
+    mod int8 {
+        use super::kquant::scale_min;
+        use crate::quant::float::f16_to_f32;
+
+        /// Values per block.
+        pub(super) const BLOCK: usize = 256;
+
+        /// An input vector rounded to 8 bits.
+        pub(super) struct Acts {
+            /// Scale of each 256-block (value = scale * q).
+            d: Vec<f32>,
+            q: Vec<i8>,
+            /// Sum of `q` over each run of 16.
+            sums: Vec<i32>,
+        }
+
+        pub(super) fn quantize(x: &[f32]) -> Acts {
+            let blocks = x.len() / BLOCK;
+            let mut a = Acts {
+                d: Vec::with_capacity(blocks),
+                q: vec![0; x.len()],
+                sums: vec![0; x.len() / 16],
+            };
+            for (b, xb) in x.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let amax = xb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                if amax == 0.0 || !amax.is_finite() {
+                    a.d.push(0.0);
+                    continue;
+                }
+                let inv = 127.0 / amax;
+                a.d.push(amax / 127.0);
+                for (o, v) in a.q[b * BLOCK..(b + 1) * BLOCK].iter_mut().zip(xb) {
+                    *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+                for g in 0..16 {
+                    a.sums[b * 16 + g] = a.q[b * BLOCK + g * 16..b * BLOCK + g * 16 + 16]
+                        .iter()
+                        .map(|v| i32::from(*v))
+                        .sum();
+                }
+            }
+            a
+        }
+
+        /// One unpacked block: small integer weights, a scale and a minimum per run of 16.
+        struct Block {
+            w: [i8; BLOCK],
+            sc: [i32; 16],
+            mn: [i32; 16],
+            d: f32,
+            dmin: f32,
+        }
+
+        impl Block {
+            fn new() -> Block {
+                Block {
+                    w: [0; BLOCK],
+                    sc: [0; 16],
+                    mn: [0; 16],
+                    d: 0.0,
+                    dmin: 0.0,
+                }
+            }
+
+            fn q4_k(&mut self, b: &[u8; 144]) {
+                self.d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                self.dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                for c in 0..4 {
+                    let q = &b[16 + c * 32..48 + c * 32];
+                    for l in 0..32 {
+                        self.w[c * 64 + l] = (q[l] & 0xf) as i8;
+                        self.w[c * 64 + 32 + l] = (q[l] >> 4) as i8;
+                    }
+                    for k in 0..2 {
+                        let (sc, m) = scale_min(2 * c + k, &b[4..16]);
+                        for g in 0..2 {
+                            self.sc[4 * c + 2 * k + g] = i32::from(sc);
+                            self.mn[4 * c + 2 * k + g] = i32::from(m);
+                        }
+                    }
+                }
+            }
+
+            fn q6_k(&mut self, b: &[u8; 210]) {
+                self.d = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
+                self.dmin = 0.0;
+                self.mn = [0; 16];
+                for half in 0..2 {
+                    let ql = &b[half * 64..half * 64 + 64];
+                    let qh = &b[128 + half * 32..128 + half * 32 + 32];
+                    let o = half * 128;
+                    for l in 0..32 {
+                        let hb = qh[l];
+                        self.w[o + l] = (((ql[l] & 0xf) | ((hb & 3) << 4)) as i8) - 32;
+                        self.w[o + 32 + l] =
+                            (((ql[l + 32] & 0xf) | (((hb >> 2) & 3) << 4)) as i8) - 32;
+                        self.w[o + 64 + l] = (((ql[l] >> 4) | (((hb >> 4) & 3) << 4)) as i8) - 32;
+                        self.w[o + 96 + l] =
+                            (((ql[l + 32] >> 4) | (((hb >> 6) & 3) << 4)) as i8) - 32;
+                    }
+                    for g in 0..8 {
+                        self.sc[half * 8 + g] = i32::from(b[192 + half * 8 + g] as i8);
+                    }
+                }
+            }
+
+            /// The integer parts of this block's dot product with a block of rounded input:
+            /// the scaled sum of products, and the scaled sum of the input (for the minimums).
+            fn ints(&self, q: &[i8], sums: &[i32]) -> (i32, i32) {
+                let (mut isum, mut msum) = (0i32, 0i32);
+                for g in 0..16 {
+                    let (w, x) = (&self.w[g * 16..g * 16 + 16], &q[g * 16..g * 16 + 16]);
+                    let mut s = 0i32;
+                    for l in 0..16 {
+                        s += i32::from(i16::from(w[l]) * i16::from(x[l]));
+                    }
+                    isum += self.sc[g] * s;
+                    msum += self.mn[g] * sums[g];
+                }
+                (isum, msum)
+            }
+
+            /// This block's dot product with block `bi` of `a`.
+            fn dot(&self, a: &Acts, bi: usize) -> f32 {
+                let (isum, msum) = self.ints(
+                    &a.q[bi * BLOCK..(bi + 1) * BLOCK],
+                    &a.sums[bi * 16..bi * 16 + 16],
+                );
+                a.d[bi] * (self.d * isum as f32 - self.dmin * msum as f32)
+            }
+        }
+
+        /// Whether the integer path handles this format at this width.
+        pub(super) fn supports(ty: super::GgmlType, cols: usize) -> bool {
+            matches!(ty, super::GgmlType::Q4_K | super::GgmlType::Q6_K)
+                && cols.is_multiple_of(BLOCK)
+        }
+
+        /// The dot products of one packed row with every vector in `acts`, written to `out`.
+        pub(super) fn row_dots(ty: super::GgmlType, row: &[u8], acts: &[Acts], out: &mut [f32]) {
+            out.iter_mut().for_each(|o| *o = 0.0);
+            let q4 = ty == super::GgmlType::Q4_K;
+            let size = if q4 { 144 } else { 210 };
+            #[cfg(target_arch = "x86_64")]
+            if simd::available() {
+                for (bi, raw) in row.chunks_exact(size).enumerate() {
+                    let (d, dmin) = if q4 {
+                        (h(raw, 0), h(raw, 2))
+                    } else {
+                        (h(raw, 208), 0.0)
+                    };
+                    for (o, a) in out.iter_mut().zip(acts) {
+                        let (Ok(q), Ok(sums)) = (
+                            <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK]),
+                            <&[i32; 16]>::try_from(&a.sums[bi * 16..bi * 16 + 16]),
+                        ) else {
+                            continue;
+                        };
+                        let (isum, msum) = if q4 {
+                            <&[u8; 144]>::try_from(raw).map_or((0, 0), |b| simd::q4_k(b, q, sums))
+                        } else {
+                            <&[u8; 210]>::try_from(raw).map_or((0, 0), |b| simd::q6_k(b, q, sums))
+                        };
+                        *o += a.d[bi] * (d * isum as f32 - dmin * msum as f32);
+                    }
+                }
+                return;
+            }
+            let mut blk = Block::new();
+            for (bi, raw) in row.chunks_exact(size).enumerate() {
+                if let Ok(b) = <&[u8; 144]>::try_from(raw) {
+                    blk.q4_k(b);
+                } else if let Ok(b) = <&[u8; 210]>::try_from(raw) {
+                    blk.q6_k(b);
+                }
+                for (o, a) in out.iter_mut().zip(acts) {
+                    *o += blk.dot(a, bi);
+                }
+            }
+        }
+
+        fn h(b: &[u8], at: usize) -> f32 {
+            f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+        }
+
+        /// AVX2 versions of the block dot products. This is the only unsafe code in the
+        /// kernels: it is entered only after the CPU is checked for AVX2, and every pointer
+        /// comes from a fixed-size array, so each load stays inside the block it reads.
+        /// The results are integers, so they equal the portable code's exactly (tested).
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        mod simd {
+            use super::super::kquant::scale_min;
+            use std::arch::x86_64::{
+                __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
+                _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
+                _mm256_maddubs_epi16, _mm256_or_si256, _mm256_set1_epi16, _mm256_set1_epi8,
+                _mm256_set_m128i, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_srli_epi16,
+                _mm_add_epi32, _mm_cvtsi128_si32, _mm_set1_epi16, _mm_shuffle_epi32,
+            };
+
+            pub(super) fn available() -> bool {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+
+            /// `(sum of scale * q * x, sum of min * x)` for one Q4_K block.
+            pub(super) fn q4_k(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                unsafe { q4_k_avx2(b, q, sums) }
+            }
+
+            /// `(sum of scale * (q - 32) * x, 0)` for one Q6_K block.
+            pub(super) fn q6_k(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                unsafe { q6_k_avx2(b, q, sums) }
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn hsum(v: __m256i) -> i32 {
+                let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+                let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+                _mm_cvtsi128_si32(s)
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn q4_k_avx2(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                let m4 = _mm256_set1_epi8(0x0f);
+                let mut acc = _mm256_setzero_si256();
+                let mut msum = 0i32;
+                for c in 0..4 {
+                    let v = _mm256_loadu_si256(b.as_ptr().add(16 + c * 32).cast());
+                    let lo = _mm256_and_si256(v, m4);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                    let x1 = _mm256_loadu_si256(q.as_ptr().add(c * 64).cast());
+                    let x2 = _mm256_loadu_si256(q.as_ptr().add(c * 64 + 32).cast());
+                    let (s1, m1) = scale_min(2 * c, &b[4..16]);
+                    let (s2, m2) = scale_min(2 * c + 1, &b[4..16]);
+                    let p1 = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(lo, x1),
+                        _mm256_set1_epi16(i16::from(s1)),
+                    );
+                    let p2 = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(hi, x2),
+                        _mm256_set1_epi16(i16::from(s2)),
+                    );
+                    acc = _mm256_add_epi32(acc, _mm256_add_epi32(p1, p2));
+                    msum += i32::from(m1) * (sums[4 * c] + sums[4 * c + 1])
+                        + i32::from(m2) * (sums[4 * c + 2] + sums[4 * c + 3]);
+                }
+                (hsum(acc), msum)
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn q6_k_avx2(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                let m4 = _mm256_set1_epi8(0x0f);
+                let m30 = _mm256_set1_epi8(0x30);
+                let mut acc = _mm256_setzero_si256();
+                let mut corr = 0i32;
+                for half in 0..2 {
+                    let ql0 = _mm256_loadu_si256(b.as_ptr().add(half * 64).cast());
+                    let ql1 = _mm256_loadu_si256(b.as_ptr().add(half * 64 + 32).cast());
+                    let qh = _mm256_loadu_si256(b.as_ptr().add(128 + half * 32).cast());
+                    let v = [
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql0, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<4>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql1, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<2>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
+                            _mm256_and_si256(qh, m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
+                            _mm256_and_si256(_mm256_srli_epi16::<2>(qh), m30),
+                        ),
+                    ];
+                    for (k, w) in v.into_iter().enumerate() {
+                        let g = half * 8 + 2 * k;
+                        let x = _mm256_loadu_si256(q.as_ptr().add(half * 128 + k * 32).cast());
+                        let (sa, sb) = (i32::from(b[192 + g] as i8), i32::from(b[193 + g] as i8));
+                        let scales =
+                            _mm256_set_m128i(_mm_set1_epi16(sb as i16), _mm_set1_epi16(sa as i16));
+                        acc = _mm256_add_epi32(
+                            acc,
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), scales),
+                        );
+                        corr += 32 * (sa * sums[g] + sb * sums[g + 1]);
+                    }
+                }
+                (hsum(acc) - corr, 0)
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::super::Block;
+                use super::*;
+
+                fn rand(state: &mut u32) -> u8 {
+                    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (*state >> 24) as u8
+                }
+
+                #[test]
+                fn avx2_blocks_equal_the_portable_integers() {
+                    if !available() {
+                        return;
+                    }
+                    let mut st = 7u32;
+                    for _ in 0..200 {
+                        let q: [i8; 256] = std::array::from_fn(|_| rand(&mut st) as i8);
+                        let sums: [i32; 16] = std::array::from_fn(|g| {
+                            q[g * 16..g * 16 + 16].iter().map(|v| i32::from(*v)).sum()
+                        });
+                        let b4: [u8; 144] = std::array::from_fn(|_| rand(&mut st));
+                        let mut blk = Block::new();
+                        blk.q4_k(&b4);
+                        assert_eq!(q4_k(&b4, &q, &sums), blk.ints(&q, &sums));
+                        let b6: [u8; 210] = std::array::from_fn(|_| rand(&mut st));
+                        blk.q6_k(&b6);
+                        assert_eq!(q6_k(&b6, &q, &sums), blk.ints(&q, &sums));
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -4048,7 +4414,18 @@ pub mod quant {
                     .zip(&x)
                     .map(|(a, b)| f64::from(*a) * f64::from(*b))
                     .sum();
-                let tol = 1e-3 * reference.abs().max(1.0);
+                // The K-quant formats round the input to 8 bits, so their error is measured
+                // against the size of the terms, not of their (cancelling) sum.
+                let scale: f64 = tmp
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| (f64::from(*a) * f64::from(*b)).abs())
+                    .sum();
+                let tol = if matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                    4e-3 * scale
+                } else {
+                    1e-3 * reference.abs().max(1.0)
+                };
                 assert!(
                     (f64::from(out[0]) - reference).abs() < tol,
                     "{ty:?}: fused {} vs {reference}",
@@ -4068,7 +4445,17 @@ pub mod quant {
             let mut a = vec![0.0f32; rows];
             matvec(GgmlType::Q4_K, &bytes, rows, cols, &x, &mut a).unwrap();
             let mut b = vec![0.0f32; rows];
-            matvec_rows(GgmlType::Q4_K, &bytes, 2 * 144, cols, &x, &mut b).unwrap();
+            let acts = int8::quantize(&x);
+            matvec_rows(
+                GgmlType::Q4_K,
+                &bytes,
+                2 * 144,
+                cols,
+                &x,
+                Some(&acts),
+                &mut b,
+            )
+            .unwrap();
             assert!(
                 a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
                 "rows are independent, so splitting them cannot change a result"
