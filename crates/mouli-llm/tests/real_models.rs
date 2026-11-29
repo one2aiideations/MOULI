@@ -197,3 +197,67 @@ fn token_ids_equal_llamacpp_including_indic_scripts() {
     }
     eprintln!("token ids against llama.cpp checked on {ran} real model(s)");
 }
+
+/// What llama.cpp (b12628, `llama-server` with `n_probs`) gives as the top next-token
+/// probabilities after a prompt: (model file, prompt, [(token id, probability)]).
+type TopCase = (&'static str, &'static str, &'static [(u32, f64)]);
+
+const LLAMACPP_TOP: [TopCase; 3] = [
+    (
+        "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "The capital of France is",
+        &[(12095, 0.3381), (264, 0.0535), (7407, 0.0505), (1304, 0.0467)],
+    ),
+    (
+        "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "The capital of France is",
+        &[(12366, 0.6230), (264, 0.0645), (539, 0.0440), (1131, 0.0259)],
+    ),
+    (
+        "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "भारत की राजधानी",
+        &[(117569, 0.3339), (100282, 0.0951), (100291, 0.0862), (48909, 0.0660)],
+    ),
+];
+
+/// The two engines round differently (llama.cpp also rounds its activations to 8 bits), so exact
+/// equality of generated text is the wrong test. The right one: same most likely token, same four
+/// most likely tokens, probabilities within 0.03.
+#[test]
+fn next_token_distribution_agrees_with_llamacpp() {
+    let Some(dir) = std::env::var_os("MOULI_TEST_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MOULI_TEST_MODEL_DIR");
+        return;
+    };
+    let mut ran = 0;
+    for (file, prompt, want) in LLAMACPP_TOP {
+        let path = dir.join(file);
+        if !path.exists() {
+            eprintln!("skipped {file}");
+            continue;
+        }
+        let (_, tok) = load(file).expect("tokenizer");
+        let model = mouli_llm::Model::open(&path).expect("model");
+        let ids = tok.encode_default(prompt);
+        let mut session = mouli_llm::Session::new(&model, ids.len() + 2).expect("session");
+        let logits = session.prefill(&ids).expect("prefill").to_vec();
+        let max = logits.iter().copied().fold(f32::MIN, f32::max);
+        let sum: f64 = logits.iter().map(|l| f64::from(l - max).exp()).sum();
+        let prob = |i: usize| f64::from(logits[i] - max).exp() / sum;
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+        let ours: Vec<u32> = order.iter().take(want.len()).map(|i| *i as u32).collect();
+        assert_eq!(ours[0], want[0].0, "{file} {prompt:?}: most likely token");
+        let mut a = ours.clone();
+        let mut b: Vec<u32> = want.iter().map(|w| w.0).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "{file} {prompt:?}: the four most likely tokens");
+        for (id, p) in want {
+            let q = prob(*id as usize);
+            assert!((q - p).abs() < 0.03, "{file} {prompt:?}: token {id}: ours {q:.4} vs {p:.4}");
+        }
+        ran += 1;
+    }
+    eprintln!("next-token distribution checked against llama.cpp on {ran} case(s)");
+}
