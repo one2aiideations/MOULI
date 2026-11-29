@@ -4756,7 +4756,7 @@ pub mod tokenizer {
     //!   (`tokenizer.ggml.pre`, e.g. llama-3 or qwen2 families) will split some inputs differently,
     //!   so token ids can differ from the reference tokenizer for those models. The key is exposed
     //!   as [`Tokenizer::pre_tokenizer_name`] so callers can detect that case.
-    //! * Unicode classes use Rust's `char::is_alphabetic` / `is_numeric`, not full `\p{L}` / `\p{N}`.
+    //! * Letters are `is_alphabetic` minus combining marks (own table, Unicode 16) and letter-numbers, which is `\p{L}`; numbers use `is_numeric`.
     //! * No comparison against a reference tokenizer on real models has been done yet.
 
     mod api {
@@ -5364,8 +5364,8 @@ pub mod tokenizer {
                 }
                 let c2 = chars[j].1;
                 let mut k = j;
-                if c2.is_alphabetic() {
-                    while k < n && chars[k].1.is_alphabetic() {
+                if is_letter(c2) {
+                    while k < n && is_letter(chars[k].1) {
                         k += 1;
                     }
                 } else if c2.is_numeric() {
@@ -5375,7 +5375,7 @@ pub mod tokenizer {
                 } else if !c2.is_whitespace() {
                     while k < n
                         && !chars[k].1.is_whitespace()
-                        && !chars[k].1.is_alphabetic()
+                        && !is_letter(chars[k].1)
                         && !chars[k].1.is_numeric()
                     {
                         k += 1;
@@ -5393,6 +5393,212 @@ pub mod tokenizer {
                 i = k;
             }
             out
+        }
+
+        /// Which word-splitting pattern a BPE vocabulary was trained with (`tokenizer.ggml.pre`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Split {
+            /// The GPT-2 pattern (also the fallback for unknown names).
+            Gpt2,
+            /// Qwen2 and Qwen3: `[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|...`.
+            Modern { max_digits: usize },
+        }
+
+        impl Split {
+            pub(crate) fn for_name(name: Option<&str>) -> Split {
+                match name {
+                    Some("qwen2") | Some("qwen35") | Some("stablelm2") => Split::Modern { max_digits: 1 },
+                    Some("llama-bpe") | Some("llama3") | Some("smaug-bpe") | Some("dbrx") => {
+                        Split::Modern { max_digits: 3 }
+                    }
+                    _ => Split::Gpt2,
+                }
+            }
+        }
+
+        /// Split text the way the model's regular expression does (hand-written, no regex engine):
+        /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,D}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+        /// with `D` = `max_digits` (1 for Qwen, 3 for Llama 3). Each alternative is tried in order.
+        pub(crate) fn pre_tokenize_modern(text: &str, max_digits: usize) -> Vec<&str> {
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            let n = chars.len();
+            let end_of = |i: usize| if i < n { chars[i].0 } else { text.len() };
+            let is_nl = |c: char| c == '\r' || c == '\n';
+            let other = |c: char| !c.is_whitespace() && !is_letter(c) && !c.is_numeric();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let c = chars[i].1;
+                let mut k = i;
+                // 1. contractions, any case
+                if c == '\'' && i + 1 < n {
+                    let l = |d: usize| {
+                        chars
+                            .get(i + d)
+                            .map(|(_, c)| c.to_ascii_lowercase())
+                            .unwrap_or('\0')
+                    };
+                    if matches!(
+                        (l(1), l(2)),
+                        ('r', 'e') | ('v', 'e') | ('l', 'l')
+                    ) {
+                        k = i + 3;
+                    } else if matches!(l(1), 's' | 't' | 'm' | 'd') {
+                        k = i + 2;
+                    }
+                }
+                // 2. one optional non-letter, then letters
+                if k == i {
+                    let first_letter = if is_letter(c) {
+                        Some(i)
+                    } else if !is_nl(c) && !c.is_numeric() && i + 1 < n && is_letter(chars[i + 1].1) {
+                        Some(i + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(f) = first_letter {
+                        k = f;
+                        while k < n && is_letter(chars[k].1) {
+                            k += 1;
+                        }
+                    }
+                }
+                // 3. digits
+                if k == i && c.is_numeric() {
+                    k = i;
+                    while k < n && k - i < max_digits && chars[k].1.is_numeric() {
+                        k += 1;
+                    }
+                }
+                // 4. optional space, then other characters, then newlines
+                if k == i {
+                    let j = if c == ' ' { i + 1 } else { i };
+                    if j < n && other(chars[j].1) {
+                        k = j;
+                        while k < n && other(chars[k].1) {
+                            k += 1;
+                        }
+                        while k < n && is_nl(chars[k].1) {
+                            k += 1;
+                        }
+                    }
+                }
+                if k == i && c.is_whitespace() {
+                    let mut e = i;
+                    while e < n && chars[e].1.is_whitespace() {
+                        e += 1;
+                    }
+                    if let Some(last) = (i..e).rev().find(|&x| is_nl(chars[x].1)) {
+                        // 5. whitespace up to the last newline
+                        k = last + 1;
+                    } else if e < n && e - i >= 2 {
+                        // 6. whitespace, leaving the last one for the next word
+                        k = e - 1;
+                    } else {
+                        // 7. all of the whitespace
+                        k = e;
+                    }
+                }
+                if k == i {
+                    k = i + 1;
+                }
+                out.push(&text[chars[i].0..end_of(k)]);
+                i = k;
+            }
+            out
+        }
+
+        /// Unicode general categories Mn, Mc and Me (Unicode 16): combining marks, which
+        /// `\p{L}` excludes. Rust's `is_alphabetic` counts many of them (Indic vowel signs), so
+        /// the pre-tokenizer cannot use it for `\p{L}`.
+        const MARKS: &[(u32, u32)] = &[
+            (0x300, 0x36F), (0x483, 0x489), (0x591, 0x5BD), (0x5BF, 0x5BF), (0x5C1, 0x5C2), (0x5C4, 0x5C5),
+            (0x5C7, 0x5C7), (0x610, 0x61A), (0x64B, 0x65F), (0x670, 0x670), (0x6D6, 0x6DC), (0x6DF, 0x6E4),
+            (0x6E7, 0x6E8), (0x6EA, 0x6ED), (0x711, 0x711), (0x730, 0x74A), (0x7A6, 0x7B0), (0x7EB, 0x7F3),
+            (0x7FD, 0x7FD), (0x816, 0x819), (0x81B, 0x823), (0x825, 0x827), (0x829, 0x82D), (0x859, 0x85B),
+            (0x897, 0x89F), (0x8CA, 0x8E1), (0x8E3, 0x903), (0x93A, 0x93C), (0x93E, 0x94F), (0x951, 0x957),
+            (0x962, 0x963), (0x981, 0x983), (0x9BC, 0x9BC), (0x9BE, 0x9C4), (0x9C7, 0x9C8), (0x9CB, 0x9CD),
+            (0x9D7, 0x9D7), (0x9E2, 0x9E3), (0x9FE, 0x9FE), (0xA01, 0xA03), (0xA3C, 0xA3C), (0xA3E, 0xA42),
+            (0xA47, 0xA48), (0xA4B, 0xA4D), (0xA51, 0xA51), (0xA70, 0xA71), (0xA75, 0xA75), (0xA81, 0xA83),
+            (0xABC, 0xABC), (0xABE, 0xAC5), (0xAC7, 0xAC9), (0xACB, 0xACD), (0xAE2, 0xAE3), (0xAFA, 0xAFF),
+            (0xB01, 0xB03), (0xB3C, 0xB3C), (0xB3E, 0xB44), (0xB47, 0xB48), (0xB4B, 0xB4D), (0xB55, 0xB57),
+            (0xB62, 0xB63), (0xB82, 0xB82), (0xBBE, 0xBC2), (0xBC6, 0xBC8), (0xBCA, 0xBCD), (0xBD7, 0xBD7),
+            (0xC00, 0xC04), (0xC3C, 0xC3C), (0xC3E, 0xC44), (0xC46, 0xC48), (0xC4A, 0xC4D), (0xC55, 0xC56),
+            (0xC62, 0xC63), (0xC81, 0xC83), (0xCBC, 0xCBC), (0xCBE, 0xCC4), (0xCC6, 0xCC8), (0xCCA, 0xCCD),
+            (0xCD5, 0xCD6), (0xCE2, 0xCE3), (0xCF3, 0xCF3), (0xD00, 0xD03), (0xD3B, 0xD3C), (0xD3E, 0xD44),
+            (0xD46, 0xD48), (0xD4A, 0xD4D), (0xD57, 0xD57), (0xD62, 0xD63), (0xD81, 0xD83), (0xDCA, 0xDCA),
+            (0xDCF, 0xDD4), (0xDD6, 0xDD6), (0xDD8, 0xDDF), (0xDF2, 0xDF3), (0xE31, 0xE31), (0xE34, 0xE3A),
+            (0xE47, 0xE4E), (0xEB1, 0xEB1), (0xEB4, 0xEBC), (0xEC8, 0xECE), (0xF18, 0xF19), (0xF35, 0xF35),
+            (0xF37, 0xF37), (0xF39, 0xF39), (0xF3E, 0xF3F), (0xF71, 0xF84), (0xF86, 0xF87), (0xF8D, 0xF97),
+            (0xF99, 0xFBC), (0xFC6, 0xFC6), (0x102B, 0x103E), (0x1056, 0x1059), (0x105E, 0x1060),
+            (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074), (0x1082, 0x108D), (0x108F, 0x108F),
+            (0x109A, 0x109D), (0x135D, 0x135F), (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753),
+            (0x1772, 0x1773), (0x17B4, 0x17D3), (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F),
+            (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B), (0x1A17, 0x1A1B),
+            (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F), (0x1AB0, 0x1ACE), (0x1B00, 0x1B04),
+            (0x1B34, 0x1B44), (0x1B6B, 0x1B73), (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3),
+            (0x1C24, 0x1C37), (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4),
+            (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF), (0x20D0, 0x20F0), (0x2CEF, 0x2CF1), (0x2D7F, 0x2D7F),
+            (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A), (0xA66F, 0xA672), (0xA674, 0xA67D),
+            (0xA69E, 0xA69F), (0xA6F0, 0xA6F1), (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B),
+            (0xA823, 0xA827), (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+            (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983), (0xA9B3, 0xA9C0),
+            (0xA9E5, 0xA9E5), (0xAA29, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D),
+            (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4), (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1),
+            (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF6), (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E),
+            (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0), (0x10376, 0x1037A),
+            (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F), (0x10A38, 0x10A3A),
+            (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27), (0x10D69, 0x10D6D),
+            (0x10EAB, 0x10EAC), (0x10EFC, 0x10EFF), (0x10F46, 0x10F50), (0x10F82, 0x10F85),
+            (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070), (0x11073, 0x11074),
+            (0x1107F, 0x11082), (0x110B0, 0x110BA), (0x110C2, 0x110C2), (0x11100, 0x11102),
+            (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173), (0x11180, 0x11182),
+            (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF), (0x1122C, 0x11237),
+            (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA), (0x11300, 0x11303),
+            (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D),
+            (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C), (0x11370, 0x11374),
+            (0x113B8, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5), (0x113C7, 0x113CA),
+            (0x113CC, 0x113D0), (0x113D2, 0x113D2), (0x113E1, 0x113E2), (0x11435, 0x11446),
+            (0x1145E, 0x1145E), (0x114B0, 0x114C3), (0x115AF, 0x115B5), (0x115B8, 0x115C0),
+            (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7), (0x1171D, 0x1172B),
+            (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938), (0x1193B, 0x1193E),
+            (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7), (0x119DA, 0x119E0),
+            (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39), (0x11A3B, 0x11A3E),
+            (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99), (0x11C2F, 0x11C36),
+            (0x11C38, 0x11C3F), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6), (0x11D31, 0x11D36),
+            (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45), (0x11D47, 0x11D47),
+            (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97), (0x11EF3, 0x11EF6),
+            (0x11F00, 0x11F01), (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F42),
+            (0x11F5A, 0x11F5A), (0x13440, 0x13440), (0x13447, 0x13455), (0x1611E, 0x1612F),
+            (0x16AF0, 0x16AF4), (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87),
+            (0x16F8F, 0x16F92), (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1), (0x1BC9D, 0x1BC9E),
+            (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46), (0x1D165, 0x1D169), (0x1D16D, 0x1D172),
+            (0x1D17B, 0x1D182), (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244),
+            (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84),
+            (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018),
+            (0x1E01B, 0x1E021), (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F),
+            (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE), (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF),
+            (0x1E5EE, 0x1E5EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+        ];
+
+        fn is_mark(c: char) -> bool {
+            let u = c as u32;
+            MARKS
+                .binary_search_by(|&(lo, hi)| {
+                    if u < lo {
+                        std::cmp::Ordering::Greater
+                    } else if u > hi {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+        }
+
+        /// `\p{L}`: alphabetic, but not a combining mark and not a letter-number (`\p{Nl}`).
+        fn is_letter(c: char) -> bool {
+            c.is_alphabetic() && !c.is_numeric() && !is_mark(c)
         }
 
         struct Sym {
@@ -5517,7 +5723,11 @@ pub mod tokenizer {
             out: &mut Vec<u32>,
         ) {
             let (table, _) = byte_table();
-            for word in pre_tokenize(text) {
+            let words = match Split::for_name(t.pre_tokenizer_name()) {
+                Split::Gpt2 => pre_tokenize(text),
+                Split::Modern { max_digits } => pre_tokenize_modern(text, max_digits),
+            };
+            for word in words {
                 let mapped: String = word.bytes().map(|b| table[usize::from(b)]).collect();
                 merge_word(t, ranks, &mapped, out);
             }
@@ -5589,6 +5799,52 @@ pub mod tokenizer {
                 assert_eq!(pre_tokenize("'"), ["'"]);
                 assert_eq!(pre_tokenize("'x"), ["'", "x"]);
                 assert!(pre_tokenize("").is_empty());
+            }
+
+            #[test]
+            fn modern_pattern_splits_like_qwen2_and_llama3() {
+                let q = |t| pre_tokenize_modern(t, 1);
+                let l = |t| pre_tokenize_modern(t, 3);
+                assert_eq!(q("Hello, world!"), ["Hello", ",", " world", "!"]);
+                // one non-letter may lead a word
+                assert_eq!(q("(Hello"), ["(Hello"]);
+                assert_eq!(q("tab\tsep\tvalues"), ["tab", "\tsep", "\tvalues"]);
+                // contractions in any case
+                assert_eq!(q("DON'T"), ["DON", "'T"]);
+                // digits: one at a time for Qwen, up to three for Llama 3
+                assert_eq!(q("x12345"), ["x", "1", "2", "3", "4", "5"]);
+                assert_eq!(l("x12345"), ["x", "123", "45"]);
+                // whitespace up to the last newline, otherwise leave one for the next word
+                assert_eq!(q("a\n\nb"), ["a", "\n\n", "b"]);
+                assert_eq!(q("x  y"), ["x", " ", " y"]);
+                assert_eq!(q("x   "), ["x", "   "]);
+                // combining marks are not letters: Tamil "தமிழ்" splits at the vowel sign and virama
+                assert_eq!(q("தமிழ்"), ["தம", "ிழ", "்"]);
+                assert!(q("").is_empty());
+            }
+
+            #[test]
+            fn modern_pattern_never_loses_or_reorders_text() {
+                for s in [
+                    "भारत की राजधानी नई दिल्ली है।",
+                    "இன்று வானிலை எப்படி இருக்கிறது?",
+                    "Mixed: Delhi दिल्ली சென்னை 123 😀 👍🏽\r\n\t end  ",
+                    "Ⅻ ½ ² naïve",
+                    "'",
+                    "   \n  \n",
+                ] {
+                    for d in [1, 3] {
+                        assert_eq!(pre_tokenize_modern(s, d).concat(), s, "{s:?}");
+                    }
+                }
+            }
+
+            #[test]
+            fn split_is_chosen_by_the_pre_tokenizer_name() {
+                assert_eq!(Split::for_name(Some("qwen2")), Split::Modern { max_digits: 1 });
+                assert_eq!(Split::for_name(Some("llama-bpe")), Split::Modern { max_digits: 3 });
+                assert_eq!(Split::for_name(Some("gpt2")), Split::Gpt2);
+                assert_eq!(Split::for_name(None), Split::Gpt2);
             }
 
             #[test]
