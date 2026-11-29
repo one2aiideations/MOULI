@@ -787,3 +787,30 @@ fn an_observer_that_says_stop_ends_the_pass_with_an_error() {
     let mut b = Session::new(&model, 16).unwrap();
     assert!(b.prefill_observed(&[1, 2, 3], &mut |_, _| false).is_err());
 }
+
+#[test]
+fn truncate_reuses_a_shared_prefix_with_the_same_result() {
+    let s = Spec::llama();
+    let model = Model::from_bytes(gguf(&s, &weights(&s, 8))).unwrap();
+    let prefix = [2u32, 5, 11, 0];
+    let first = [3u32, 7];
+    let second = [9u32, 1, 6];
+    let full: Vec<u32> = prefix.iter().chain(&second).copied().collect();
+    // Reference: the second prompt from scratch.
+    let mut fresh = Session::new(&model, 16).unwrap();
+    let want = fresh.prefill(&full).unwrap().to_vec();
+    // Reuse: run prefix+first, rewind to the prefix, feed only the new tail.
+    let mut s1 = Session::new(&model, 16).unwrap();
+    let both: Vec<u32> = prefix.iter().chain(&first).copied().collect();
+    s1.prefill(&both).unwrap();
+    s1.truncate(prefix.len()).unwrap();
+    assert_eq!(s1.position(), prefix.len());
+    let got = s1.prefill(&second).unwrap().to_vec();
+    let d = want
+        .iter()
+        .zip(&got)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(d < 1e-3, "diff {d}");
+    // Cannot rewind forward.
+    assert!(matches!(s1.truncate(99), Err(LlmError::BadConfig(_))));
+}

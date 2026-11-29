@@ -8,8 +8,12 @@ use mouli_llm::{Model, Sampler, Session};
 use std::io::Read;
 
 struct Engine {
-    model: Model,
+    #[allow(dead_code)]
+    model: &'static Model,
     tok: Tokenizer,
+    /// Tokens whose cache the session already holds, and the session itself.
+    seen: Vec<u32>,
+    sess: Option<Session<'static>>,
 }
 
 /// Turn the toolkit's plain transcript into ChatML turns.
@@ -58,10 +62,25 @@ impl ToolModel for Engine {
             .iter()
             .filter_map(|s| self.tok.id_of(s))
             .collect();
-        let mut s = Session::new(&self.model, ids.len() + 256).expect("session");
-        let out = s
-            .generate(&ids, 200, &mut Sampler::greedy(), &stop)
+        // Reuse the cache of the longest shared start with the previous prompt; always leave
+        // at least one token to process so the logits are fresh.
+        let sess = self.sess.as_mut().expect("session");
+        let mut keep = self
+            .seen
+            .iter()
+            .zip(&ids)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(ids.len() - 1);
+        if ids.len() > sess.remaining() + keep || keep > sess.position() {
+            keep = 0;
+        }
+        sess.truncate(keep).expect("truncate");
+        let out = sess
+            .generate(&ids[keep..], 200, &mut Sampler::greedy(), &stop)
             .expect("generate");
+        self.seen = ids.clone();
+        self.seen.extend(&out);
         let reply = self.tok.decode(&out).trim().to_string();
         if std::env::var_os("VERBOSE").is_some() {
             eprintln!("  prompt tokens {} -> {reply:?}", ids.len());
@@ -84,9 +103,13 @@ fn main() {
         .read_to_end(&mut head)
         .expect("read");
     let tok = Tokenizer::from_gguf(&parse_header_only(&head).expect("header")).expect("tokenizer");
+    // The model lives for the whole run; leaking it gives the session a 'static borrow.
+    let model: &'static Model = Box::leak(Box::new(Model::open(path).expect("model")));
     let mut eng = Engine {
-        model: Model::open(path).expect("model"),
+        model,
         tok,
+        seen: Vec::new(),
+        sess: Some(Session::new(model, 2048).expect("session")),
     };
     let dev = Device::sample();
     let (mut pass, mut total) = (0, 0);

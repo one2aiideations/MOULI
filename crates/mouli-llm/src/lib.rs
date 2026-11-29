@@ -12544,6 +12544,19 @@ mod session {
             self.pos = 0;
         }
 
+        /// Rewind to `pos` tokens, keeping the cache of those tokens, so a prompt that starts
+        /// the same way as the last one only needs its new tail processed. Cache entries past
+        /// `pos` are overwritten as new tokens arrive. Fails if `pos` is ahead of the session.
+        pub fn truncate(&mut self, pos: usize) -> Result<(), LlmError> {
+            if pos > self.pos {
+                return Err(LlmError::BadConfig(
+                    "cannot truncate past the current position",
+                ));
+            }
+            self.pos = pos;
+            Ok(())
+        }
+
         fn cache_base(&self, layer: usize, kv_head: usize) -> usize {
             let c = self.model.config();
             ((layer * c.n_head_kv + kv_head) * self.limit) * c.head_dim
