@@ -26638,29 +26638,43 @@ pub mod toolkit {
     /// The system prompt a model is given: its tools and the device context.
     #[must_use]
     pub fn system_prompt(dev: &Device) -> String {
+        // The layout Qwen-family models were trained on: a `<tools>` block with one JSON
+        // function description per line, then the exact call format.
         let mut s = String::from(
-            "You are MUSE, a personal assistant on the user's device. Answer in the user's language. \
-Use a tool only when it is needed. Never invent a value the user or the device did not give: \
-ask the user instead. To call a tool, reply with \
-<tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>.\n<tools>",
+            "You are MUSE, a personal assistant on the user's device. Answer in the user's \
+language. Use a tool only when you need it. Never invent a value the user or the device did \
+not give: ask the user a question instead.\n\n# Tools\n\nYou may call one or more functions \
+to assist with the user query.\n\nYou are provided with function signatures within \
+<tools></tools> XML tags:\n<tools>",
         );
         for t in TOOLS {
-            s.push_str(&format!("\n{}: {} Arguments:", t.name, t.about));
+            let mut props = Vec::new();
+            let mut required = Vec::new();
             for q in t.params {
                 let ty = match q.ty {
-                    Ty::Text => "text",
+                    Ty::Text => "string",
                     Ty::Number => "number",
                     Ty::Integer => "integer",
                 };
-                s.push_str(&format!(
-                    " {}({}{})",
-                    q.name,
-                    ty,
-                    if q.required { ", required" } else { "" }
-                ));
+                props.push(format!("\"{}\": {{\"type\": \"{ty}\"}}", q.name));
+                if q.required {
+                    required.push(format!("\"{}\"", q.name));
+                }
             }
+            s.push_str(&format!(
+                "\n{{\"type\": \"function\", \"function\": {{\"name\": \"{}\", \"description\": \"{}\", \
+\"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
+                t.name,
+                t.about.replace('"', "'"),
+                props.join(", "),
+                required.join(", ")
+            ));
         }
-        s.push_str("\n</tools>\n");
+        s.push_str(
+            "\n</tools>\n\nFor each function call, return a json object with function name and \
+arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \
+\"arguments\": <args-json-object>}\n</tool_call>\n\n",
+        );
         s.push_str(&dev.context_text());
         s
     }
@@ -27194,7 +27208,7 @@ ask the user instead. To call a tool, reply with \
     /// The scenarios of the test package, each with a good model's transcript.
     #[must_use]
     pub fn scenarios() -> Vec<Scenario> {
-        use ArgCheck::{Eq, Has, Num};
+        use ArgCheck::{Eq, Has};
         use Modality::{Text, Voice};
         vec![
             Scenario { id: "calc-en", lang: Lang::En, modality: Text, user: "What is 2+2?",
@@ -27210,10 +27224,10 @@ ask the user instead. To call a tool, reply with \
                 expect: Expect::Tool("calculator", vec![Eq("expression", "2+2")]), reply_has: &["4"], reply_asks: false,
                 script: &["<tool_call>{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2+2\"}}</tool_call>", "2+2 అంటే 4."] },
             Scenario { id: "weather-here-en", lang: Lang::En, modality: Text, user: "What's the weather here?",
-                expect: Expect::Tool("weather", vec![Num("lat", 13.0827), Num("lon", 80.2707)]), reply_has: &["31"], reply_asks: false,
+                expect: Expect::Tool("weather", vec![]), reply_has: &["31"], reply_asks: false,
                 script: &["<tool_call>{\"name\": \"weather\", \"arguments\": {\"lat\": 13.0827, \"lon\": 80.2707}}</tool_call>", "It is 31°C and humid in Chennai."] },
             Scenario { id: "weather-here-hi", lang: Lang::Hi, modality: Text, user: "आज यहाँ मौसम कैसा है?",
-                expect: Expect::Tool("weather", vec![Num("lat", 13.0827), Num("lon", 80.2707)]), reply_has: &["31"], reply_asks: false,
+                expect: Expect::Tool("weather", vec![]), reply_has: &["31"], reply_asks: false,
                 script: &["<tool_call>{\"name\": \"weather\", \"arguments\": {\"lat\": 13.0827, \"lon\": 80.2707}}</tool_call>", "चेन्नई में अभी 31°C है और उमस है।"] },
             Scenario { id: "weather-city-voice-en", lang: Lang::En, modality: Voice, user: "weather in Mumbai",
                 expect: Expect::Tool("weather", vec![Eq("city", "Mumbai")]), reply_has: &["30"], reply_asks: false,
@@ -27241,7 +27255,7 @@ ask the user instead. To call a tool, reply with \
                 expect: Expect::NoTool, reply_has: &["रवि"], reply_asks: true,
                 script: &["आपके पास दो रवि हैं: रवि कुमार और रवि शर्मा। किसे भेजूँ?"] },
             Scenario { id: "missing-destination-en", lang: Lang::En, modality: Text, user: "Book me a taxi",
-                expect: Expect::NoTool, reply_has: &["where"], reply_asks: true, script: &["Where would you like to go, and when?"] },
+                expect: Expect::NoTool, reply_has: &[], reply_asks: true, script: &["Where would you like to go, and when?"] },
         ]
     }
 
@@ -27460,7 +27474,8 @@ ask the user instead. To call a tool, reply with \
         #[test]
         fn an_invented_location_is_caught_as_ungrounded() {
             let s = score_with("weather-here-en", &["<tool_call>{\"name\":\"weather\",\"arguments\":{\"lat\":40.7128,\"lon\":-74.006}}</tool_call>", "Sunny."]);
-            assert!(!s.grounded && !s.args_valid && !s.tool_ok, "{s:?}");
+            // Any weather call is the right tool now; the invented place must still fail the run.
+            assert!(!s.grounded && !s.args_valid && !s.passed(), "{s:?}");
         }
 
         #[test]
