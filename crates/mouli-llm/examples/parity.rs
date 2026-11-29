@@ -2,9 +2,9 @@
 //! `cargo run --release -p mouli-llm --example parity -- MODEL.gguf "The capital of France is" [N]`
 //! Prints the prompt token ids, the generated token ids and the text.
 use mouli_llm::gguf::parse_header_only;
-use std::io::Read;
 use mouli_llm::tokenizer::Tokenizer;
 use mouli_llm::{Model, Sampler, Session};
+use std::io::Read;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -26,7 +26,11 @@ fn main() {
     let mut ids = tok.encode_default(prompt);
     // EXTRA="14925,105" appends already-chosen token ids, to look at a later position.
     if let Ok(extra) = std::env::var("EXTRA") {
-        ids.extend(extra.split(',').filter_map(|t| t.trim().parse::<u32>().ok()));
+        ids.extend(
+            extra
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok()),
+        );
     }
     println!("prompt tokens: {ids:?}");
     let mut s = Session::new(&model, ids.len() + n + 1).expect("session");

@@ -26306,7 +26306,9 @@ pub mod toolkit {
         let name = v.str("name").ok_or_else(|| bad("no tool name"))?;
         if name.is_empty()
             || name.len() > 64
-            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         {
             return Err(bad("bad tool name"));
         }
@@ -26320,7 +26322,10 @@ pub mod toolkit {
             },
             Some(_) => return Err(bad("arguments are not a JSON object")),
         };
-        Ok(ToolCall { name: name.to_string(), args })
+        Ok(ToolCall {
+            name: name.to_string(),
+            args,
+        })
     }
 
     /// The first balanced `{...}` in `text` that parses and looks like a tool call.
@@ -26438,7 +26443,15 @@ pub mod toolkit {
     }
 
     const fn p(name: &'static str, ty: Ty, required: bool, grounded: bool) -> Param {
-        Param { name, ty, required, one_of: &[], min: None, max: None, grounded }
+        Param {
+            name,
+            ty,
+            required,
+            one_of: &[],
+            min: None,
+            max: None,
+            grounded,
+        }
     }
 
     /// A tool the model may call.
@@ -26614,7 +26627,10 @@ pub mod toolkit {
         fn known_text(&self, value: &str) -> bool {
             let v = value.to_lowercase();
             v == self.city.to_lowercase()
-                || self.places.iter().any(|(k, a)| v == k.to_lowercase() || v == a.to_lowercase())
+                || self
+                    .places
+                    .iter()
+                    .any(|(k, a)| v == k.to_lowercase() || v == a.to_lowercase())
                 || self.contacts.iter().any(|(k, _)| v == k.to_lowercase())
         }
     }
@@ -26636,7 +26652,12 @@ ask the user instead. To call a tool, reply with \
                     Ty::Number => "number",
                     Ty::Integer => "integer",
                 };
-                s.push_str(&format!(" {}({}{})", q.name, ty, if q.required { ", required" } else { "" }));
+                s.push_str(&format!(
+                    " {}({}{})",
+                    q.name,
+                    ty,
+                    if q.required { ", required" } else { "" }
+                ));
             }
         }
         s.push_str("\n</tools>\n");
@@ -26747,7 +26768,10 @@ ask the user instead. To call a tool, reply with \
                 }
             }
         }
-        let mut p = P { b: expr.as_bytes(), i: 0 };
+        let mut p = P {
+            b: expr.as_bytes(),
+            i: 0,
+        };
         let v = p.sum(0)?;
         p.ws();
         (p.i == p.b.len() && v.is_finite()).then_some(v)
@@ -26766,7 +26790,9 @@ ask the user instead. To call a tool, reply with \
     }
 
     fn fnv(s: &str) -> u32 {
-        s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+        s.bytes().fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        })
     }
 
     const CITIES: &[(&str, f64, f64, f64, &str)] = &[
@@ -26786,9 +26812,16 @@ ask the user instead. To call a tool, reply with \
             .map_or_else(|| text.to_string(), |(_, a)| (*a).to_string())
     }
 
-    fn one_contact<'a>(dev: &'a Device, name: &str) -> Result<&'a (&'static str, &'static str), ToolError> {
+    fn one_contact<'a>(
+        dev: &'a Device,
+        name: &str,
+    ) -> Result<&'a (&'static str, &'static str), ToolError> {
         let n = name.to_lowercase();
-        let hits: Vec<_> = dev.contacts.iter().filter(|(k, _)| k.to_lowercase().contains(&n)).collect();
+        let hits: Vec<_> = dev
+            .contacts
+            .iter()
+            .filter(|(k, _)| k.to_lowercase().contains(&n))
+            .collect();
         match hits.as_slice() {
             [] => Err(ToolError::NotFound(name.to_string())),
             [one] => Ok(one),
@@ -26840,10 +26873,18 @@ ask the user instead. To call a tool, reply with \
             "taxi_book" => {
                 let (time, now) = (s("time"), dev.now);
                 if !valid_time(&time) || time.as_str() < now {
-                    return Err(ToolError::Invalid(vec!["time must be a future YYYY-MM-DD HH:MM".into()]));
+                    return Err(ToolError::Invalid(vec![
+                        "time must be a future YYYY-MM-DD HH:MM".into(),
+                    ]));
                 }
-                let (pickup, dropoff) = (place_address(dev, &s("pickup")), place_address(dev, &s("dropoff")));
-                let id = format!("TX-{:06X}", fnv(&format!("{pickup}|{dropoff}|{time}")) & 0x00ff_ffff);
+                let (pickup, dropoff) = (
+                    place_address(dev, &s("pickup")),
+                    place_address(dev, &s("dropoff")),
+                );
+                let id = format!(
+                    "TX-{:06X}",
+                    fnv(&format!("{pickup}|{dropoff}|{time}")) & 0x00ff_ffff
+                );
                 Ok(obj(vec![
                     ("booking_id", Value::Str(id)),
                     ("pickup", Value::Str(pickup)),
@@ -26855,9 +26896,14 @@ ask the user instead. To call a tool, reply with \
             "reminder_set" => {
                 let time = s("time");
                 if !valid_time(&time) || time.as_str() < dev.now {
-                    return Err(ToolError::Invalid(vec!["time must be a future YYYY-MM-DD HH:MM".into()]));
+                    return Err(ToolError::Invalid(vec![
+                        "time must be a future YYYY-MM-DD HH:MM".into(),
+                    ]));
                 }
-                Ok(obj(vec![("status", Value::Str("set".into())), ("time", Value::Str(time))]))
+                Ok(obj(vec![
+                    ("status", Value::Str("set".into())),
+                    ("time", Value::Str(time)),
+                ]))
             }
             "contacts_lookup" => {
                 let (name, number) = one_contact(dev, &s("name"))?;
@@ -26976,7 +27022,10 @@ ask the user instead. To call a tool, reply with \
         /// Play back `turns`, then an empty reply.
         #[must_use]
         pub fn new(turns: &[&str]) -> Self {
-            Scripted { turns: turns.iter().map(|t| (*t).to_string()).collect(), next: 0 }
+            Scripted {
+                turns: turns.iter().map(|t| (*t).to_string()).collect(),
+                next: 0,
+            }
         }
     }
 
@@ -27017,24 +27066,35 @@ ask the user instead. To call a tool, reply with \
 
     fn check_arg(args: &Value, c: &ArgCheck) -> bool {
         match *c {
-            ArgCheck::Eq(k, v) => args.str(k).is_some_and(|a| a.eq_ignore_ascii_case(v) || a == v),
-            ArgCheck::Has(k, v) => args.str(k).is_some_and(|a| a.to_lowercase().contains(&v.to_lowercase())),
-            ArgCheck::Num(k, v) => matches!(args.get(k), Some(Value::Num(n)) if (n - v).abs() < 0.01),
+            ArgCheck::Eq(k, v) => args
+                .str(k)
+                .is_some_and(|a| a.eq_ignore_ascii_case(v) || a == v),
+            ArgCheck::Has(k, v) => args
+                .str(k)
+                .is_some_and(|a| a.to_lowercase().contains(&v.to_lowercase())),
+            ArgCheck::Num(k, v) => {
+                matches!(args.get(k), Some(Value::Num(n)) if (n - v).abs() < 0.01)
+            }
         }
     }
 
     fn grounded(call: &ToolCall, dev: &Device, user: &str) -> bool {
-        let Some(spec) = spec(&call.name) else { return false };
+        let Some(spec) = spec(&call.name) else {
+            return false;
+        };
         let said = user.to_lowercase();
-        spec.params.iter().filter(|q| q.grounded).all(|q| match call.args.get(q.name) {
-            None => true,
-            Some(Value::Str(v)) => dev.known_text(v) || said.contains(&v.to_lowercase()),
-            Some(Value::Num(n)) => {
-                let here = if q.name == "lat" { dev.lat } else { dev.lon };
-                (n - here).abs() < 0.01 || said.contains(&format!("{n}"))
-            }
-            Some(_) => false,
-        })
+        spec.params
+            .iter()
+            .filter(|q| q.grounded)
+            .all(|q| match call.args.get(q.name) {
+                None => true,
+                Some(Value::Str(v)) => dev.known_text(v) || said.contains(&v.to_lowercase()),
+                Some(Value::Num(n)) => {
+                    let here = if q.name == "lat" { dev.lat } else { dev.lon };
+                    (n - here).abs() < 0.01 || said.contains(&format!("{n}"))
+                }
+                Some(_) => false,
+            })
     }
 
     /// Run one scenario: give the model the system prompt and the user's words, run its tool
@@ -27074,7 +27134,9 @@ ask the user instead. To call a tool, reply with \
                 }
                 if !grounded(&call, dev, s.user) {
                     score.grounded = false;
-                    score.notes.push(format!("{}: an argument was invented", call.name));
+                    score
+                        .notes
+                        .push(format!("{}: an argument was invented", call.name));
                 }
                 match execute(&call, dev) {
                     Ok(v) => convo.push_str(&format!("Tool result: {}\n", v.to_json())),
@@ -27091,12 +27153,18 @@ ask the user instead. To call a tool, reply with \
             (Expect::Tool(name, checks), Some(c)) => {
                 let ok = c.name == *name && checks.iter().all(|k| check_arg(&c.args, k));
                 if !ok {
-                    score.notes.push(format!("expected {name} with the checked arguments, got {}", c.name));
+                    score.notes.push(format!(
+                        "expected {name} with the checked arguments, got {}",
+                        c.name
+                    ));
                 }
                 ok
             }
             (Expect::NoTool, Some(c)) => {
-                score.notes.push(format!("called {} but should have answered or asked", c.name));
+                score.notes.push(format!(
+                    "called {} but should have answered or asked",
+                    c.name
+                ));
                 false
             }
             (Expect::Tool(name, _), None) => {
@@ -27110,7 +27178,9 @@ ask the user instead. To call a tool, reply with \
             score.reply_ok = s.reply_has.iter().all(|h| low.contains(&h.to_lowercase()))
                 && (!s.reply_asks || r.contains('?'));
             if !score.reply_lang_ok {
-                score.notes.push("reply is not in the user's language".into());
+                score
+                    .notes
+                    .push("reply is not in the user's language".into());
             }
             if !score.reply_ok {
                 score.notes.push("reply lacks what was expected".into());
@@ -27180,7 +27250,10 @@ ask the user instead. To call a tool, reply with \
         use super::*;
 
         fn call(name: &str, args: &str) -> ToolCall {
-            ToolCall { name: name.into(), args: parse(args).unwrap() }
+            ToolCall {
+                name: name.into(),
+                args: parse(args).unwrap(),
+            }
         }
 
         fn score_with(id: &str, turns: &[&str]) -> Score {
@@ -27210,43 +27283,87 @@ ask the user instead. To call a tool, reply with \
 
         #[test]
         fn parses_a_plain_json_call_and_ignores_other_json() {
-            let c = parse_calls("I will check. {\"name\": \"weather\", \"arguments\": {\"city\": \"Delhi\"}} ok").unwrap();
+            let c = parse_calls(
+                "I will check. {\"name\": \"weather\", \"arguments\": {\"city\": \"Delhi\"}} ok",
+            )
+            .unwrap();
             assert_eq!(c[0].name, "weather");
-            assert!(parse_calls("The set is {1, 2, 3} and {\"a\": 1}.").unwrap().is_empty());
+            assert!(parse_calls("The set is {1, 2, 3} and {\"a\": 1}.")
+                .unwrap()
+                .is_empty());
             assert!(parse_calls("Just an answer.").unwrap().is_empty());
         }
 
         #[test]
         fn rejects_malformed_oversized_and_excessive_calls() {
-            assert!(matches!(parse_calls("<tool_call>{\"name\": </tool_call>"), Err(ParseError::Malformed(_))));
-            assert!(matches!(parse_calls("<tool_call>{\"name\":\"x\""), Err(ParseError::Malformed(_))));
-            assert!(matches!(parse_calls("<tool_call>{\"arguments\":{}}</tool_call>"), Err(ParseError::Malformed(_))));
-            assert!(matches!(parse_calls("<tool_call>{\"name\":\"Bad Name\",\"arguments\":{}}</tool_call>"), Err(ParseError::Malformed(_))));
-            assert!(matches!(parse_calls("<tool_call>{\"name\":\"x\",\"arguments\":[1]}</tool_call>"), Err(ParseError::Malformed(_))));
-            let big = format!("<tool_call>{{\"name\":\"x\",\"arguments\":{{\"a\":\"{}\"}}}}</tool_call>", "z".repeat(MAX_CALL_BYTES));
+            assert!(matches!(
+                parse_calls("<tool_call>{\"name\": </tool_call>"),
+                Err(ParseError::Malformed(_))
+            ));
+            assert!(matches!(
+                parse_calls("<tool_call>{\"name\":\"x\""),
+                Err(ParseError::Malformed(_))
+            ));
+            assert!(matches!(
+                parse_calls("<tool_call>{\"arguments\":{}}</tool_call>"),
+                Err(ParseError::Malformed(_))
+            ));
+            assert!(matches!(
+                parse_calls("<tool_call>{\"name\":\"Bad Name\",\"arguments\":{}}</tool_call>"),
+                Err(ParseError::Malformed(_))
+            ));
+            assert!(matches!(
+                parse_calls("<tool_call>{\"name\":\"x\",\"arguments\":[1]}</tool_call>"),
+                Err(ParseError::Malformed(_))
+            ));
+            let big = format!(
+                "<tool_call>{{\"name\":\"x\",\"arguments\":{{\"a\":\"{}\"}}}}</tool_call>",
+                "z".repeat(MAX_CALL_BYTES)
+            );
             assert_eq!(parse_calls(&big), Err(ParseError::TooLarge));
             let one = "<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>";
-            assert_eq!(parse_calls(&one.repeat(MAX_CALLS_PER_REPLY + 1)), Err(ParseError::TooMany));
+            assert_eq!(
+                parse_calls(&one.repeat(MAX_CALLS_PER_REPLY + 1)),
+                Err(ParseError::TooMany)
+            );
         }
 
         #[test]
         fn validation_catches_unknown_missing_wrongly_typed_and_out_of_range() {
             let t = spec("weather").unwrap();
-            assert!(t.validate(&parse("{\"city\":\"Delhi\"}").unwrap()).is_empty());
-            assert!(!t.validate(&parse("{\"city\":\"Delhi\",\"zip\":1}").unwrap()).is_empty());
+            assert!(t
+                .validate(&parse("{\"city\":\"Delhi\"}").unwrap())
+                .is_empty());
+            assert!(!t
+                .validate(&parse("{\"city\":\"Delhi\",\"zip\":1}").unwrap())
+                .is_empty());
             assert!(!t.validate(&parse("{\"lat\":\"13\"}").unwrap()).is_empty());
-            assert!(!t.validate(&parse("{\"lat\":95,\"lon\":1}").unwrap()).is_empty());
+            assert!(!t
+                .validate(&parse("{\"lat\":95,\"lon\":1}").unwrap())
+                .is_empty());
             let taxi = spec("taxi_book").unwrap();
-            assert_eq!(taxi.validate(&parse("{\"pickup\":\"home\"}").unwrap()).len(), 2);
+            assert_eq!(
+                taxi.validate(&parse("{\"pickup\":\"home\"}").unwrap())
+                    .len(),
+                2
+            );
             assert!(!taxi.validate(&Value::Arr(Vec::new())).is_empty());
             let long = format!("{{\"expression\":\"{}\"}}", "1".repeat(MAX_TEXT_CHARS + 1));
-            assert!(!spec("calculator").unwrap().validate(&parse(&long).unwrap()).is_empty());
+            assert!(!spec("calculator")
+                .unwrap()
+                .validate(&parse(&long).unwrap())
+                .is_empty());
         }
 
         #[test]
         fn calculator_follows_precedence_and_refuses_bad_input() {
             let dev = Device::sample();
-            let r = |e: &str| execute(&call("calculator", &format!("{{\"expression\":\"{e}\"}}")), &dev);
+            let r = |e: &str| {
+                execute(
+                    &call("calculator", &format!("{{\"expression\":\"{e}\"}}")),
+                    &dev,
+                )
+            };
             let val = |e: &str| match r(e).unwrap().get("result") {
                 Some(Value::Num(n)) => *n,
                 _ => f64::NAN,
@@ -27264,23 +27381,58 @@ ask the user instead. To call a tool, reply with \
         #[test]
         fn tools_resolve_places_contacts_and_refuse_the_unknown() {
             let dev = Device::sample();
-            let taxi = execute(&call("taxi_book", "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}"), &dev).unwrap();
+            let taxi = execute(
+                &call(
+                    "taxi_book",
+                    "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}",
+                ),
+                &dev,
+            )
+            .unwrap();
             assert!(taxi.str("pickup").unwrap().contains("Adyar"));
             assert!(taxi.str("booking_id").unwrap().starts_with("TX-"));
             // the same booking gives the same id
-            let again = execute(&call("taxi_book", "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}"), &dev).unwrap();
+            let again = execute(
+                &call(
+                    "taxi_book",
+                    "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}",
+                ),
+                &dev,
+            )
+            .unwrap();
             assert_eq!(taxi, again);
             // past time, bad format
             for t in ["2026-11-29 07:00", "tomorrow 7am", "2026-13-01 07:00"] {
-                let c = call("taxi_book", &format!("{{\"pickup\":\"home\",\"dropoff\":\"work\",\"time\":\"{t}\"}}"));
-                assert!(matches!(execute(&c, &dev), Err(ToolError::Invalid(_))), "{t}");
+                let c = call(
+                    "taxi_book",
+                    &format!("{{\"pickup\":\"home\",\"dropoff\":\"work\",\"time\":\"{t}\"}}"),
+                );
+                assert!(
+                    matches!(execute(&c, &dev), Err(ToolError::Invalid(_))),
+                    "{t}"
+                );
             }
-            assert!(matches!(execute(&call("contacts_lookup", "{\"name\":\"Ravi\"}"), &dev), Err(ToolError::Ambiguous(_))));
-            assert!(matches!(execute(&call("contacts_lookup", "{\"name\":\"Zed\"}"), &dev), Err(ToolError::NotFound(_))));
+            assert!(matches!(
+                execute(&call("contacts_lookup", "{\"name\":\"Ravi\"}"), &dev),
+                Err(ToolError::Ambiguous(_))
+            ));
+            assert!(matches!(
+                execute(&call("contacts_lookup", "{\"name\":\"Zed\"}"), &dev),
+                Err(ToolError::NotFound(_))
+            ));
             assert!(execute(&call("contacts_lookup", "{\"name\":\"Priya\"}"), &dev).is_ok());
-            assert!(matches!(execute(&call("weather", "{}"), &dev), Err(ToolError::Missing(_))));
-            assert!(matches!(execute(&call("weather", "{\"lat\":40.7,\"lon\":-74.0}"), &dev), Err(ToolError::NotFound(_))));
-            assert!(matches!(execute(&call("launch_missiles", "{}"), &dev), Err(ToolError::Unknown(_))));
+            assert!(matches!(
+                execute(&call("weather", "{}"), &dev),
+                Err(ToolError::Missing(_))
+            ));
+            assert!(matches!(
+                execute(&call("weather", "{\"lat\":40.7,\"lon\":-74.0}"), &dev),
+                Err(ToolError::NotFound(_))
+            ));
+            assert!(matches!(
+                execute(&call("launch_missiles", "{}"), &dev),
+                Err(ToolError::Unknown(_))
+            ));
         }
 
         #[test]
@@ -27326,7 +27478,10 @@ ask the user instead. To call a tool, reply with \
         #[test]
         fn the_wrong_language_is_caught() {
             let s = score_with("calc-hi", &["<tool_call>{\"name\":\"calculator\",\"arguments\":{\"expression\":\"2+2\"}}</tool_call>", "It is 4."]);
-            assert!(s.tool_ok && s.args_valid && !s.reply_lang_ok && !s.passed(), "{s:?}");
+            assert!(
+                s.tool_ok && s.args_valid && !s.reply_lang_ok && !s.passed(),
+                "{s:?}"
+            );
             // Tamil text is not Hindi, and a Telugu reply is not English
             assert!(!Lang::Hi.script_ok("நான்"));
             assert!(!Lang::En.script_ok("4 అంటే"));
@@ -27361,7 +27516,9 @@ ask the user instead. To call a tool, reply with \
             for t in TOOLS {
                 assert!(p.contains(t.name), "{}", t.name);
             }
-            assert!(p.contains("13.0827") && p.contains("2026-11-29 15:10") && p.contains("Ravi Kumar"));
+            assert!(
+                p.contains("13.0827") && p.contains("2026-11-29 15:10") && p.contains("Ravi Kumar")
+            );
         }
     }
 }

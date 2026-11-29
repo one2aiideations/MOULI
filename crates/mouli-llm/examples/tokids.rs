@@ -6,7 +6,9 @@ use mouli_llm::tokenizer::Tokenizer;
 use std::io::{BufRead, Read};
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: tokids MODEL.gguf < lines");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: tokids MODEL.gguf < lines");
     let mut head = Vec::new();
     std::fs::File::open(&path)
         .expect("open")

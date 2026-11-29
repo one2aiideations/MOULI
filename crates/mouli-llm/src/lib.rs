@@ -5407,7 +5407,9 @@ pub mod tokenizer {
         impl Split {
             pub(crate) fn for_name(name: Option<&str>) -> Split {
                 match name {
-                    Some("qwen2") | Some("qwen35") | Some("stablelm2") => Split::Modern { max_digits: 1 },
+                    Some("qwen2") | Some("qwen35") | Some("stablelm2") => {
+                        Split::Modern { max_digits: 1 }
+                    }
                     Some("llama-bpe") | Some("llama3") | Some("smaug-bpe") | Some("dbrx") => {
                         Split::Modern { max_digits: 3 }
                     }
@@ -5438,10 +5440,7 @@ pub mod tokenizer {
                             .map(|(_, c)| c.to_ascii_lowercase())
                             .unwrap_or('\0')
                     };
-                    if matches!(
-                        (l(1), l(2)),
-                        ('r', 'e') | ('v', 'e') | ('l', 'l')
-                    ) {
+                    if matches!((l(1), l(2)), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
                         k = i + 3;
                     } else if matches!(l(1), 's' | 't' | 'm' | 'd') {
                         k = i + 2;
@@ -5451,7 +5450,8 @@ pub mod tokenizer {
                 if k == i {
                     let first_letter = if is_letter(c) {
                         Some(i)
-                    } else if !is_nl(c) && !c.is_numeric() && i + 1 < n && is_letter(chars[i + 1].1) {
+                    } else if !is_nl(c) && !c.is_numeric() && i + 1 < n && is_letter(chars[i + 1].1)
+                    {
                         Some(i + 1)
                     } else {
                         None
@@ -5511,6 +5511,7 @@ pub mod tokenizer {
         /// Unicode general categories Mn, Mc and Me (Unicode 16): combining marks, which
         /// `\p{L}` excludes. Rust's `is_alphabetic` counts many of them (Indic vowel signs), so
         /// the pre-tokenizer cannot use it for `\p{L}`.
+        #[rustfmt::skip]
         const MARKS: &[(u32, u32)] = &[
             (0x300, 0x36F), (0x483, 0x489), (0x591, 0x5BD), (0x5BF, 0x5BF), (0x5C1, 0x5C2), (0x5C4, 0x5C5),
             (0x5C7, 0x5C7), (0x610, 0x61A), (0x64B, 0x65F), (0x670, 0x670), (0x6D6, 0x6DC), (0x6DF, 0x6E4),
@@ -5841,8 +5842,14 @@ pub mod tokenizer {
 
             #[test]
             fn split_is_chosen_by_the_pre_tokenizer_name() {
-                assert_eq!(Split::for_name(Some("qwen2")), Split::Modern { max_digits: 1 });
-                assert_eq!(Split::for_name(Some("llama-bpe")), Split::Modern { max_digits: 3 });
+                assert_eq!(
+                    Split::for_name(Some("qwen2")),
+                    Split::Modern { max_digits: 1 }
+                );
+                assert_eq!(
+                    Split::for_name(Some("llama-bpe")),
+                    Split::Modern { max_digits: 3 }
+                );
                 assert_eq!(Split::for_name(Some("gpt2")), Split::Gpt2);
                 assert_eq!(Split::for_name(None), Split::Gpt2);
             }
