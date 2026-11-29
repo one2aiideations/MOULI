@@ -2575,6 +2575,7 @@ name = "mouli-agentic"
 version = "0.1.0"
 dependencies = [
  "mouli-llm",
+ "mouli-systems",
  "sha2",
 ]
 

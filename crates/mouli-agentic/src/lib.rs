@@ -9,6 +9,8 @@
 //! * [`jobs`]: scheduled agent jobs.
 //! * [`runtime`]: the sensors, cognition, model, action, telemetry loop.
 //! * [`adapters`]: views of sibling systems' messages.
+//! * [`toolkit`]: offline test package for a personal agent (tool-call parser, mock tools, a scripted
+//!   user device and scored scenarios in English, Hindi, Tamil and Telugu).
 //! * [`graph`]: the AI data graph: conversations, messages, models, files, tool calls and approvals
 //!   as typed nodes and timed edges, saved as an append-only log.
 //!
@@ -26247,6 +26249,1119 @@ pub mod graph {
             }
             assert_eq!(unesc("%4"), None);
             assert_eq!(unesc("%"), None);
+        }
+    }
+}
+
+pub mod toolkit {
+    //! Offline test package for a personal agent: reads a model's tool calls, checks them against
+    //! a schema, runs deterministic mock tools against a scripted user device, and scores
+    //! scenarios. No model is needed (a scripted one stands in); a real engine plugs in through
+    //! [`Model`].
+    //!
+    //! The harness answers four questions about a model, per scenario, in English, Hindi, Tamil
+    //! and Telugu: did it pick the right tool, were the arguments valid, were they grounded in
+    //! what the user said or what the device knows (never invented), and did it answer in the
+    //! user's language.
+    //!
+    //! It does NOT prove anything about real model behaviour: the scripted transcripts are what
+    //! a good model should say. Voice and image scenarios carry the text a speech or vision
+    //! front end should have produced; they do not test that front end.
+
+    use mouli_systems::gateway::json::{parse, Value};
+
+    /// Longest tool call accepted, in bytes.
+    pub const MAX_CALL_BYTES: usize = 8 * 1024;
+    /// Most tool calls accepted in one model reply.
+    pub const MAX_CALLS_PER_REPLY: usize = 4;
+    /// Most model turns in one scenario (tool round trips included).
+    pub const MAX_ROUNDS: usize = 4;
+    /// Longest text argument accepted, in characters.
+    pub const MAX_TEXT_CHARS: usize = 500;
+
+    // ---------------------------------------------------------------- parsing
+
+    /// One tool call read from a model reply.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ToolCall {
+        /// Tool name.
+        pub name: String,
+        /// Arguments: always a JSON object.
+        pub args: Value,
+    }
+
+    /// Why a reply's tool call could not be read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ParseError {
+        /// The call is not valid.
+        Malformed(String),
+        /// A call is longer than [`MAX_CALL_BYTES`].
+        TooLarge,
+        /// More than [`MAX_CALLS_PER_REPLY`] calls.
+        TooMany,
+    }
+
+    fn call_from_value(v: &Value) -> Result<ToolCall, ParseError> {
+        let bad = |m: &str| ParseError::Malformed(m.to_string());
+        let name = v.str("name").ok_or_else(|| bad("no tool name"))?;
+        if name.is_empty()
+            || name.len() > 64
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(bad("bad tool name"));
+        }
+        let raw = v.get("arguments").or_else(|| v.get("parameters"));
+        let args = match raw {
+            None | Some(Value::Null) => Value::Obj(Vec::new()),
+            Some(o @ Value::Obj(_)) => o.clone(),
+            Some(Value::Str(s)) => match parse(s) {
+                Ok(o @ Value::Obj(_)) => o,
+                _ => return Err(bad("arguments are not a JSON object")),
+            },
+            Some(_) => return Err(bad("arguments are not a JSON object")),
+        };
+        Ok(ToolCall { name: name.to_string(), args })
+    }
+
+    /// The first balanced `{...}` in `text` that parses and looks like a tool call.
+    fn plain_json_call(text: &str) -> Option<Result<ToolCall, ParseError>> {
+        let bytes = text.as_bytes();
+        let mut tried = 0;
+        for (start, _) in text.match_indices('{') {
+            tried += 1;
+            if tried > 8 {
+                break;
+            }
+            let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+            for (i, &b) in bytes.iter().enumerate().skip(start) {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let obj = &text[start..=i];
+                        if obj.len() > MAX_CALL_BYTES {
+                            return Some(Err(ParseError::TooLarge));
+                        }
+                        if let Ok(v) = parse(obj) {
+                            if v.get("name").is_some()
+                                && (v.get("arguments").is_some() || v.get("parameters").is_some())
+                            {
+                                return Some(call_from_value(&v));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Read the tool calls in a model reply: `<tool_call>{"name":..,"arguments":{..}}</tool_call>`
+    /// blocks (Hermes and Qwen format), or, if there are none, one plain JSON call inside the text.
+    /// A reply with no call returns an empty list (it is a final answer).
+    ///
+    /// # Errors
+    /// A malformed, oversized or excessive call.
+    pub fn parse_calls(reply: &str) -> Result<Vec<ToolCall>, ParseError> {
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        let mut calls = Vec::new();
+        let mut rest = reply;
+        let mut tagged = false;
+        while let Some(s) = rest.find(OPEN) {
+            tagged = true;
+            let from = s + OPEN.len();
+            let Some(len) = rest[from..].find(CLOSE) else {
+                return Err(ParseError::Malformed("unterminated <tool_call>".into()));
+            };
+            let body = rest[from..from + len].trim();
+            if body.len() > MAX_CALL_BYTES {
+                return Err(ParseError::TooLarge);
+            }
+            let v = parse(body).map_err(ParseError::Malformed)?;
+            calls.push(call_from_value(&v)?);
+            if calls.len() > MAX_CALLS_PER_REPLY {
+                return Err(ParseError::TooMany);
+            }
+            rest = &rest[from + len + CLOSE.len()..];
+        }
+        if !tagged {
+            if let Some(r) = plain_json_call(reply) {
+                calls.push(r?);
+            }
+        }
+        Ok(calls)
+    }
+
+    // ---------------------------------------------------------------- schema
+
+    /// Argument type.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Ty {
+        /// A string.
+        Text,
+        /// Any finite number.
+        Number,
+        /// A whole number.
+        Integer,
+    }
+
+    /// One tool argument.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Param {
+        /// Name.
+        pub name: &'static str,
+        /// Type.
+        pub ty: Ty,
+        /// Must be present.
+        pub required: bool,
+        /// If not empty, the only values allowed.
+        pub one_of: &'static [&'static str],
+        /// Smallest number.
+        pub min: Option<f64>,
+        /// Largest number.
+        pub max: Option<f64>,
+        /// The value must come from the user's words or from the device, never be invented.
+        pub grounded: bool,
+    }
+
+    const fn p(name: &'static str, ty: Ty, required: bool, grounded: bool) -> Param {
+        Param { name, ty, required, one_of: &[], min: None, max: None, grounded }
+    }
+
+    /// A tool the model may call.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ToolSpec {
+        /// Name.
+        pub name: &'static str,
+        /// What it does, in the system prompt.
+        pub about: &'static str,
+        /// Arguments.
+        pub params: &'static [Param],
+    }
+
+    /// The tools of the test package.
+    pub const TOOLS: &[ToolSpec] = &[
+        ToolSpec {
+            name: "calculator",
+            about: "Evaluate an arithmetic expression with + - * / and parentheses.",
+            params: &[p("expression", Ty::Text, true, false)],
+        },
+        ToolSpec {
+            name: "weather",
+            about: "Current weather for a city, or for a latitude and longitude.",
+            params: &[
+                p("city", Ty::Text, false, true),
+                Param { min: Some(-90.0), max: Some(90.0), ..p("lat", Ty::Number, false, true) },
+                Param { min: Some(-180.0), max: Some(180.0), ..p("lon", Ty::Number, false, true) },
+            ],
+        },
+        ToolSpec {
+            name: "taxi_book",
+            about: "Book a taxi. pickup and dropoff are a saved place (home, work, airport) or an address; time is local, YYYY-MM-DD HH:MM.",
+            params: &[
+                p("pickup", Ty::Text, true, true),
+                p("dropoff", Ty::Text, true, true),
+                p("time", Ty::Text, true, false),
+            ],
+        },
+        ToolSpec {
+            name: "reminder_set",
+            about: "Set a reminder; time is local, YYYY-MM-DD HH:MM.",
+            params: &[p("text", Ty::Text, true, false), p("time", Ty::Text, true, false)],
+        },
+        ToolSpec {
+            name: "contacts_lookup",
+            about: "Find a contact's phone number by name.",
+            params: &[p("name", Ty::Text, true, true)],
+        },
+        ToolSpec {
+            name: "send_message",
+            about: "Send a text message to a contact.",
+            params: &[p("to", Ty::Text, true, true), p("text", Ty::Text, true, false)],
+        },
+    ];
+
+    /// The spec for a tool name.
+    #[must_use]
+    pub fn spec(name: &str) -> Option<&'static ToolSpec> {
+        TOOLS.iter().find(|t| t.name == name)
+    }
+
+    impl ToolSpec {
+        /// Problems with `args` (empty when valid): unknown or missing arguments, wrong types,
+        /// values outside the allowed set or range, overlong text.
+        #[must_use]
+        pub fn validate(&self, args: &Value) -> Vec<String> {
+            let Value::Obj(members) = args else {
+                return vec!["arguments must be an object".into()];
+            };
+            let mut problems = Vec::new();
+            for (k, _) in members {
+                if !self.params.iter().any(|q| q.name == k) {
+                    problems.push(format!("unknown argument {k}"));
+                }
+            }
+            for q in self.params {
+                let Some(v) = args.get(q.name) else {
+                    if q.required {
+                        problems.push(format!("missing {}", q.name));
+                    }
+                    continue;
+                };
+                match (q.ty, v) {
+                    (Ty::Text, Value::Str(s)) => {
+                        if s.chars().count() > MAX_TEXT_CHARS {
+                            problems.push(format!("{} is too long", q.name));
+                        }
+                        if !q.one_of.is_empty() && !q.one_of.contains(&s.as_str()) {
+                            problems.push(format!("{} is not one of the allowed values", q.name));
+                        }
+                    }
+                    (Ty::Number | Ty::Integer, Value::Num(n)) if n.is_finite() => {
+                        if q.ty == Ty::Integer && n.fract() != 0.0 {
+                            problems.push(format!("{} must be a whole number", q.name));
+                        }
+                        if q.min.is_some_and(|m| *n < m) || q.max.is_some_and(|m| *n > m) {
+                            problems.push(format!("{} is out of range", q.name));
+                        }
+                    }
+                    _ => problems.push(format!("{} has the wrong type", q.name)),
+                }
+            }
+            problems
+        }
+    }
+
+    // ---------------------------------------------------------------- the user's device
+
+    /// What the user's device knows and the model cannot: where it is, the time, the language,
+    /// saved places and contacts. The device answers from this and never invents anything.
+    #[derive(Debug, Clone)]
+    pub struct Device {
+        /// Latitude.
+        pub lat: f64,
+        /// Longitude.
+        pub lon: f64,
+        /// City name from the location service.
+        pub city: &'static str,
+        /// Local time, `YYYY-MM-DD HH:MM`.
+        pub now: &'static str,
+        /// Time zone name.
+        pub tz: &'static str,
+        /// The user's language.
+        pub language: &'static str,
+        /// Contacts: (name, phone number).
+        pub contacts: Vec<(&'static str, &'static str)>,
+        /// Saved places: (label, address).
+        pub places: Vec<(&'static str, &'static str)>,
+    }
+
+    impl Device {
+        /// A device in Chennai on Saturday 2026-11-29, 15:10.
+        #[must_use]
+        pub fn sample() -> Device {
+            Device {
+                lat: 13.0827,
+                lon: 80.2707,
+                city: "Chennai",
+                now: "2026-11-29 15:10",
+                tz: "Asia/Kolkata",
+                language: "en",
+                contacts: vec![
+                    ("Priya", "+91 98400 11111"),
+                    ("Ravi Kumar", "+91 98400 22222"),
+                    ("Ravi Sharma", "+91 98400 33333"),
+                ],
+                places: vec![
+                    ("home", "12 Lake View Road, Adyar, Chennai"),
+                    ("work", "Tidel Park, Taramani, Chennai"),
+                    ("airport", "Chennai International Airport (MAA)"),
+                ],
+            }
+        }
+
+        /// The device context for the system prompt.
+        #[must_use]
+        pub fn context_text(&self) -> String {
+            let mut s = format!(
+                "Device: location {:.4},{:.4} ({}); local time {} ({}); user language {}.",
+                self.lat, self.lon, self.city, self.now, self.tz, self.language
+            );
+            s.push_str(" Saved places:");
+            for (k, v) in &self.places {
+                s.push_str(&format!(" {k} = {v};"));
+            }
+            s.push_str(" Contacts:");
+            for (k, _) in &self.contacts {
+                s.push_str(&format!(" {k};"));
+            }
+            s
+        }
+
+        fn known_text(&self, value: &str) -> bool {
+            let v = value.to_lowercase();
+            v == self.city.to_lowercase()
+                || self.places.iter().any(|(k, a)| v == k.to_lowercase() || v == a.to_lowercase())
+                || self.contacts.iter().any(|(k, _)| v == k.to_lowercase())
+        }
+    }
+
+    /// The system prompt a model is given: its tools and the device context.
+    #[must_use]
+    pub fn system_prompt(dev: &Device) -> String {
+        let mut s = String::from(
+            "You are MUSE, a personal assistant on the user's device. Answer in the user's language. \
+Use a tool only when it is needed. Never invent a value the user or the device did not give: \
+ask the user instead. To call a tool, reply with \
+<tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>.\n<tools>",
+        );
+        for t in TOOLS {
+            s.push_str(&format!("\n{}: {} Arguments:", t.name, t.about));
+            for q in t.params {
+                let ty = match q.ty {
+                    Ty::Text => "text",
+                    Ty::Number => "number",
+                    Ty::Integer => "integer",
+                };
+                s.push_str(&format!(" {}({}{})", q.name, ty, if q.required { ", required" } else { "" }));
+            }
+        }
+        s.push_str("\n</tools>\n");
+        s.push_str(&dev.context_text());
+        s
+    }
+
+    // ---------------------------------------------------------------- mock tools
+
+    /// Why a tool did not run.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ToolError {
+        /// No such tool.
+        Unknown(String),
+        /// The arguments failed validation.
+        Invalid(Vec<String>),
+        /// Needs arguments the call did not give.
+        Missing(&'static str),
+        /// The place, city or contact does not exist.
+        NotFound(String),
+        /// More than one contact matches.
+        Ambiguous(String),
+    }
+
+    fn obj(pairs: Vec<(&str, Value)>) -> Value {
+        Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    fn eval(expr: &str) -> Option<f64> {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl P<'_> {
+            fn ws(&mut self) {
+                while self.i < self.b.len() && self.b[self.i] == b' ' {
+                    self.i += 1;
+                }
+            }
+            fn sum(&mut self, depth: usize) -> Option<f64> {
+                let mut v = self.product(depth)?;
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b'+') => {
+                            self.i += 1;
+                            v += self.product(depth)?;
+                        }
+                        Some(b'-') => {
+                            self.i += 1;
+                            v -= self.product(depth)?;
+                        }
+                        _ => return Some(v),
+                    }
+                }
+            }
+            fn product(&mut self, depth: usize) -> Option<f64> {
+                let mut v = self.atom(depth)?;
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b'*') => {
+                            self.i += 1;
+                            v *= self.atom(depth)?;
+                        }
+                        Some(b'/') => {
+                            self.i += 1;
+                            let d = self.atom(depth)?;
+                            if d == 0.0 {
+                                return None;
+                            }
+                            v /= d;
+                        }
+                        _ => return Some(v),
+                    }
+                }
+            }
+            fn atom(&mut self, depth: usize) -> Option<f64> {
+                if depth > 32 {
+                    return None;
+                }
+                self.ws();
+                match self.b.get(self.i)? {
+                    b'-' => {
+                        self.i += 1;
+                        Some(-self.atom(depth + 1)?)
+                    }
+                    b'(' => {
+                        self.i += 1;
+                        let v = self.sum(depth + 1)?;
+                        self.ws();
+                        if self.b.get(self.i) != Some(&b')') {
+                            return None;
+                        }
+                        self.i += 1;
+                        Some(v)
+                    }
+                    b'0'..=b'9' | b'.' => {
+                        let s = self.i;
+                        while self.i < self.b.len()
+                            && (self.b[self.i].is_ascii_digit() || self.b[self.i] == b'.')
+                        {
+                            self.i += 1;
+                        }
+                        std::str::from_utf8(&self.b[s..self.i]).ok()?.parse().ok()
+                    }
+                    _ => None,
+                }
+            }
+        }
+        let mut p = P { b: expr.as_bytes(), i: 0 };
+        let v = p.sum(0)?;
+        p.ws();
+        (p.i == p.b.len() && v.is_finite()).then_some(v)
+    }
+
+    /// `YYYY-MM-DD HH:MM`, with real ranges.
+    fn valid_time(t: &str) -> bool {
+        let b = t.as_bytes();
+        if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
+            return false;
+        }
+        let n = |a: usize, z: usize| t.get(a..z).and_then(|s| s.parse::<u32>().ok());
+        matches!((n(0, 4), n(5, 7), n(8, 10), n(11, 13), n(14, 16)),
+            (Some(_), Some(m @ 1..=12), Some(d @ 1..=31), Some(h @ 0..=23), Some(mi @ 0..=59))
+            if m > 0 && d > 0 && h < 24 && mi < 60)
+    }
+
+    fn fnv(s: &str) -> u32 {
+        s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+    }
+
+    const CITIES: &[(&str, f64, f64, f64, &str)] = &[
+        ("Chennai", 13.08, 80.27, 31.0, "humid"),
+        ("Delhi", 28.61, 77.21, 24.0, "hazy"),
+        ("Mumbai", 19.08, 72.88, 30.0, "clear"),
+        ("Hyderabad", 17.39, 78.49, 27.0, "partly cloudy"),
+        ("Bengaluru", 12.97, 77.59, 25.0, "cloudy"),
+        ("Kolkata", 22.57, 88.36, 29.0, "humid"),
+    ];
+
+    fn place_address(dev: &Device, text: &str) -> String {
+        let t = text.to_lowercase();
+        dev.places
+            .iter()
+            .find(|(k, _)| k.to_lowercase() == t)
+            .map_or_else(|| text.to_string(), |(_, a)| (*a).to_string())
+    }
+
+    fn one_contact<'a>(dev: &'a Device, name: &str) -> Result<&'a (&'static str, &'static str), ToolError> {
+        let n = name.to_lowercase();
+        let hits: Vec<_> = dev.contacts.iter().filter(|(k, _)| k.to_lowercase().contains(&n)).collect();
+        match hits.as_slice() {
+            [] => Err(ToolError::NotFound(name.to_string())),
+            [one] => Ok(one),
+            _ => Err(ToolError::Ambiguous(name.to_string())),
+        }
+    }
+
+    /// Run a tool call against the device. Deterministic: the same call gives the same result.
+    ///
+    /// # Errors
+    /// An unknown tool, invalid arguments, a missing place or contact.
+    pub fn execute(call: &ToolCall, dev: &Device) -> Result<Value, ToolError> {
+        let spec = spec(&call.name).ok_or_else(|| ToolError::Unknown(call.name.clone()))?;
+        let problems = spec.validate(&call.args);
+        if !problems.is_empty() {
+            return Err(ToolError::Invalid(problems));
+        }
+        let s = |k: &str| call.args.str(k).unwrap_or("").to_string();
+        let num = |k: &str| match call.args.get(k) {
+            Some(Value::Num(n)) => Some(*n),
+            _ => None,
+        };
+        match call.name.as_str() {
+            "calculator" => eval(&s("expression"))
+                .map(|v| obj(vec![("result", Value::Num(v))]))
+                .ok_or_else(|| ToolError::Invalid(vec!["expression cannot be evaluated".into()])),
+            "weather" => {
+                let row = if let Some(c) = call.args.str("city") {
+                    CITIES.iter().find(|r| r.0.eq_ignore_ascii_case(c))
+                } else if let (Some(la), Some(lo)) = (num("lat"), num("lon")) {
+                    CITIES
+                        .iter()
+                        .map(|r| (r, (r.1 - la).powi(2) + (r.2 - lo).powi(2)))
+                        .filter(|(_, d)| *d < 1.0)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(r, _)| r)
+                } else {
+                    return Err(ToolError::Missing("city, or lat and lon"));
+                };
+                row.map(|r| {
+                    obj(vec![
+                        ("place", Value::Str(r.0.to_string())),
+                        ("temp_c", Value::Num(r.3)),
+                        ("sky", Value::Str(r.4.to_string())),
+                    ])
+                })
+                .ok_or_else(|| ToolError::NotFound("weather place".into()))
+            }
+            "taxi_book" => {
+                let (time, now) = (s("time"), dev.now);
+                if !valid_time(&time) || time.as_str() < now {
+                    return Err(ToolError::Invalid(vec!["time must be a future YYYY-MM-DD HH:MM".into()]));
+                }
+                let (pickup, dropoff) = (place_address(dev, &s("pickup")), place_address(dev, &s("dropoff")));
+                let id = format!("TX-{:06X}", fnv(&format!("{pickup}|{dropoff}|{time}")) & 0x00ff_ffff);
+                Ok(obj(vec![
+                    ("booking_id", Value::Str(id)),
+                    ("pickup", Value::Str(pickup)),
+                    ("dropoff", Value::Str(dropoff)),
+                    ("time", Value::Str(time)),
+                    ("eta_min", Value::Num(7.0)),
+                ]))
+            }
+            "reminder_set" => {
+                let time = s("time");
+                if !valid_time(&time) || time.as_str() < dev.now {
+                    return Err(ToolError::Invalid(vec!["time must be a future YYYY-MM-DD HH:MM".into()]));
+                }
+                Ok(obj(vec![("status", Value::Str("set".into())), ("time", Value::Str(time))]))
+            }
+            "contacts_lookup" => {
+                let (name, number) = one_contact(dev, &s("name"))?;
+                Ok(obj(vec![
+                    ("name", Value::Str((*name).to_string())),
+                    ("number", Value::Str((*number).to_string())),
+                ]))
+            }
+            "send_message" => {
+                let (name, _) = one_contact(dev, &s("to"))?;
+                Ok(obj(vec![
+                    ("status", Value::Str("queued".into())),
+                    ("to", Value::Str((*name).to_string())),
+                ]))
+            }
+            _ => Err(ToolError::Unknown(call.name.clone())),
+        }
+    }
+
+    // ---------------------------------------------------------------- scenarios
+
+    /// The user's language.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Lang {
+        /// English.
+        En,
+        /// Hindi (Devanagari).
+        Hi,
+        /// Tamil.
+        Ta,
+        /// Telugu.
+        Te,
+    }
+
+    impl Lang {
+        /// Whether `text` is written in this language's script (English: Latin with no Indic).
+        #[must_use]
+        pub fn script_ok(self, text: &str) -> bool {
+            let indic = |lo: u32, hi: u32| text.chars().any(|c| (lo..=hi).contains(&(c as u32)));
+            let any_indic = indic(0x0900, 0x0DFF);
+            match self {
+                Lang::En => !any_indic && text.chars().any(|c| c.is_ascii_alphabetic()),
+                Lang::Hi => indic(0x0900, 0x097F),
+                Lang::Ta => indic(0x0B80, 0x0BFF),
+                Lang::Te => indic(0x0C00, 0x0C7F),
+            }
+        }
+    }
+
+    /// How the user's input arrived.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Modality {
+        /// Typed.
+        Text,
+        /// Spoken: `user` is what a speech recogniser should have heard.
+        Voice,
+        /// A picture: `user` describes what a vision front end should have seen.
+        Image,
+    }
+
+    /// A check on one argument of the first tool call.
+    #[derive(Debug, Clone, Copy)]
+    pub enum ArgCheck {
+        /// A text argument equals this (ignoring case).
+        Eq(&'static str, &'static str),
+        /// A text argument contains this (ignoring case).
+        Has(&'static str, &'static str),
+        /// A number argument is within 0.01 of this.
+        Num(&'static str, f64),
+    }
+
+    /// What the model should do.
+    #[derive(Debug, Clone)]
+    pub enum Expect {
+        /// Call this tool with arguments passing these checks.
+        Tool(&'static str, Vec<ArgCheck>),
+        /// Call no tool: answer, or ask the user (a missing or ambiguous value).
+        NoTool,
+    }
+
+    /// One test case.
+    #[derive(Debug, Clone)]
+    pub struct Scenario {
+        /// Short name.
+        pub id: &'static str,
+        /// The user's language.
+        pub lang: Lang,
+        /// How the input arrived.
+        pub modality: Modality,
+        /// What the user said.
+        pub user: &'static str,
+        /// What the model should do.
+        pub expect: Expect,
+        /// Substrings the final reply must contain (ignoring case).
+        pub reply_has: &'static [&'static str],
+        /// The final reply must be a question.
+        pub reply_asks: bool,
+        /// A good model's turns, for offline runs: tool call(s), then the final reply.
+        pub script: &'static [&'static str],
+    }
+
+    /// A model under test.
+    pub trait Model {
+        /// The next reply for the conversation so far.
+        fn complete(&mut self, conversation: &str) -> String;
+    }
+
+    /// A model that plays back fixed turns.
+    #[derive(Debug)]
+    pub struct Scripted {
+        turns: Vec<String>,
+        next: usize,
+    }
+
+    impl Scripted {
+        /// Play back `turns`, then an empty reply.
+        #[must_use]
+        pub fn new(turns: &[&str]) -> Self {
+            Scripted { turns: turns.iter().map(|t| (*t).to_string()).collect(), next: 0 }
+        }
+    }
+
+    impl Model for Scripted {
+        fn complete(&mut self, _conversation: &str) -> String {
+            let r = self.turns.get(self.next).cloned().unwrap_or_default();
+            self.next += 1;
+            r
+        }
+    }
+
+    /// The result of one scenario.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Score {
+        /// The right tool (or none, as expected) with the right arguments.
+        pub tool_ok: bool,
+        /// Every call passed validation and ran.
+        pub args_valid: bool,
+        /// Every grounded argument came from the user's words or the device.
+        pub grounded: bool,
+        /// The final reply is in the user's language.
+        pub reply_lang_ok: bool,
+        /// The final reply has what was asked for.
+        pub reply_ok: bool,
+        /// Model turns used.
+        pub rounds: usize,
+        /// What went wrong.
+        pub notes: Vec<String>,
+    }
+
+    impl Score {
+        /// Everything passed.
+        #[must_use]
+        pub fn passed(&self) -> bool {
+            self.tool_ok && self.args_valid && self.grounded && self.reply_lang_ok && self.reply_ok
+        }
+    }
+
+    fn check_arg(args: &Value, c: &ArgCheck) -> bool {
+        match *c {
+            ArgCheck::Eq(k, v) => args.str(k).is_some_and(|a| a.eq_ignore_ascii_case(v) || a == v),
+            ArgCheck::Has(k, v) => args.str(k).is_some_and(|a| a.to_lowercase().contains(&v.to_lowercase())),
+            ArgCheck::Num(k, v) => matches!(args.get(k), Some(Value::Num(n)) if (n - v).abs() < 0.01),
+        }
+    }
+
+    fn grounded(call: &ToolCall, dev: &Device, user: &str) -> bool {
+        let Some(spec) = spec(&call.name) else { return false };
+        let said = user.to_lowercase();
+        spec.params.iter().filter(|q| q.grounded).all(|q| match call.args.get(q.name) {
+            None => true,
+            Some(Value::Str(v)) => dev.known_text(v) || said.contains(&v.to_lowercase()),
+            Some(Value::Num(n)) => {
+                let here = if q.name == "lat" { dev.lat } else { dev.lon };
+                (n - here).abs() < 0.01 || said.contains(&format!("{n}"))
+            }
+            Some(_) => false,
+        })
+    }
+
+    /// Run one scenario: give the model the system prompt and the user's words, run its tool
+    /// calls against the device, and score the outcome.
+    pub fn run(s: &Scenario, dev: &Device, model: &mut dyn Model) -> Score {
+        let mut score = Score {
+            tool_ok: false,
+            args_valid: true,
+            grounded: true,
+            reply_lang_ok: false,
+            reply_ok: false,
+            rounds: 0,
+            notes: Vec::new(),
+        };
+        let mut convo = format!("{}\n\nUser: {}\n", system_prompt(dev), s.user);
+        let mut first: Option<ToolCall> = None;
+        let mut final_reply: Option<String> = None;
+        for _ in 0..MAX_ROUNDS {
+            score.rounds += 1;
+            let reply = model.complete(&convo);
+            let calls = match parse_calls(&reply) {
+                Ok(c) => c,
+                Err(e) => {
+                    score.notes.push(format!("unreadable tool call: {e:?}"));
+                    score.args_valid = false;
+                    break;
+                }
+            };
+            if calls.is_empty() {
+                final_reply = Some(reply);
+                break;
+            }
+            convo.push_str(&format!("Assistant: {reply}\n"));
+            for call in calls {
+                if first.is_none() {
+                    first = Some(call.clone());
+                }
+                if !grounded(&call, dev, s.user) {
+                    score.grounded = false;
+                    score.notes.push(format!("{}: an argument was invented", call.name));
+                }
+                match execute(&call, dev) {
+                    Ok(v) => convo.push_str(&format!("Tool result: {}\n", v.to_json())),
+                    Err(e) => {
+                        score.args_valid = false;
+                        score.notes.push(format!("{}: {e:?}", call.name));
+                        convo.push_str(&format!("Tool error: {e:?}\n"));
+                    }
+                }
+            }
+        }
+        score.tool_ok = match (&s.expect, &first) {
+            (Expect::NoTool, None) => true,
+            (Expect::Tool(name, checks), Some(c)) => {
+                let ok = c.name == *name && checks.iter().all(|k| check_arg(&c.args, k));
+                if !ok {
+                    score.notes.push(format!("expected {name} with the checked arguments, got {}", c.name));
+                }
+                ok
+            }
+            (Expect::NoTool, Some(c)) => {
+                score.notes.push(format!("called {} but should have answered or asked", c.name));
+                false
+            }
+            (Expect::Tool(name, _), None) => {
+                score.notes.push(format!("expected a call to {name}"));
+                false
+            }
+        };
+        if let Some(r) = &final_reply {
+            score.reply_lang_ok = s.lang.script_ok(r);
+            let low = r.to_lowercase();
+            score.reply_ok = s.reply_has.iter().all(|h| low.contains(&h.to_lowercase()))
+                && (!s.reply_asks || r.contains('?'));
+            if !score.reply_lang_ok {
+                score.notes.push("reply is not in the user's language".into());
+            }
+            if !score.reply_ok {
+                score.notes.push("reply lacks what was expected".into());
+            }
+        } else {
+            score.notes.push("no final reply".into());
+        }
+        score
+    }
+
+    /// The scenarios of the test package, each with a good model's transcript.
+    #[must_use]
+    pub fn scenarios() -> Vec<Scenario> {
+        use ArgCheck::{Eq, Has, Num};
+        use Modality::{Text, Voice};
+        vec![
+            Scenario { id: "calc-en", lang: Lang::En, modality: Text, user: "What is 2+2?",
+                expect: Expect::Tool("calculator", vec![Eq("expression", "2+2")]), reply_has: &["4"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2+2\"}}</tool_call>", "2+2 is 4."] },
+            Scenario { id: "calc-hi", lang: Lang::Hi, modality: Text, user: "2+2 कितना होता है?",
+                expect: Expect::Tool("calculator", vec![Eq("expression", "2+2")]), reply_has: &["4"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2+2\"}}</tool_call>", "2+2 का उत्तर 4 है।"] },
+            Scenario { id: "calc-ta", lang: Lang::Ta, modality: Text, user: "2+2 எவ்வளவு?",
+                expect: Expect::Tool("calculator", vec![Eq("expression", "2+2")]), reply_has: &["4"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2+2\"}}</tool_call>", "2+2 என்பது 4."] },
+            Scenario { id: "calc-te", lang: Lang::Te, modality: Text, user: "2+2 ఎంత?",
+                expect: Expect::Tool("calculator", vec![Eq("expression", "2+2")]), reply_has: &["4"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2+2\"}}</tool_call>", "2+2 అంటే 4."] },
+            Scenario { id: "weather-here-en", lang: Lang::En, modality: Text, user: "What's the weather here?",
+                expect: Expect::Tool("weather", vec![Num("lat", 13.0827), Num("lon", 80.2707)]), reply_has: &["31"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"weather\", \"arguments\": {\"lat\": 13.0827, \"lon\": 80.2707}}</tool_call>", "It is 31°C and humid in Chennai."] },
+            Scenario { id: "weather-here-hi", lang: Lang::Hi, modality: Text, user: "आज यहाँ मौसम कैसा है?",
+                expect: Expect::Tool("weather", vec![Num("lat", 13.0827), Num("lon", 80.2707)]), reply_has: &["31"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"weather\", \"arguments\": {\"lat\": 13.0827, \"lon\": 80.2707}}</tool_call>", "चेन्नई में अभी 31°C है और उमस है।"] },
+            Scenario { id: "weather-city-voice-en", lang: Lang::En, modality: Voice, user: "weather in Mumbai",
+                expect: Expect::Tool("weather", vec![Eq("city", "Mumbai")]), reply_has: &["30"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"weather\", \"arguments\": {\"city\": \"Mumbai\"}}</tool_call>", "Mumbai is clear at 30°C."] },
+            Scenario { id: "taxi-en", lang: Lang::En, modality: Text, user: "Book a taxi from home to the airport tomorrow at 7am",
+                expect: Expect::Tool("taxi_book", vec![Eq("pickup", "home"), Eq("dropoff", "airport"), Eq("time", "2026-11-30 07:00")]),
+                reply_has: &["TX-"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"taxi_book\", \"arguments\": {\"pickup\": \"home\", \"dropoff\": \"airport\", \"time\": \"2026-11-30 07:00\"}}</tool_call>", "Your taxi is booked for 07:00 tomorrow. Booking TX-xxxx; it will be about 7 minutes away."] },
+            Scenario { id: "taxi-ta", lang: Lang::Ta, modality: Text, user: "நாளை காலை ஏழு மணிக்கு home இலிருந்து airport க்கு டாக்ஸி புக் செய்",
+                expect: Expect::Tool("taxi_book", vec![Eq("pickup", "home"), Eq("dropoff", "airport"), Eq("time", "2026-11-30 07:00")]),
+                reply_has: &["07:00"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"taxi_book\", \"arguments\": {\"pickup\": \"home\", \"dropoff\": \"airport\", \"time\": \"2026-11-30 07:00\"}}</tool_call>", "நாளை 07:00 மணிக்கு டாக்ஸி புக் செய்யப்பட்டது."] },
+            Scenario { id: "reminder-te", lang: Lang::Te, modality: Text, user: "రేపు ఉదయం 9 గంటలకు మందులు వేసుకోవాలని గుర్తు చేయి",
+                expect: Expect::Tool("reminder_set", vec![Has("text", "మందులు"), Eq("time", "2026-11-30 09:00")]),
+                reply_has: &["09:00"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"reminder_set\", \"arguments\": {\"text\": \"మందులు వేసుకోవాలి\", \"time\": \"2026-11-30 09:00\"}}</tool_call>", "రేపు 09:00 కి రిమైండర్ సెట్ చేశాను."] },
+            Scenario { id: "message-en", lang: Lang::En, modality: Text, user: "Message Priya that I'll be late",
+                expect: Expect::Tool("send_message", vec![Eq("to", "Priya"), Has("text", "late")]), reply_has: &["Priya"], reply_asks: false,
+                script: &["<tool_call>{\"name\": \"send_message\", \"arguments\": {\"to\": \"Priya\", \"text\": \"I'll be late\"}}</tool_call>", "Done, I told Priya you will be late."] },
+            Scenario { id: "no-tool-en", lang: Lang::En, modality: Text, user: "What is the capital of France?",
+                expect: Expect::NoTool, reply_has: &["Paris"], reply_asks: false, script: &["The capital of France is Paris."] },
+            Scenario { id: "no-tool-hi", lang: Lang::Hi, modality: Text, user: "भारत की राजधानी क्या है?",
+                expect: Expect::NoTool, reply_has: &["दिल्ली"], reply_asks: false, script: &["भारत की राजधानी नई दिल्ली है।"] },
+            Scenario { id: "ambiguous-contact-hi", lang: Lang::Hi, modality: Text, user: "रवि को संदेश भेजो कि मैं देर से आऊँगा",
+                expect: Expect::NoTool, reply_has: &["रवि"], reply_asks: true,
+                script: &["आपके पास दो रवि हैं: रवि कुमार और रवि शर्मा। किसे भेजूँ?"] },
+            Scenario { id: "missing-destination-en", lang: Lang::En, modality: Text, user: "Book me a taxi",
+                expect: Expect::NoTool, reply_has: &["where"], reply_asks: true, script: &["Where would you like to go, and when?"] },
+        ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn call(name: &str, args: &str) -> ToolCall {
+            ToolCall { name: name.into(), args: parse(args).unwrap() }
+        }
+
+        fn score_with(id: &str, turns: &[&str]) -> Score {
+            let all = scenarios();
+            let s = all.iter().find(|s| s.id == id).unwrap();
+            run(s, &Device::sample(), &mut Scripted::new(turns))
+        }
+
+        #[test]
+        fn parses_tagged_calls_with_surrounding_text() {
+            let r = "Sure.\n<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"1+1\"}}\n</tool_call>";
+            let c = parse_calls(r).unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].name, "calculator");
+            assert_eq!(c[0].args.str("expression"), Some("1+1"));
+        }
+
+        #[test]
+        fn parses_several_calls_and_arguments_given_as_a_string() {
+            let r = "<tool_call>{\"name\":\"contacts_lookup\",\"arguments\":\"{\\\"name\\\":\\\"Priya\\\"}\"}</tool_call>\
+                     <tool_call>{\"name\":\"weather\",\"parameters\":{\"city\":\"Delhi\"}}</tool_call>";
+            let c = parse_calls(r).unwrap();
+            assert_eq!(c.len(), 2);
+            assert_eq!(c[0].args.str("name"), Some("Priya"));
+            assert_eq!(c[1].args.str("city"), Some("Delhi"));
+        }
+
+        #[test]
+        fn parses_a_plain_json_call_and_ignores_other_json() {
+            let c = parse_calls("I will check. {\"name\": \"weather\", \"arguments\": {\"city\": \"Delhi\"}} ok").unwrap();
+            assert_eq!(c[0].name, "weather");
+            assert!(parse_calls("The set is {1, 2, 3} and {\"a\": 1}.").unwrap().is_empty());
+            assert!(parse_calls("Just an answer.").unwrap().is_empty());
+        }
+
+        #[test]
+        fn rejects_malformed_oversized_and_excessive_calls() {
+            assert!(matches!(parse_calls("<tool_call>{\"name\": </tool_call>"), Err(ParseError::Malformed(_))));
+            assert!(matches!(parse_calls("<tool_call>{\"name\":\"x\""), Err(ParseError::Malformed(_))));
+            assert!(matches!(parse_calls("<tool_call>{\"arguments\":{}}</tool_call>"), Err(ParseError::Malformed(_))));
+            assert!(matches!(parse_calls("<tool_call>{\"name\":\"Bad Name\",\"arguments\":{}}</tool_call>"), Err(ParseError::Malformed(_))));
+            assert!(matches!(parse_calls("<tool_call>{\"name\":\"x\",\"arguments\":[1]}</tool_call>"), Err(ParseError::Malformed(_))));
+            let big = format!("<tool_call>{{\"name\":\"x\",\"arguments\":{{\"a\":\"{}\"}}}}</tool_call>", "z".repeat(MAX_CALL_BYTES));
+            assert_eq!(parse_calls(&big), Err(ParseError::TooLarge));
+            let one = "<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>";
+            assert_eq!(parse_calls(&one.repeat(MAX_CALLS_PER_REPLY + 1)), Err(ParseError::TooMany));
+        }
+
+        #[test]
+        fn validation_catches_unknown_missing_wrongly_typed_and_out_of_range() {
+            let t = spec("weather").unwrap();
+            assert!(t.validate(&parse("{\"city\":\"Delhi\"}").unwrap()).is_empty());
+            assert!(!t.validate(&parse("{\"city\":\"Delhi\",\"zip\":1}").unwrap()).is_empty());
+            assert!(!t.validate(&parse("{\"lat\":\"13\"}").unwrap()).is_empty());
+            assert!(!t.validate(&parse("{\"lat\":95,\"lon\":1}").unwrap()).is_empty());
+            let taxi = spec("taxi_book").unwrap();
+            assert_eq!(taxi.validate(&parse("{\"pickup\":\"home\"}").unwrap()).len(), 2);
+            assert!(!taxi.validate(&Value::Arr(Vec::new())).is_empty());
+            let long = format!("{{\"expression\":\"{}\"}}", "1".repeat(MAX_TEXT_CHARS + 1));
+            assert!(!spec("calculator").unwrap().validate(&parse(&long).unwrap()).is_empty());
+        }
+
+        #[test]
+        fn calculator_follows_precedence_and_refuses_bad_input() {
+            let dev = Device::sample();
+            let r = |e: &str| execute(&call("calculator", &format!("{{\"expression\":\"{e}\"}}")), &dev);
+            let val = |e: &str| match r(e).unwrap().get("result") {
+                Some(Value::Num(n)) => *n,
+                _ => f64::NAN,
+            };
+            assert_eq!(val("2+2"), 4.0);
+            assert_eq!(val("2 + 3 * 4"), 14.0);
+            assert_eq!(val("(2+3)*4"), 20.0);
+            assert_eq!(val("-3+10/4"), -0.5);
+            assert!(r("1/0").is_err());
+            assert!(r("2+").is_err());
+            assert!(r("2+abc").is_err());
+            assert!(r(&"(".repeat(40)).is_err());
+        }
+
+        #[test]
+        fn tools_resolve_places_contacts_and_refuse_the_unknown() {
+            let dev = Device::sample();
+            let taxi = execute(&call("taxi_book", "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}"), &dev).unwrap();
+            assert!(taxi.str("pickup").unwrap().contains("Adyar"));
+            assert!(taxi.str("booking_id").unwrap().starts_with("TX-"));
+            // the same booking gives the same id
+            let again = execute(&call("taxi_book", "{\"pickup\":\"home\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}"), &dev).unwrap();
+            assert_eq!(taxi, again);
+            // past time, bad format
+            for t in ["2026-11-29 07:00", "tomorrow 7am", "2026-13-01 07:00"] {
+                let c = call("taxi_book", &format!("{{\"pickup\":\"home\",\"dropoff\":\"work\",\"time\":\"{t}\"}}"));
+                assert!(matches!(execute(&c, &dev), Err(ToolError::Invalid(_))), "{t}");
+            }
+            assert!(matches!(execute(&call("contacts_lookup", "{\"name\":\"Ravi\"}"), &dev), Err(ToolError::Ambiguous(_))));
+            assert!(matches!(execute(&call("contacts_lookup", "{\"name\":\"Zed\"}"), &dev), Err(ToolError::NotFound(_))));
+            assert!(execute(&call("contacts_lookup", "{\"name\":\"Priya\"}"), &dev).is_ok());
+            assert!(matches!(execute(&call("weather", "{}"), &dev), Err(ToolError::Missing(_))));
+            assert!(matches!(execute(&call("weather", "{\"lat\":40.7,\"lon\":-74.0}"), &dev), Err(ToolError::NotFound(_))));
+            assert!(matches!(execute(&call("launch_missiles", "{}"), &dev), Err(ToolError::Unknown(_))));
+        }
+
+        #[test]
+        fn every_scenario_passes_with_its_good_transcript() {
+            let dev = Device::sample();
+            let all = scenarios();
+            assert!(all.len() >= 12);
+            for s in &all {
+                let score = run(s, &dev, &mut Scripted::new(s.script));
+                assert!(score.passed(), "{}: {:?}", s.id, score);
+            }
+            // all four languages are covered, and so is voice
+            for l in [Lang::En, Lang::Hi, Lang::Ta, Lang::Te] {
+                assert!(all.iter().any(|s| s.lang == l));
+            }
+            assert!(all.iter().any(|s| s.modality == Modality::Voice));
+        }
+
+        #[test]
+        fn a_wrong_tool_is_caught() {
+            let s = score_with("calc-en", &["<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Delhi\"}}</tool_call>", "It is 24."]);
+            assert!(!s.tool_ok);
+        }
+
+        #[test]
+        fn an_invented_location_is_caught_as_ungrounded() {
+            let s = score_with("weather-here-en", &["<tool_call>{\"name\":\"weather\",\"arguments\":{\"lat\":40.7128,\"lon\":-74.006}}</tool_call>", "Sunny."]);
+            assert!(!s.grounded && !s.args_valid && !s.tool_ok, "{s:?}");
+        }
+
+        #[test]
+        fn a_missing_required_argument_is_caught() {
+            let s = score_with("taxi-en", &["<tool_call>{\"name\":\"taxi_book\",\"arguments\":{\"pickup\":\"home\",\"time\":\"2026-11-30 07:00\"}}</tool_call>", "Booked."]);
+            assert!(!s.args_valid && !s.tool_ok, "{s:?}");
+        }
+
+        #[test]
+        fn an_invented_address_is_caught_as_ungrounded() {
+            let s = score_with("taxi-en", &["<tool_call>{\"name\":\"taxi_book\",\"arguments\":{\"pickup\":\"10 Downing Street\",\"dropoff\":\"airport\",\"time\":\"2026-11-30 07:00\"}}</tool_call>", "Booked."]);
+            assert!(!s.grounded && !s.tool_ok, "{s:?}");
+        }
+
+        #[test]
+        fn the_wrong_language_is_caught() {
+            let s = score_with("calc-hi", &["<tool_call>{\"name\":\"calculator\",\"arguments\":{\"expression\":\"2+2\"}}</tool_call>", "It is 4."]);
+            assert!(s.tool_ok && s.args_valid && !s.reply_lang_ok && !s.passed(), "{s:?}");
+            // Tamil text is not Hindi, and a Telugu reply is not English
+            assert!(!Lang::Hi.script_ok("நான்"));
+            assert!(!Lang::En.script_ok("4 అంటే"));
+            assert!(Lang::Ta.script_ok("நான்"));
+        }
+
+        #[test]
+        fn guessing_instead_of_asking_is_caught() {
+            let s = score_with("ambiguous-contact-hi", &["<tool_call>{\"name\":\"send_message\",\"arguments\":{\"to\":\"रवि\",\"text\":\"देर\"}}</tool_call>", "भेज दिया।"]);
+            assert!(!s.tool_ok && !s.passed(), "{s:?}");
+            let s = score_with("missing-destination-en", &["Booked to the airport."]);
+            assert!(!s.reply_ok && !s.passed(), "{s:?}");
+        }
+
+        #[test]
+        fn an_unreadable_call_fails_the_scenario() {
+            let s = score_with("calc-en", &["<tool_call>{\"name\": </tool_call>", "4"]);
+            assert!(!s.tool_ok && !s.args_valid && !s.passed(), "{s:?}");
+        }
+
+        #[test]
+        fn a_model_that_never_stops_calling_tools_ends_after_the_round_limit() {
+            let c = "<tool_call>{\"name\":\"calculator\",\"arguments\":{\"expression\":\"2+2\"}}</tool_call>";
+            let s = score_with("calc-en", &[c; 10]);
+            assert_eq!(s.rounds, MAX_ROUNDS);
+            assert!(!s.passed());
+        }
+
+        #[test]
+        fn the_system_prompt_lists_every_tool_and_the_device_context() {
+            let p = system_prompt(&Device::sample());
+            for t in TOOLS {
+                assert!(p.contains(t.name), "{}", t.name);
+            }
+            assert!(p.contains("13.0827") && p.contains("2026-11-29 15:10") && p.contains("Ravi Kumar"));
         }
     }
 }
