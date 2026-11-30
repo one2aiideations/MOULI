@@ -3619,7 +3619,7 @@ pub mod quant {
         } else {
             1
         };
-        let acts = int8::supports(ty, cols).then(|| int8::quantize(x));
+        let acts = int8::supports(ty, cols).then(|| int8::quantize_pair(x));
         let acts = acts.as_ref();
         if threads <= 1 {
             return matvec_rows(ty, bytes, row_bytes, cols, x, acts, out);
@@ -3684,8 +3684,8 @@ pub mod quant {
             1
         };
         let per = rows.div_ceil(threads);
-        let acts: Option<Vec<int8::Acts>> =
-            int8::supports(ty, cols).then(|| xs.chunks_exact(cols).map(int8::quantize).collect());
+        let acts: Option<Vec<int8::Pair>> = int8::supports(ty, cols)
+            .then(|| xs.chunks_exact(cols).map(int8::quantize_pair).collect());
         let acts = acts.as_deref();
         let part = |start: usize, end: usize| -> Result<Vec<f32>, QuantError> {
             let mut tmp = vec![0.0f32; cols];
@@ -3834,7 +3834,7 @@ pub mod quant {
         row_bytes: usize,
         cols: usize,
         x: &[f32],
-        acts: Option<&int8::Acts>,
+        acts: Option<&int8::Pair>,
         out: &mut [f32],
     ) -> Result<(), QuantError> {
         if let Some(a) = acts {
@@ -4077,6 +4077,32 @@ pub mod quant {
             a
         }
 
+        /// Whether to round the input once (faster, a little less exact) instead of twice:
+        /// set `MOULI_FAST=1`. One 8-bit pass moved the likelihood of a token by about 0.03 in
+        /// a real-model check against llama.cpp; two passes match the float result.
+        fn fast() -> bool {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os("MOULI_FAST").is_some())
+        }
+
+        /// One input vector as one or two 8-bit passes (see [`quantize_pair`]).
+        pub(super) struct Pair(Acts, Option<Acts>);
+
+        /// The input rounded twice: the second 8-bit pass rounds what the first left over, so
+        /// the pair stands for the input to about 16 bits. Both passes are summed by the caller.
+        pub(super) fn quantize_pair(x: &[f32]) -> Pair {
+            let first = quantize(x);
+            if fast() {
+                return Pair(first, None);
+            }
+            let rest: Vec<f32> = x
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v - first.d[i / BLOCK] * f32::from(first.q[i]))
+                .collect();
+            Pair(first, Some(quantize(&rest)))
+        }
+
         /// One unpacked block: small integer weights, a scale and a minimum per run of 16.
         struct Block {
             w: [i8; BLOCK],
@@ -4172,33 +4198,29 @@ pub mod quant {
         }
 
         /// The dot products of one packed row with every vector in `acts`, written to `out`.
-        pub(super) fn row_dots(ty: super::GgmlType, row: &[u8], acts: &[Acts], out: &mut [f32]) {
+        pub(super) fn row_dots(ty: super::GgmlType, row: &[u8], acts: &[Pair], out: &mut [f32]) {
+            const PER: usize = 16;
+            for (group, outs) in acts.chunks(PER).zip(out.chunks_mut(PER)) {
+                let flat: Vec<&Acts> = group
+                    .iter()
+                    .flat_map(|p| std::iter::once(&p.0).chain(p.1.as_ref()))
+                    .collect();
+                let mut tmp = [0.0f32; 2 * PER];
+                row_dots_flat(ty, row, &flat, &mut tmp[..flat.len()]);
+                let mut at = 0;
+                for (p, o) in group.iter().zip(outs.iter_mut()) {
+                    *o = tmp[at] + if p.1.is_some() { tmp[at + 1] } else { 0.0 };
+                    at += 1 + usize::from(p.1.is_some());
+                }
+            }
+        }
+
+        fn row_dots_flat(ty: super::GgmlType, row: &[u8], acts: &[&Acts], out: &mut [f32]) {
             out.iter_mut().for_each(|o| *o = 0.0);
             let q4 = ty == super::GgmlType::Q4_K;
             let size = if q4 { 144 } else { 210 };
             #[cfg(target_arch = "x86_64")]
-            if simd::available() {
-                for (bi, raw) in row.chunks_exact(size).enumerate() {
-                    let (d, dmin) = if q4 {
-                        (h(raw, 0), h(raw, 2))
-                    } else {
-                        (h(raw, 208), 0.0)
-                    };
-                    for (o, a) in out.iter_mut().zip(acts) {
-                        let (Ok(q), Ok(sums)) = (
-                            <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK]),
-                            <&[i32; 16]>::try_from(&a.sums[bi * 16..bi * 16 + 16]),
-                        ) else {
-                            continue;
-                        };
-                        let (isum, msum) = if q4 {
-                            <&[u8; 144]>::try_from(raw).map_or((0, 0), |b| simd::q4_k(b, q, sums))
-                        } else {
-                            <&[u8; 210]>::try_from(raw).map_or((0, 0), |b| simd::q6_k(b, q, sums))
-                        };
-                        *o += a.d[bi] * (d * isum as f32 - dmin * msum as f32);
-                    }
-                }
+            if simd::row(q4, row, acts, out) {
                 return;
             }
             let mut blk = Block::new();
@@ -4221,39 +4243,53 @@ pub mod quant {
         /// AVX2 versions of the block dot products. This is the only unsafe code in the
         /// kernels: it is entered only after the CPU is checked for AVX2, and every pointer
         /// comes from a fixed-size array, so each load stays inside the block it reads.
-        /// The results are integers, so they equal the portable code's exactly (tested).
+        /// The per-block integers equal the portable code's exactly (tested).
         #[cfg(target_arch = "x86_64")]
         #[allow(unsafe_code)]
         mod simd {
             use super::super::kquant::scale_min;
+            use super::{h, Acts, BLOCK};
             use std::arch::x86_64::{
-                __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
-                _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-                _mm256_maddubs_epi16, _mm256_or_si256, _mm256_set1_epi16, _mm256_set1_epi8,
-                _mm256_set_m128i, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_srli_epi16,
-                _mm_add_epi32, _mm_cvtsi128_si32, _mm_set1_epi16, _mm_shuffle_epi32,
+                __m128, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
+                _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
+                _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mul_ps,
+                _mm256_or_si256, _mm256_set1_epi16, _mm256_set1_epi8, _mm256_set1_ps,
+                _mm256_set_m128i, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_slli_epi16,
+                _mm256_srli_epi16, _mm_add_ps, _mm_cvtss_f32, _mm_movehl_ps, _mm_set1_epi16,
+                _mm_shuffle_ps,
             };
 
             pub(super) fn available() -> bool {
                 std::arch::is_x86_feature_detected!("avx2")
             }
 
-            /// `(sum of scale * q * x, sum of min * x)` for one Q4_K block.
-            pub(super) fn q4_k(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
-                assert!(available());
-                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
-                unsafe { q4_k_avx2(b, q, sums) }
+            /// The dot products of one packed row with every vector in `acts`.
+            /// Returns false (and writes nothing) if this CPU or row cannot use it.
+            pub(super) fn row(q4: bool, raw: &[u8], acts: &[&Acts], out: &mut [f32]) -> bool {
+                let size = if q4 { 144 } else { 210 };
+                let nb = raw.len() / size;
+                if nb == 0 || !available() {
+                    return false;
+                }
+                // SAFETY: AVX2 was just confirmed; the pointers below stay inside `raw` and
+                // the blocks of each input vector.
+                unsafe {
+                    if q4 {
+                        row_q4_k(raw, acts, out);
+                    } else {
+                        row_q6_k(raw, acts, out);
+                    }
+                }
+                true
             }
 
-            /// `(sum of scale * (q - 32) * x, 0)` for one Q6_K block.
-            pub(super) fn q6_k(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
-                assert!(available());
-                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
-                unsafe { q6_k_avx2(b, q, sums) }
-            }
-
+            #[cfg(test)]
             #[target_feature(enable = "avx2")]
-            unsafe fn hsum(v: __m256i) -> i32 {
+            unsafe fn hsum_i(v: __m256i) -> i32 {
+                use std::arch::x86_64::{
+                    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm_add_epi32,
+                    _mm_cvtsi128_si32, _mm_shuffle_epi32,
+                };
                 let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
                 let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
                 let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
@@ -4261,35 +4297,93 @@ pub mod quant {
             }
 
             #[target_feature(enable = "avx2")]
-            unsafe fn q4_k_avx2(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+            unsafe fn hsum_f(v: std::arch::x86_64::__m256) -> f32 {
+                let s: __m128 =
+                    _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+                let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                let s = _mm_add_ps(s, _mm_shuffle_ps::<0b01>(s, s));
+                _mm_cvtss_f32(s)
+            }
+
+            /// Integer sum of `scale * q * x` over a Q4_K block, as eight lanes still to be added.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q4_k_lanes(b: &[u8; 144], q: &[i8; 256], sc: &[i16; 8]) -> __m256i {
                 let m4 = _mm256_set1_epi8(0x0f);
                 let mut acc = _mm256_setzero_si256();
-                let mut msum = 0i32;
                 for c in 0..4 {
                     let v = _mm256_loadu_si256(b.as_ptr().add(16 + c * 32).cast());
                     let lo = _mm256_and_si256(v, m4);
                     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
                     let x1 = _mm256_loadu_si256(q.as_ptr().add(c * 64).cast());
                     let x2 = _mm256_loadu_si256(q.as_ptr().add(c * 64 + 32).cast());
-                    let (s1, m1) = scale_min(2 * c, &b[4..16]);
-                    let (s2, m2) = scale_min(2 * c + 1, &b[4..16]);
                     let p1 = _mm256_madd_epi16(
                         _mm256_maddubs_epi16(lo, x1),
-                        _mm256_set1_epi16(i16::from(s1)),
+                        _mm256_set1_epi16(sc[2 * c]),
                     );
                     let p2 = _mm256_madd_epi16(
                         _mm256_maddubs_epi16(hi, x2),
-                        _mm256_set1_epi16(i16::from(s2)),
+                        _mm256_set1_epi16(sc[2 * c + 1]),
                     );
                     acc = _mm256_add_epi32(acc, _mm256_add_epi32(p1, p2));
-                    msum += i32::from(m1) * (sums[4 * c] + sums[4 * c + 1])
-                        + i32::from(m2) * (sums[4 * c + 2] + sums[4 * c + 3]);
                 }
-                (hsum(acc), msum)
+                acc
             }
 
+            /// Q4_K scales and minimums of block `b`, per 32-value run.
+            fn q4_scales(b: &[u8; 144]) -> ([i16; 8], [i32; 8]) {
+                let mut sc = [0i16; 8];
+                let mut mn = [0i32; 8];
+                for j in 0..8 {
+                    let (s, m) = scale_min(j, &b[4..16]);
+                    sc[j] = i16::from(s);
+                    mn[j] = i32::from(m);
+                }
+                (sc, mn)
+            }
+
+            /// Inputs handled together, so a block's scales are decoded once for all of them.
+            const GROUP: usize = 8;
+
             #[target_feature(enable = "avx2")]
-            unsafe fn q6_k_avx2(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+            unsafe fn row_q4_k(raw: &[u8], acts: &[&Acts], out: &mut [f32]) {
+                for (group, outs) in acts.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+                    let mut facc = [_mm256_setzero_ps(); GROUP];
+                    let mut mtot = [0.0f32; GROUP];
+                    for (bi, b) in raw.as_chunks::<144>().0.iter().enumerate() {
+                        let (sc, mn) = q4_scales(b);
+                        let (d, dmin) = (h(b, 0), h(b, 2));
+                        for (k, a) in group.iter().enumerate() {
+                            let Ok(q) =
+                                <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK])
+                            else {
+                                continue;
+                            };
+                            let lanes = q4_k_lanes(b, q, &sc);
+                            facc[k] = _mm256_add_ps(
+                                facc[k],
+                                _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(lanes),
+                                    _mm256_set1_ps(a.d[bi] * d),
+                                ),
+                            );
+                            let sums = &a.sums[bi * 16..bi * 16 + 16];
+                            let mut msum = 0i32;
+                            for j in 0..8 {
+                                msum += mn[j] * (sums[2 * j] + sums[2 * j + 1]);
+                            }
+                            mtot[k] += a.d[bi] * dmin * msum as f32;
+                        }
+                    }
+                    for (k, o) in outs.iter_mut().enumerate() {
+                        *o = hsum_f(facc[k]) - mtot[k];
+                    }
+                }
+            }
+
+            /// Integer sum of `q * x` (with scales) over a Q6_K block, before the -32 offset
+            /// is removed, as eight lanes; and the integer amount to take off.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q6_k_lanes(b: &[u8; 210], q: &[i8; 256], sums: &[i32]) -> (__m256i, i32) {
                 let m4 = _mm256_set1_epi8(0x0f);
                 let m30 = _mm256_set1_epi8(0x30);
                 let mut acc = _mm256_setzero_si256();
@@ -4329,7 +4423,52 @@ pub mod quant {
                         corr += 32 * (sa * sums[g] + sb * sums[g + 1]);
                     }
                 }
-                (hsum(acc) - corr, 0)
+                (acc, corr)
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn row_q6_k(raw: &[u8], acts: &[&Acts], out: &mut [f32]) {
+                for (o, a) in out.iter_mut().zip(acts) {
+                    let mut facc = _mm256_setzero_ps();
+                    let mut ctot = 0.0f32;
+                    for (bi, b) in raw.as_chunks::<210>().0.iter().enumerate() {
+                        let Ok(q) = <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK])
+                        else {
+                            continue;
+                        };
+                        let (lanes, corr) = q6_k_lanes(b, q, &a.sums[bi * 16..bi * 16 + 16]);
+                        let s = a.d[bi] * h(b, 208);
+                        facc = _mm256_add_ps(
+                            facc,
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(lanes), _mm256_set1_ps(s)),
+                        );
+                        ctot += s * corr as f32;
+                    }
+                    *o = hsum_f(facc) - ctot;
+                }
+            }
+
+            /// `(sum of scale * q * x, sum of min * x)` for one Q4_K block (for the tests).
+            #[cfg(test)]
+            pub(super) fn q4_k(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                let (sc, mn) = q4_scales(b);
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                let isum = unsafe { hsum_i(q4_k_lanes(b, q, &sc)) };
+                let msum = (0..8)
+                    .map(|j| mn[j] * (sums[2 * j] + sums[2 * j + 1]))
+                    .sum();
+                (isum, msum)
+            }
+
+            /// `(sum of scale * (q - 32) * x, 0)` for one Q6_K block (for the tests).
+            #[cfg(test)]
+            pub(super) fn q6_k(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                let (lanes, corr) =
+                    unsafe { (hsum_i(q6_k_lanes(b, q, sums).0), q6_k_lanes(b, q, sums).1) };
+                (lanes - corr, 0)
             }
 
             #[cfg(test)]
@@ -4340,6 +4479,60 @@ pub mod quant {
                 fn rand(state: &mut u32) -> u8 {
                     *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                     (*state >> 24) as u8
+                }
+
+                #[test]
+                fn avx2_rows_agree_with_the_portable_rows() {
+                    if !available() {
+                        return;
+                    }
+                    let mut st = 99u32;
+                    for q4 in [true, false] {
+                        let size = if q4 { 144 } else { 210 };
+                        for (nb, t) in [(1usize, 1usize), (3, 1), (6, 3), (6, 8), (5, 9), (6, 17)] {
+                            let mut raw: Vec<u8> = (0..nb * size).map(|_| rand(&mut st)).collect();
+                            for blk in 0..nb {
+                                // small, sane f16 scales
+                                let at = if q4 { blk * size } else { blk * size + 208 };
+                                raw[at] = 0x00;
+                                raw[at + 1] = 0x2c;
+                                if q4 {
+                                    raw[at + 2] = 0x00;
+                                    raw[at + 3] = 0x28;
+                                }
+                            }
+                            let acts: Vec<Acts> = (0..t)
+                                .map(|_| {
+                                    let x: Vec<f32> = (0..nb * 256)
+                                        .map(|_| f32::from(rand(&mut st)) / 128.0 - 1.0)
+                                        .collect();
+                                    super::super::quantize(&x)
+                                })
+                                .collect();
+                            let mut fast = vec![0.0f32; t];
+                            let refs: Vec<&Acts> = acts.iter().collect();
+                            assert!(row(q4, &raw, &refs, &mut fast));
+                            let mut blk = Block::new();
+                            for (k, a) in acts.iter().enumerate() {
+                                let mut want = 0.0f32;
+                                let mut mag = 0.0f32;
+                                for (bi, r) in raw.chunks_exact(size).enumerate() {
+                                    if q4 {
+                                        blk.q4_k(<&[u8; 144]>::try_from(r).unwrap());
+                                    } else {
+                                        blk.q6_k(<&[u8; 210]>::try_from(r).unwrap());
+                                    }
+                                    want += blk.dot(a, bi);
+                                    mag += blk.dot(a, bi).abs();
+                                }
+                                assert!(
+                                    (fast[k] - want).abs() <= 2e-6 * mag.max(1.0),
+                                    "q4={q4} nb={nb} t={t} k={k}: {} vs {want}",
+                                    fast[k]
+                                );
+                            }
+                        }
+                    }
                 }
 
                 #[test]
@@ -4445,7 +4638,7 @@ pub mod quant {
             let mut a = vec![0.0f32; rows];
             matvec(GgmlType::Q4_K, &bytes, rows, cols, &x, &mut a).unwrap();
             let mut b = vec![0.0f32; rows];
-            let acts = int8::quantize(&x);
+            let acts = int8::quantize_pair(&x);
             matvec_rows(
                 GgmlType::Q4_K,
                 &bytes,

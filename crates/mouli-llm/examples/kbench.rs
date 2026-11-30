@@ -1,6 +1,6 @@
 //! Time one quantised matrix-vector product: `kbench [q4k|q6k] [ROWS] [COLS] [ITERS]`.
 use mouli_llm::gguf::GgmlType;
-use mouli_llm::quant::matvec;
+use mouli_llm::quant::{matmat, matvec};
 use std::time::Instant;
 
 fn main() {
@@ -34,6 +34,28 @@ fn main() {
         matvec(ty, &bytes, rows, cols, &x, &mut out).unwrap();
     }
     let dt = t.elapsed().as_secs_f64() / iters as f64;
+    // T=32 also times a batch of 32 input vectors (what prompt reading does).
+    if let Some(tn) = std::env::var("T")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let xs: Vec<f32> = (0..cols * tn)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let mut o = vec![0.0f32; rows * tn];
+        matmat(ty, &bytes, rows, cols, &xs, tn, &mut o).unwrap();
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            matmat(ty, &bytes, rows, cols, &xs, tn, &mut o).unwrap();
+        }
+        let d2 = t2.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            "matmat t={tn}: {:.2} ms, {:.2} ms per vector (matvec {:.2} ms)",
+            d2 * 1e3,
+            d2 * 1e3 / tn as f64,
+            dt * 1e3
+        );
+    }
     println!(
         "{kind} {rows}x{cols}: {:.2} ms, {:.2} GB/s of weights, {:.2} Gmac/s, out[0]={}",
         dt * 1e3,
