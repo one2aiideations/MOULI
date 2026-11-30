@@ -62,25 +62,10 @@ impl ToolModel for Engine {
             .iter()
             .filter_map(|s| self.tok.id_of(s))
             .collect();
-        // Reuse the cache of the longest shared start with the previous prompt; always leave
-        // at least one token to process so the logits are fresh.
         let sess = self.sess.as_mut().expect("session");
-        let mut keep = self
-            .seen
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(ids.len() - 1);
-        if ids.len() > sess.remaining() + keep || keep > sess.position() {
-            keep = 0;
-        }
-        sess.truncate(keep).expect("truncate");
         let out = sess
-            .generate(&ids[keep..], 200, &mut Sampler::greedy(), &stop)
+            .generate_cached(&mut self.seen, &ids, 200, &mut Sampler::greedy(), &stop)
             .expect("generate");
-        self.seen = ids.clone();
-        self.seen.extend(&out);
         let reply = self.tok.decode(&out).trim().to_string();
         if std::env::var_os("VERBOSE").is_some() {
             eprintln!("  prompt tokens {} -> {reply:?}", ids.len());

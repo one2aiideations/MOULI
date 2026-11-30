@@ -814,3 +814,37 @@ fn truncate_reuses_a_shared_prefix_with_the_same_result() {
     // Cannot rewind forward.
     assert!(matches!(s1.truncate(99), Err(LlmError::BadConfig(_))));
 }
+
+#[test]
+fn generate_cached_matches_a_fresh_run_and_reuses_the_prefix() {
+    let s = Spec::llama();
+    let model = Model::from_bytes(gguf(&s, &weights(&s, 8))).unwrap();
+    let system = [2u32, 5, 11, 0, 4];
+    let p1: Vec<u32> = system.iter().copied().chain([3, 7]).collect();
+    let p2: Vec<u32> = system.iter().copied().chain([9, 1, 6]).collect();
+    let mut cached = Session::new(&model, 16).unwrap();
+    let mut hist = Vec::new();
+    let r1 = cached
+        .generate_cached(&mut hist, &p1, 4, &mut Sampler::greedy(), &[])
+        .unwrap();
+    assert_eq!(hist.len(), p1.len() + r1.len());
+    let r2 = cached
+        .generate_cached(&mut hist, &p2, 4, &mut Sampler::greedy(), &[])
+        .unwrap();
+    let mut fresh = Session::new(&model, 16).unwrap();
+    let want = fresh.generate(&p2, 4, &mut Sampler::greedy(), &[]).unwrap();
+    assert_eq!(r2, want);
+    // The same prompt again still works (one token is always reprocessed).
+    let r3 = cached
+        .generate_cached(&mut hist, &p2, 4, &mut Sampler::greedy(), &[])
+        .unwrap();
+    assert_eq!(r3, want);
+    // An empty or oversized prompt is refused.
+    assert!(cached
+        .generate_cached(&mut hist, &[], 1, &mut Sampler::greedy(), &[])
+        .is_err());
+    let big = vec![1u32; 17];
+    assert!(cached
+        .generate_cached(&mut hist, &big, 1, &mut Sampler::greedy(), &[])
+        .is_err());
+}

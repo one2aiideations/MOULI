@@ -12944,6 +12944,41 @@ mod session {
             Ok(())
         }
 
+        /// Like [`Session::generate`], but keeps what the session already holds: `history` is the
+        /// tokens whose cache is in the session (prompts and replies so far). The longest start
+        /// `prompt` shares with it is reused, only the rest is processed, and `history` is
+        /// updated to the new prompt plus the reply. A prompt that does not fit is an error;
+        /// a prompt that shares nothing starts the session over.
+        pub fn generate_cached(
+            &mut self,
+            history: &mut Vec<u32>,
+            prompt: &[u32],
+            max_new: usize,
+            sampler: &mut Sampler,
+            stop: &[u32],
+        ) -> Result<Vec<u32>, LlmError> {
+            if prompt.is_empty() {
+                return Err(LlmError::BadConfig("a prompt needs at least one token"));
+            }
+            if prompt.len() > self.limit {
+                return Err(LlmError::ContextFull);
+            }
+            // Always leave one token to process, so the logits are fresh.
+            let keep = history
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(prompt.len() - 1)
+                .min(self.pos);
+            self.truncate(keep)?;
+            let out = self.generate(&prompt[keep..], max_new, sampler, stop)?;
+            history.clear();
+            history.extend_from_slice(prompt);
+            history.extend_from_slice(&out);
+            Ok(out)
+        }
+
         fn cache_base(&self, layer: usize, kv_head: usize) -> usize {
             let c = self.model.config();
             ((layer * c.n_head_kv + kv_head) * self.limit) * c.head_dim
