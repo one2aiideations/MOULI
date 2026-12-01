@@ -17,7 +17,14 @@ fn main() {
     let num = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (np, ng, reps) = (num(2, 64), num(3, 16), num(4, 2));
     let t = Instant::now();
-    let model = Model::open(path).expect("open model");
+    // MOULI_STREAM_MB=n reads weights on demand with an n MB budget instead of mapping the file.
+    let model = match std::env::var("MOULI_STREAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(mb) => Model::open_streamed(path, mb << 20).expect("open model"),
+        None => Model::open(path).expect("open model"),
+    };
     println!(
         "opened in {:.2}s: {:?}",
         t.elapsed().as_secs_f64(),
