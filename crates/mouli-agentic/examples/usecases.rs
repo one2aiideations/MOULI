@@ -74,6 +74,22 @@ impl ToolModel for Engine {
     }
 }
 
+/// Requests used only to profile which neurons fire; none is a scenario.
+const PROFILE_REQUESTS: [&str; 12] = [
+    "What is 17 times 23?",
+    "Weather in Delhi please",
+    "Remind me to call mom at 6pm",
+    "Send a message to Ravi saying I'm late",
+    "Tell me a joke",
+    "भारत की राजधानी क्या है?",
+    "Book a cab to the station",
+    "வணக்கம், நீங்கள் யார்?",
+    "హైదరాబాద్ లో వాతావరణం ఎలా ఉంది?",
+    "How do I boil an egg?",
+    "5*8 कितना होता है?",
+    "Set an alarm for tomorrow 5am",
+];
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let Some(path) = a.get(1) else {
@@ -98,7 +114,49 @@ fn main() {
         Some(keep) => {
             let file = std::fs::read(path).expect("read model");
             let analysis = mouli_slice::analysis::analyse_gguf(&file).expect("analyse");
-            let importance: Vec<Vec<f64>> = analysis.iter().map(|a| a.out_norm.clone()).collect();
+            // MOULI_SLICE_PLAN=profile ranks neurons by saliency on prompts that are NOT the
+            // scenarios: the same system prompt with other requests.
+            let importance: Vec<Vec<f64>> =
+                if std::env::var("MOULI_SLICE_PLAN").as_deref() == Ok("profile") {
+                    let full = Model::from_bytes(file.clone()).expect("model");
+                    let system = mouli_agentic::toolkit::system_prompt(&Device::sample());
+                    let prompts: Vec<String> = PROFILE_REQUESTS
+                        .iter()
+                        .map(|u| chatml(&format!("{system}\n\nUser: {u}")))
+                        .collect();
+                    // Not `profile_prompts`: the tool prompt is longer than its 512-token limit.
+                    let cfg = full.config();
+                    let mut profiler = mouli_slice::profile::Profiler::new(cfg.n_layer, cfg.n_ff)
+                        .expect("profiler");
+                    // The tool prompt is the same in every request, so it is read once; each request
+                    // then adds only its own tokens to the profile.
+                    let all: Vec<Vec<u32>> =
+                        prompts.iter().map(|p| tok.encode(p, false, true)).collect();
+                    let common = all.iter().skip(1).fold(all[0].len(), |c, o| {
+                        c.min(all[0].iter().zip(o).take_while(|(x, y)| x == y).count())
+                    });
+                    let longest = all.iter().map(Vec::len).max().unwrap_or(1);
+                    let mut sess = Session::new(&full, longest).expect("session");
+                    mouli_slice::ActivationSink::begin_prompt(&mut profiler);
+                    sess.prefill_observed(&all[0][..common], &mut |l, a| {
+                        mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
+                    })
+                    .expect("profile");
+                    let mut n = common;
+                    for ids in &all {
+                        sess.truncate(common).expect("rewind");
+                        mouli_slice::ActivationSink::begin_prompt(&mut profiler);
+                        sess.prefill_observed(&ids[common..], &mut |l, a| {
+                            mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
+                        })
+                        .expect("profile");
+                        n += ids.len() - common;
+                    }
+                    eprintln!("profiled {n} tokens on {} prompts", prompts.len());
+                    mouli_slice::analysis::saliency_scores(&profiler, &analysis).expect("scores")
+                } else {
+                    analysis.iter().map(|a| a.out_norm.clone()).collect()
+                };
             let plan = mouli_slice::plan::make_plan_from_importance(
                 &importance,
                 keep,
