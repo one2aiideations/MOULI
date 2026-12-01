@@ -89,7 +89,40 @@ fn main() {
         .expect("read");
     let tok = Tokenizer::from_gguf(&parse_header_only(&head).expect("header")).expect("tokenizer");
     // The model lives for the whole run; leaking it gives the session a 'static borrow.
-    let model: &'static Model = Box::leak(Box::new(Model::open(path).expect("model")));
+    // MOULI_SLICE_KEEP=0.6 first cuts each layer's feed-forward width to that fraction, keeping the
+    // neurons whose down-projection columns have the largest norm (a weights-only plan).
+    let model = match std::env::var("MOULI_SLICE_KEEP")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        Some(keep) => {
+            let file = std::fs::read(path).expect("read model");
+            let analysis = mouli_slice::analysis::analyse_gguf(&file).expect("analyse");
+            let importance: Vec<Vec<f64>> = analysis.iter().map(|a| a.out_norm.clone()).collect();
+            let plan = mouli_slice::plan::make_plan_from_importance(
+                &importance,
+                keep,
+                mouli_slice::plan::Rule::Uniform,
+            )
+            .expect("plan");
+            let out = mouli_slice::gguf_slice::slice_gguf(
+                &file,
+                &plan.keep,
+                mouli_slice::gguf_slice::DownType::Q8_0,
+            )
+            .expect("slice");
+            eprintln!(
+                "sliced to {} of {} neurons: {} MB -> {} MB",
+                out.d_ff_after,
+                out.d_ff_before,
+                out.bytes_before / 1_000_000,
+                out.bytes_after / 1_000_000
+            );
+            Model::from_bytes(out.bytes).expect("sliced model")
+        }
+        None => Model::open(path).expect("model"),
+    };
+    let model: &'static Model = Box::leak(Box::new(model));
     let mut eng = Engine {
         model,
         tok,
