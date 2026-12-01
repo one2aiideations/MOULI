@@ -116,6 +116,7 @@ fn main() {
             let analysis = mouli_slice::analysis::analyse_gguf(&file).expect("analyse");
             // MOULI_SLICE_PLAN=profile ranks neurons by saliency on prompts that are NOT the
             // scenarios: the same system prompt with other requests.
+            let mut cal: Option<mouli_slice::compensate::Calibration> = None;
             let importance: Vec<Vec<f64>> =
                 if std::env::var("MOULI_SLICE_PLAN").as_deref() == Ok("profile") {
                     let full = Model::from_bytes(file.clone()).expect("model");
@@ -135,19 +136,38 @@ fn main() {
                     let common = all.iter().skip(1).fold(all[0].len(), |c, o| {
                         c.min(all[0].iter().zip(o).take_while(|(x, y)| x == y).count())
                     });
+                    // MOULI_SLICE_COMP=1 also keeps the activations to refit the kept down weights.
+                    if std::env::var_os("MOULI_SLICE_COMP").is_some() {
+                        cal = Some(
+                            mouli_slice::compensate::Calibration::new(cfg.n_layer, cfg.n_ff, 1000)
+                                .expect("calibration"),
+                        );
+                    }
                     let longest = all.iter().map(Vec::len).max().unwrap_or(1);
                     let mut sess = Session::new(&full, longest).expect("session");
                     mouli_slice::ActivationSink::begin_prompt(&mut profiler);
+                    if let Some(c) = cal.as_mut() {
+                        mouli_slice::ActivationSink::begin_prompt(c);
+                    }
                     sess.prefill_observed(&all[0][..common], &mut |l, a| {
-                        mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
+                        let c = cal
+                            .as_mut()
+                            .is_none_or(|c| mouli_slice::ActivationSink::observe(c, l, a).is_ok());
+                        c && mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
                     })
                     .expect("profile");
                     let mut n = common;
                     for ids in &all {
                         sess.truncate(common).expect("rewind");
                         mouli_slice::ActivationSink::begin_prompt(&mut profiler);
+                        if let Some(c) = cal.as_mut() {
+                            mouli_slice::ActivationSink::begin_prompt(c);
+                        }
                         sess.prefill_observed(&ids[common..], &mut |l, a| {
-                            mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
+                            let c = cal.as_mut().is_none_or(|c| {
+                                mouli_slice::ActivationSink::observe(c, l, a).is_ok()
+                            });
+                            c && mouli_slice::ActivationSink::observe(&mut profiler, l, a).is_ok()
                         })
                         .expect("profile");
                         n += ids.len() - common;
@@ -163,10 +183,20 @@ fn main() {
                 mouli_slice::plan::Rule::Uniform,
             )
             .expect("plan");
-            let out = mouli_slice::gguf_slice::slice_gguf(
+            let corrections: Option<Vec<Vec<f32>>> = cal.as_ref().map(|c| {
+                let comps = mouli_slice::compensate::compensate_gguf(&file, c, &plan.keep, 4)
+                    .expect("compensate");
+                let mean = comps.iter().map(|c| c.error_after).sum::<f64>() / comps.len() as f64;
+                eprintln!(
+                    "compensation fitted; mean held-out error {mean:.3} of the removed output"
+                );
+                comps.into_iter().map(|c| c.correction).collect()
+            });
+            let out = mouli_slice::gguf_slice::slice_gguf_compensated(
                 &file,
                 &plan.keep,
                 mouli_slice::gguf_slice::DownType::Q8_0,
+                corrections.as_deref(),
             )
             .expect("slice");
             eprintln!(
