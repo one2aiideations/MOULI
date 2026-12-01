@@ -195,7 +195,11 @@ fn main() {
             let out = mouli_slice::gguf_slice::slice_gguf_compensated(
                 &file,
                 &plan.keep,
-                mouli_slice::gguf_slice::DownType::Q8_0,
+                match std::env::var("MOULI_SLICE_DOWN").as_deref() {
+                    Ok("q4_0") => mouli_slice::gguf_slice::DownType::Q4_0,
+                    Ok("q5_0") => mouli_slice::gguf_slice::DownType::Q5_0,
+                    _ => mouli_slice::gguf_slice::DownType::Q8_0,
+                },
                 corrections.as_deref(),
             )
             .expect("slice");

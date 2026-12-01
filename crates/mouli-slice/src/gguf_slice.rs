@@ -14,6 +14,8 @@ use std::fmt;
 
 const BLOCK: usize = 32;
 const Q8_BLOCK_BYTES: usize = 34;
+const Q4_BLOCK_BYTES: usize = 18;
+const Q5_BLOCK_BYTES: usize = 22;
 
 /// How the kept columns of every `ffn_down` tensor are stored in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,10 @@ pub enum DownType {
     F16,
     /// 8-bit blocks of 32 with an f16 scale.
     Q8_0,
+    /// 5-bit blocks of 32 with an f16 scale (about 5.5 bits per weight).
+    Q5_0,
+    /// 4-bit blocks of 32 with an f16 scale (4.5 bits per weight).
+    Q4_0,
 }
 
 /// The result of slicing a GGUF model.
@@ -293,7 +299,6 @@ fn f32_to_f16(value: f32) -> u16 {
     result as u16
 }
 
-#[cfg(test)]
 fn f16_to_f32(value: u16) -> f32 {
     let sign = u32::from(value & 0x8000) << 16;
     let exponent = u32::from((value >> 10) & 0x1f);
@@ -367,6 +372,81 @@ fn encode_q8_0(values: &[f32]) -> Result<Vec<u8>, GgufSliceError> {
         }
     }
 
+    Ok(output)
+}
+
+/// The element of `block` with the largest magnitude, with its sign.
+fn signed_max(block: &[f32; BLOCK]) -> f32 {
+    block
+        .iter()
+        .copied()
+        .fold(0.0f32, |m, v| if v.abs() > m.abs() { v } else { m })
+}
+
+/// Q4_0: per block of 32, `d = max / -8` (the largest element lands on -8), each value stored as
+/// `round(v / d) + 8` in 4 bits; element `j` is the low nibble of byte `j` and element `j + 16`
+/// the high nibble.
+fn encode_q4_0(values: &[f32]) -> Result<Vec<u8>, GgufSliceError> {
+    if !values.len().is_multiple_of(BLOCK) {
+        return Err(GgufSliceError::BadPlan(format!(
+            "Q4_0 output width {} is not a multiple of {BLOCK}",
+            values.len()
+        )));
+    }
+    let mut output = Vec::with_capacity(values.len() / BLOCK * Q4_BLOCK_BYTES);
+    for block in values.as_chunks::<BLOCK>().0 {
+        let d = signed_max(block) / -8.0;
+        // The scale is stored as f16, so quantise against the stored value.
+        let stored = f32_to_f16(d);
+        let d = f16_to_f32(stored);
+        output.extend_from_slice(&stored.to_le_bytes());
+        let q = |v: f32| -> u8 {
+            if d == 0.0 {
+                8
+            } else {
+                ((v / d + 8.5).floor()).clamp(0.0, 15.0) as u8
+            }
+        };
+        for j in 0..BLOCK / 2 {
+            output.push(q(block[j]) | (q(block[j + BLOCK / 2]) << 4));
+        }
+    }
+    Ok(output)
+}
+
+/// Q5_0: like Q4_0 with `d = max / -16`, 5-bit values and the fifth bits gathered in a `u32`
+/// (bit `j` for element `j`, bit `j + 16` for element `j + 16`).
+fn encode_q5_0(values: &[f32]) -> Result<Vec<u8>, GgufSliceError> {
+    if !values.len().is_multiple_of(BLOCK) {
+        return Err(GgufSliceError::BadPlan(format!(
+            "Q5_0 output width {} is not a multiple of {BLOCK}",
+            values.len()
+        )));
+    }
+    let mut output = Vec::with_capacity(values.len() / BLOCK * Q5_BLOCK_BYTES);
+    for block in values.as_chunks::<BLOCK>().0 {
+        let d = signed_max(block) / -16.0;
+        let stored = f32_to_f16(d);
+        let d = f16_to_f32(stored);
+        output.extend_from_slice(&stored.to_le_bytes());
+        let q = |v: f32| -> u8 {
+            if d == 0.0 {
+                16
+            } else {
+                ((v / d + 16.5).floor()).clamp(0.0, 31.0) as u8
+            }
+        };
+        let mut high = 0u32;
+        let mut low = [0u8; BLOCK / 2];
+        for j in 0..BLOCK / 2 {
+            let (a, b) = (q(block[j]), q(block[j + BLOCK / 2]));
+            high |= u32::from(a >> 4) << j;
+            high |= u32::from(b >> 4) << (j + BLOCK / 2);
+            low[j] = (a & 0xF) | ((b & 0xF) << 4);
+        }
+        output.extend_from_slice(&high.to_le_bytes());
+        output.extend_from_slice(&low);
+    }
     Ok(output)
 }
 
@@ -459,6 +539,8 @@ fn slice_down(job: &DownJob<'_>) -> Result<(GgmlType, Vec<u8>), GgufSliceError> 
     match down {
         DownType::F16 => Ok((GgmlType::F16, encode_f16(&selected)?)),
         DownType::Q8_0 => Ok((GgmlType::Q8_0, encode_q8_0(&selected)?)),
+        DownType::Q5_0 => Ok((GgmlType::Q5_0, encode_q5_0(&selected)?)),
+        DownType::Q4_0 => Ok((GgmlType::Q4_0, encode_q4_0(&selected)?)),
     }
 }
 
@@ -752,6 +834,8 @@ pub fn slice_gguf_compensated(
     let note = match down {
         DownType::F16 => "sliced by MOULI; ffn_down re-stored as F16; quality not verified",
         DownType::Q8_0 => "sliced by MOULI; ffn_down re-stored as Q8_0; quality not verified",
+        DownType::Q5_0 => "sliced by MOULI; ffn_down re-stored as Q5_0; quality not verified",
+        DownType::Q4_0 => "sliced by MOULI; ffn_down re-stored as Q4_0; quality not verified",
     };
 
     writer.add_metadata("mouli.slice.note", Value::String(note.to_owned()));
@@ -1145,6 +1229,34 @@ mod tests {
                     (expected - obtained).abs() <= step * 0.51 + 0.001,
                     "row {row} col {column}: {expected} vs {obtained}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn down_q4_and_q5_round_trip_within_one_step() {
+        let file = build_model(false);
+        for (down, ty, bytes_per_block, levels) in [
+            (DownType::Q4_0, GgmlType::Q4_0, 18usize, 8.0f32),
+            (DownType::Q5_0, GgmlType::Q5_0, 22, 16.0),
+        ] {
+            let outcome = slice_gguf(&file, &selection(), down).unwrap();
+            let output = parse_gguf(&outcome.bytes).unwrap();
+            let tensor = output.tensor("blk.0.ffn_down.weight").unwrap();
+            assert_eq!(tensor.ty, ty);
+            assert_eq!(tensor.n_bytes, (32 * bytes_per_block) as u64);
+            let original = decode_tensor(&file, "blk.0.ffn_down.weight");
+            let actual = decode_tensor(&outcome.bytes, "blk.0.ffn_down.weight");
+            for row in 0..32 {
+                let selected: Vec<f32> = (0..32).map(|c| original[row * 64 + c]).collect();
+                let step = selected.iter().fold(0.0f32, |m, v| m.max(v.abs())) / levels;
+                for (column, expected) in selected.iter().enumerate() {
+                    let obtained = actual[row * 32 + column];
+                    assert!(
+                        (expected - obtained).abs() <= step * 1.02 + 0.001,
+                        "{ty:?} row {row} col {column}: {expected} vs {obtained}"
+                    );
+                }
             }
         }
     }

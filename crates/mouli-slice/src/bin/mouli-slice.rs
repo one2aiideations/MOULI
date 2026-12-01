@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mouli-slice MODEL.gguf --profile PROFILE.txt --eval EVAL.txt [--keep 0.8,0.65,0.5]
-//!             [--down q8_0|f16] [--tolerance 0.05] [--out DIR]
+//!             [--down q8_0|q5_0|q4_0|f16] [--tolerance 0.05] [--out DIR]
 //!             [--closure N] [--shots 3] [--profile-closure M]
 //!             [--score activation|weighted|saliency] [--diagnose] [--compensate MAX_TOKENS]
 //! ```
@@ -68,7 +68,7 @@ enum Ranking {
 fn usage() -> ! {
     eprintln!(
         "usage: mouli-slice MODEL.gguf --profile PROFILE.txt --eval EVAL.txt \
-         [--keep 0.8,0.65,0.5] [--down q8_0|f16] [--tolerance 0.05] [--out DIR] \
+         [--keep 0.8,0.65,0.5] [--down q8_0|q5_0|q4_0|f16] [--tolerance 0.05] [--out DIR] \
          [--closure N] [--shots 3] [--profile-closure M] [--score activation|weighted|saliency] [--diagnose] [--compensate MAX_TOKENS]"
     );
     std::process::exit(2);
@@ -103,6 +103,8 @@ fn parse_args() -> Args {
             "--down" => {
                 down = match value.as_str() {
                     "q8_0" => DownType::Q8_0,
+                    "q5_0" => DownType::Q5_0,
+                    "q4_0" => DownType::Q4_0,
                     "f16" => DownType::F16,
                     _ => usage(),
                 };
