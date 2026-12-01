@@ -346,3 +346,47 @@ fn next_token_distribution_agrees_with_llamacpp() {
     }
     eprintln!("next-token distribution checked against llama.cpp on {ran} case(s)");
 }
+
+/// Partial loading: a model streamed from the file with a small byte budget gives the same
+/// logits as the fully mapped model, while holding no more than the budget.
+#[test]
+fn a_streamed_model_equals_a_fully_loaded_one_within_its_budget() {
+    let Some(dir) = std::env::var_os("MOULI_TEST_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MOULI_TEST_MODEL_DIR");
+        return;
+    };
+    let path = dir.join("Llama-3.2-1B-Instruct-Q4_K_M.gguf");
+    if !path.exists() {
+        eprintln!("skipped: model not present");
+        return;
+    }
+    let (_, tok) = load("Llama-3.2-1B-Instruct-Q4_K_M.gguf").expect("tokenizer");
+    let ids = tok.encode_default("The capital of France is");
+    let full = mouli_llm::Model::open(&path).expect("model");
+    let want = mouli_llm::Session::new(&full, ids.len() + 2)
+        .expect("session")
+        .prefill(&ids)
+        .expect("prefill")
+        .to_vec();
+    // The largest tensor is the 128256 x 2048 embedding (about 150 MB at Q4_K/Q6_K); a budget of
+    // 200 MB holds a layer or two at a time but not the whole 800 MB model.
+    let budget = 200 << 20;
+    let streamed = mouli_llm::Model::open_streamed(&path, budget).expect("streamed model");
+    let got = mouli_llm::Session::new(&streamed, ids.len() + 2)
+        .expect("session")
+        .prefill(&ids)
+        .expect("prefill")
+        .to_vec();
+    assert_eq!(
+        got, want,
+        "streamed logits must equal the full load exactly"
+    );
+    let st = streamed.stream_stats().expect("streaming stats");
+    eprintln!("streamed: {st:?}");
+    assert!(
+        st.peak_bytes <= budget,
+        "peak {} over budget",
+        st.peak_bytes
+    );
+    assert!(st.evictions > 0, "the budget should force evictions");
+}

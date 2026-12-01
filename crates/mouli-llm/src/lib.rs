@@ -12439,6 +12439,8 @@ mod config {
         ContextFull,
         /// A computation produced a non-finite value.
         NonFinite,
+        /// Reading weights from storage failed.
+        Io(String),
     }
 
     impl fmt::Display for LlmError {
@@ -12453,6 +12455,7 @@ mod config {
                 LlmError::BadToken(t) => write!(f, "token {t} is outside the vocabulary"),
                 LlmError::ContextFull => f.write_str("context window is full"),
                 LlmError::NonFinite => f.write_str("non-finite value in the forward pass"),
+                LlmError::Io(e) => write!(f, "reading weights: {e}"),
             }
         }
     }
@@ -12587,12 +12590,79 @@ mod model {
 
     use crate::config::{Config, LlmError};
     use crate::gguf::types::GgmlType;
-    use crate::gguf::{parse, Gguf, MappedGguf};
+    use crate::gguf::{parse, parse_header_only, Gguf, MappedGguf};
+    use crate::weights::cache::{CacheStats, TensorCache};
+    use crate::weights::source::{FileSource, ModelSource};
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    /// Weights read from storage on demand: only the tensors in use are resident, within a byte
+    /// budget (least recently used tensors are dropped first).
+    struct Streamed {
+        src: Arc<dyn ModelSource + Send + Sync>,
+        cache: Mutex<TensorCache>,
+    }
 
     enum Backing {
         Owned(Vec<u8>),
         Mapped(MappedGguf),
+        Streamed(Streamed),
+    }
+
+    /// Bytes of one tensor: borrowed from memory, or shared out of the streaming cache.
+    pub(crate) enum Bytes<'a> {
+        Borrowed(&'a [u8]),
+        Shared(Arc<[u8]>),
+    }
+
+    impl std::ops::Deref for Bytes<'_> {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            match self {
+                Bytes::Borrowed(b) => b,
+                Bytes::Shared(a) => a,
+            }
+        }
+    }
+
+    impl Backing {
+        fn len(&self) -> usize {
+            match self {
+                Backing::Owned(v) => v.len(),
+                Backing::Mapped(m) => m.bytes().len(),
+                Backing::Streamed(s) => usize::try_from(s.src.len()).unwrap_or(usize::MAX),
+            }
+        }
+
+        /// `start..end` of the file. A streamed backing reads it (and caches it under `start`).
+        fn fetch(&self, start: usize, end: usize) -> Result<Bytes<'_>, LlmError> {
+            match self {
+                Backing::Owned(v) => Ok(Bytes::Borrowed(&v[start..end])),
+                Backing::Mapped(m) => Ok(Bytes::Borrowed(&m.bytes()[start..end])),
+                Backing::Streamed(s) => {
+                    let key = start.to_string();
+                    if let Some(hit) = s.cache.lock().map_err(|_| poisoned())?.get(&key) {
+                        return Ok(Bytes::Shared(hit));
+                    }
+                    let mut buf = vec![0u8; end - start];
+                    s.src
+                        .read_at(start as u64, &mut buf)
+                        .map_err(|e| LlmError::Io(e.to_string()))?;
+                    let data: Arc<[u8]> = buf.into();
+                    // A tensor larger than the whole budget is used once and not kept.
+                    let _ = s
+                        .cache
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .put(&key, Arc::clone(&data));
+                    Ok(Bytes::Shared(data))
+                }
+            }
+        }
+    }
+
+    fn poisoned() -> LlmError {
+        LlmError::Io("weight cache lock poisoned".into())
     }
 
     /// A 2-D weight matrix inside the file bytes: `rows` output rows of `cols` inputs each.
@@ -12655,11 +12725,49 @@ mod model {
             &self.gguf
         }
 
-        pub(crate) fn bytes(&self) -> &[u8] {
+        /// Open `path` without loading it: the header is read, and tensors are read from the file
+        /// when used, with at most about `budget_bytes` of them held at once (the largest single
+        /// tensor must fit, or it is re-read on every use).
+        pub fn open_streamed(
+            path: impl AsRef<Path>,
+            budget_bytes: usize,
+        ) -> Result<Model, LlmError> {
+            let src = FileSource::open(path.as_ref()).map_err(|e| LlmError::Io(e.to_string()))?;
+            let total = usize::try_from(src.len()).unwrap_or(usize::MAX);
+            // The header (metadata, tokenizer, tensor table) is the start of the file: read more
+            // until it parses.
+            let mut want = (1usize << 20).min(total);
+            let gguf = loop {
+                let mut head = vec![0u8; want];
+                src.read_at(0, &mut head)
+                    .map_err(|e| LlmError::Io(e.to_string()))?;
+                match parse_header_only(&head) {
+                    Ok(g) => break g,
+                    Err(e) if want >= total => return Err(e.into()),
+                    Err(_) => want = (want * 4).min(total),
+                }
+            };
+            let cache = TensorCache::new(4096, budget_bytes.max(1))
+                .map_err(|e| LlmError::Io(e.to_string()))?;
+            let backing = Backing::Streamed(Streamed {
+                src: Arc::new(src),
+                cache: Mutex::new(cache),
+            });
+            Model::build(gguf, backing)
+        }
+
+        /// Counters of the streaming cache (hits, misses, evictions, peak bytes resident), or
+        /// `None` when the weights are held whole.
+        pub fn stream_stats(&self) -> Option<CacheStats> {
             match &self.backing {
-                Backing::Owned(v) => v,
-                Backing::Mapped(m) => m.bytes(),
+                Backing::Streamed(s) => s.cache.lock().ok().map(|c| c.stats()),
+                _ => None,
             }
+        }
+
+        /// The bytes of a weight matrix.
+        fn weight(&self, m: &Mat) -> Result<Bytes<'_>, LlmError> {
+            self.backing.fetch(m.start, m.end)
         }
 
         fn mat(
@@ -12692,23 +12800,25 @@ mod model {
             })
         }
 
-        fn vector(g: &Gguf, bytes: &[u8], name: &str, len: usize) -> Result<Vec<f32>, LlmError> {
+        fn vector(g: &Gguf, b: &Backing, name: &str, len: usize) -> Result<Vec<f32>, LlmError> {
             let t = g
                 .tensor(name)
                 .ok_or_else(|| LlmError::MissingTensor(name.to_string()))?;
             if t.dims.len() != 1 || t.dims[0] as usize != len {
                 return Err(LlmError::BadTensorShape(name.to_string()));
             }
-            let data = g.tensor_data(bytes, name)?;
-            Ok(crate::quant::dequantize_vec(t.ty, data, len)?)
+            let r = t.data_range(g.data_start)?;
+            let (start, end) = (r.start as usize, r.end as usize);
+            if end > b.len() {
+                return Err(LlmError::BadTensorShape(name.to_string()));
+            }
+            let data = b.fetch(start, end)?;
+            Ok(crate::quant::dequantize_vec(t.ty, &data, len)?)
         }
 
         fn build(gguf: Gguf, backing: Backing) -> Result<Model, LlmError> {
             let cfg = Config::from_gguf(&gguf)?;
-            let bytes: &[u8] = match &backing {
-                Backing::Owned(v) => v,
-                Backing::Mapped(m) => m.bytes(),
-            };
+            let bytes = &backing;
             let g = &gguf;
             let n = bytes.len();
             let (e, kv, ff) = (cfg.n_embd, cfg.kv_dim(), cfg.n_ff);
@@ -12761,7 +12871,7 @@ mod model {
         pub(crate) fn matvec(&self, m: &Mat, x: &[f32], out: &mut [f32]) -> Result<(), LlmError> {
             Ok(crate::quant::matvec(
                 m.ty,
-                &self.bytes()[m.start..m.end],
+                &self.weight(m)?,
                 m.rows,
                 m.cols,
                 x,
@@ -12779,7 +12889,7 @@ mod model {
         ) -> Result<(), LlmError> {
             Ok(crate::quant::matmat(
                 m.ty,
-                &self.bytes()[m.start..m.end],
+                &self.weight(m)?,
                 m.rows,
                 m.cols,
                 xs,
@@ -12797,11 +12907,18 @@ mod model {
             }
             let rb = crate::quant::byte_len(m.ty, m.cols)?;
             let start = m.start + row * rb;
-            Ok(crate::quant::dequantize(
-                m.ty,
-                &self.bytes()[start..start + rb],
-                out,
-            )?)
+            // Only this row is read, never the whole embedding matrix.
+            let data = match &self.backing {
+                Backing::Streamed(s) => {
+                    let mut buf = vec![0u8; rb];
+                    s.src
+                        .read_at(start as u64, &mut buf)
+                        .map_err(|e| LlmError::Io(e.to_string()))?;
+                    Bytes::Shared(buf.into())
+                }
+                b => b.fetch(start, start + rb)?,
+            };
+            Ok(crate::quant::dequantize(m.ty, &data, out)?)
         }
     }
 }

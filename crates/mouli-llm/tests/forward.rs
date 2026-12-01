@@ -848,3 +848,41 @@ fn generate_cached_matches_a_fresh_run_and_reuses_the_prefix() {
         .generate_cached(&mut hist, &big, 1, &mut Sampler::greedy(), &[])
         .is_err());
 }
+
+#[test]
+fn a_streamed_model_gives_the_same_logits_as_a_loaded_one() {
+    let s = Spec::llama();
+    let bytes = gguf(&s, &weights(&s, 12));
+    let path = std::env::temp_dir().join(format!("mouli-streamed-{}.gguf", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let whole = Model::from_bytes(bytes.clone()).unwrap();
+    let toks = [3u32, 0, 7, 7, 12, 5, 1, 9];
+    let mut a = Session::new(&whole, s.n_ctx).unwrap();
+    let want: Vec<Vec<f32>> = toks
+        .iter()
+        .map(|t| a.forward(*t).unwrap().to_vec())
+        .collect();
+    // A third of the file: tensors are dropped and re-read as the layers go round (every token
+    // reads each layer again, so nothing is ever found in the cache).
+    let small = bytes.len() / 3;
+    let streamed = Model::open_streamed(&path, small).unwrap();
+    assert_eq!(streamed.config().n_layer, whole.config().n_layer);
+    let mut b = Session::new(&streamed, s.n_ctx).unwrap();
+    for (t, w) in toks.iter().zip(&want) {
+        assert_eq!(b.forward(*t).unwrap(), &w[..], "token {t}");
+    }
+    let st = streamed.stream_stats().unwrap();
+    assert!(st.evictions > 0 && st.peak_bytes <= small, "{st:?}");
+    // A budget that holds everything: read once, then every later token hits the cache.
+    let roomy = Model::open_streamed(&path, bytes.len() * 2).unwrap();
+    let mut c = Session::new(&roomy, s.n_ctx).unwrap();
+    for (t, w) in toks.iter().zip(&want) {
+        assert_eq!(c.forward(*t).unwrap(), &w[..], "token {t}");
+    }
+    let st = roomy.stream_stats().unwrap();
+    assert!(st.hits > 0 && st.evictions == 0, "{st:?}");
+    assert!(whole.stream_stats().is_none());
+    drop((streamed, roomy));
+    std::fs::remove_file(&path).unwrap();
+    assert!(Model::open_streamed(&path, 1 << 20).is_err());
+}
