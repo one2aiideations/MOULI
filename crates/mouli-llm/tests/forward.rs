@@ -15,6 +15,8 @@ struct Spec {
     n_vocab: usize,
     n_ctx: usize,
     rope_dim: Option<usize>,
+    /// A head width that is not `n_embd / n_head` (stored as `attention.key_length`).
+    head: Option<usize>,
     tied: bool,
     quant: bool,
     base: f32,
@@ -36,6 +38,7 @@ impl Spec {
             n_vocab: 13,
             n_ctx: 16,
             rope_dim: None,
+            head: None,
             tied: false,
             quant: false,
             base: 10_000.0,
@@ -45,7 +48,14 @@ impl Spec {
         }
     }
     fn head_dim(&self) -> usize {
-        self.n_embd / self.n_head
+        self.head.unwrap_or(self.n_embd / self.n_head)
+    }
+    /// Width of the query projection and of the attention output.
+    fn qd(&self) -> usize {
+        self.n_head * self.head_dim()
+    }
+    fn qk_norm(&self) -> bool {
+        self.arch == "qwen3"
     }
     fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim()
@@ -77,6 +87,8 @@ struct LayerW {
     bq: Vec<f32>,
     bk: Vec<f32>,
     bv: Vec<f32>,
+    qn: Vec<f32>,
+    kn: Vec<f32>,
     ffn_norm: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -92,7 +104,7 @@ struct Weights {
 
 fn weights(s: &Spec, seed: u64) -> Weights {
     let mut r = Rng(seed);
-    let (e, kv, ff, v) = (s.n_embd, s.kv_dim(), s.n_ff, s.n_vocab);
+    let (e, kv, ff, v, qd) = (s.n_embd, s.kv_dim(), s.n_ff, s.n_vocab, s.qd());
     let norm = |r: &mut Rng, n| {
         r.vec(n, 0.2)
             .into_iter()
@@ -108,13 +120,23 @@ fn weights(s: &Spec, seed: u64) -> Weights {
     let layers = (0..s.n_layer)
         .map(|_| LayerW {
             attn_norm: norm(&mut r, e),
-            wq: r.vec(e * e, 0.8),
+            wq: r.vec(qd * e, 0.8),
             wk: r.vec(kv * e, 0.8),
             wv: r.vec(kv * e, 0.8),
-            wo: r.vec(e * e, 0.8),
+            wo: r.vec(e * qd, 0.8),
             bq: if s.bias() { r.vec(e, 0.5) } else { vec![] },
             bk: if s.bias() { r.vec(kv, 0.5) } else { vec![] },
             bv: if s.bias() { r.vec(kv, 0.5) } else { vec![] },
+            qn: if s.qk_norm() {
+                norm(&mut r, s.head_dim())
+            } else {
+                vec![]
+            },
+            kn: if s.qk_norm() {
+                norm(&mut r, s.head_dim())
+            } else {
+                vec![]
+            },
             ffn_norm: norm(&mut r, e),
             gate: r.vec(ff * e, 0.8),
             up: r.vec(ff * e, 0.8),
@@ -211,6 +233,9 @@ fn gguf(s: &Spec, w: &Weights) -> Vec<u8> {
         &format!("{a}.attention.layer_norm_rms_epsilon"),
         Value::F32(1e-5),
     );
+    if let Some(h) = s.head {
+        g.add_metadata(&format!("{a}.attention.key_length"), Value::U32(h as u32));
+    }
     if let Some(rd) = s.rope_dim {
         g.add_metadata(&format!("{a}.rope.dimension_count"), Value::U32(rd as u32));
     }
@@ -237,7 +262,7 @@ fn gguf(s: &Spec, w: &Weights) -> Vec<u8> {
         g.add_tensor(name, &[data.len() as u64], GgmlType::F32, f32_bytes(data))
             .unwrap();
     };
-    let (e, kv, ff, v) = (s.n_embd, s.kv_dim(), s.n_ff, s.n_vocab);
+    let (e, kv, ff, v, qd) = (s.n_embd, s.kv_dim(), s.n_ff, s.n_vocab, s.qd());
     mat(&mut g, "token_embd.weight", e, v, &w.embd);
     vec1(&mut g, "output_norm.weight", &w.out_norm);
     if !s.tied {
@@ -246,14 +271,18 @@ fn gguf(s: &Spec, w: &Weights) -> Vec<u8> {
     for (l, lw) in w.layers.iter().enumerate() {
         let p = |n: &str| format!("blk.{l}.{n}");
         vec1(&mut g, &p("attn_norm.weight"), &lw.attn_norm);
-        mat(&mut g, &p("attn_q.weight"), e, e, &lw.wq);
+        mat(&mut g, &p("attn_q.weight"), e, qd, &lw.wq);
         mat(&mut g, &p("attn_k.weight"), e, kv, &lw.wk);
         mat(&mut g, &p("attn_v.weight"), e, kv, &lw.wv);
-        mat(&mut g, &p("attn_output.weight"), e, e, &lw.wo);
+        mat(&mut g, &p("attn_output.weight"), qd, e, &lw.wo);
         if s.bias() {
             vec1(&mut g, &p("attn_q.bias"), &lw.bq);
             vec1(&mut g, &p("attn_k.bias"), &lw.bk);
             vec1(&mut g, &p("attn_v.bias"), &lw.bv);
+        }
+        if s.qk_norm() {
+            vec1(&mut g, &p("attn_q_norm.weight"), &lw.qn);
+            vec1(&mut g, &p("attn_k_norm.weight"), &lw.kn);
         }
         vec1(&mut g, &p("ffn_norm.weight"), &lw.ffn_norm);
         mat(&mut g, &p("ffn_gate.weight"), e, ff, &lw.gate);
@@ -319,7 +348,7 @@ impl<'a> Reference<'a> {
 
     fn step(&mut self, token: usize, pos: usize) -> Vec<f64> {
         let s = self.s;
-        let (e, hd, kvd) = (s.n_embd, s.head_dim(), s.kv_dim());
+        let (e, hd, kvd, qd) = (s.n_embd, s.head_dim(), s.kv_dim(), s.qd());
         let mut x: Vec<f64> = self.w.embd[token * e..(token + 1) * e]
             .iter()
             .map(|v| f64::from(*v))
@@ -327,7 +356,7 @@ impl<'a> Reference<'a> {
         for l in 0..s.n_layer {
             let lw = &self.w.layers[l];
             let xn = rms(&x, &lw.attn_norm);
-            let mut q = mv(&lw.wq, e, e, &xn);
+            let mut q = mv(&lw.wq, qd, e, &xn);
             let mut k = mv(&lw.wk, kvd, e, &xn);
             let mut v = mv(&lw.wv, kvd, e, &xn);
             if s.bias() {
@@ -341,11 +370,21 @@ impl<'a> Reference<'a> {
                     *a += f64::from(*b);
                 }
             }
+            if s.qk_norm() {
+                for h in 0..s.n_head {
+                    let n = rms(&q[h * hd..(h + 1) * hd], &lw.qn);
+                    q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                }
+                for h in 0..s.n_head_kv {
+                    let n = rms(&k[h * hd..(h + 1) * hd], &lw.kn);
+                    k[h * hd..(h + 1) * hd].copy_from_slice(&n);
+                }
+            }
             self.rope(&mut q, s.n_head, pos);
             self.rope(&mut k, s.n_head_kv, pos);
             self.k[l].push(k);
             self.v[l].push(v);
-            let mut ctx = vec![0.0f64; e];
+            let mut ctx = vec![0.0f64; qd];
             for h in 0..s.n_head {
                 let kvh = h * s.n_head_kv / s.n_head;
                 let mut sc: Vec<f64> = (0..=pos)
@@ -368,7 +407,7 @@ impl<'a> Reference<'a> {
                     }
                 }
             }
-            let o = mv(&lw.wo, e, e, &ctx);
+            let o = mv(&lw.wo, e, qd, &ctx);
             for (a, b) in x.iter_mut().zip(&o) {
                 *a += b;
             }
@@ -426,6 +465,28 @@ fn qwen2_with_biases_and_split_half_rope_matches() {
         ..Spec::llama()
     };
     check_against_reference(&s, 2, 2e-4);
+}
+
+#[test]
+fn qwen3_with_qk_norm_matches() {
+    let s = Spec {
+        arch: "qwen3",
+        ..Spec::llama()
+    };
+    check_against_reference(&s, 21, 2e-4);
+}
+
+#[test]
+fn qwen3_with_a_head_width_that_is_not_embedding_over_heads() {
+    // 4 heads of 8 over an embedding of 16 would be width 4; the file says 8, so the query
+    // projection is 32 wide and the output projection reads 32 columns.
+    let s = Spec {
+        arch: "qwen3",
+        head: Some(8),
+        tied: true,
+        ..Spec::llama()
+    };
+    check_against_reference(&s, 22, 2e-4);
 }
 
 #[test]
@@ -885,4 +946,28 @@ fn a_streamed_model_gives_the_same_logits_as_a_loaded_one() {
     drop((streamed, roomy));
     std::fs::remove_file(&path).unwrap();
     assert!(Model::open_streamed(&path, 1 << 20).is_err());
+}
+
+#[test]
+fn qwen3_prefill_equals_stepwise() {
+    let s = Spec {
+        arch: "qwen3",
+        head: Some(8),
+        ..Spec::llama()
+    };
+    let model = Model::from_bytes(gguf(&s, &weights(&s, 23))).unwrap();
+    let toks = [2u32, 5, 11, 0, 4, 9];
+    let mut a = Session::new(&model, 16).unwrap();
+    let mut last = vec![];
+    for t in toks {
+        last = a.forward(t).unwrap().to_vec();
+    }
+    let mut b = Session::new(&model, 16).unwrap();
+    let got = b.prefill(&toks).unwrap().to_vec();
+    let d = got
+        .iter()
+        .zip(&last)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(d < 1e-4, "prefill and stepwise differ by {d}");
 }

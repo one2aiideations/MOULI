@@ -12223,7 +12223,7 @@ pub mod chat {
                 Some(t) if t.contains("<|im_start|>") => Template::ChatMl,
                 Some(t) if t.contains("<|start_header_id|>") => Template::Llama3,
                 Some(_) => Template::Plain,
-                None if architecture == "qwen2" => Template::ChatMl,
+                None if architecture == "qwen2" || architecture == "qwen3" => Template::ChatMl,
                 None => Template::Plain,
             }
         }
@@ -12505,15 +12505,18 @@ mod config {
         pub rope_style: RopeStyle,
         /// Whether Q, K and V projections carry biases.
         pub qkv_bias: bool,
+        /// Whether each head's query and key are RMS-normalised (with a learned weight) before RoPE.
+        pub qk_norm: bool,
     }
 
     impl Config {
         /// Read the hyper-parameters. `n_vocab` comes from the shape of `token_embd.weight`.
         pub fn from_gguf(g: &Gguf) -> Result<Config, LlmError> {
             let arch = g.architecture()?.to_string();
-            let (rope_style, qkv_bias, default_eps) = match arch.as_str() {
-                "llama" => (RopeStyle::Interleaved, false, 1e-5),
-                "qwen2" => (RopeStyle::SplitHalf, true, 1e-6),
+            let (rope_style, qkv_bias, qk_norm, default_eps) = match arch.as_str() {
+                "llama" => (RopeStyle::Interleaved, false, false, 1e-5),
+                "qwen2" => (RopeStyle::SplitHalf, true, false, 1e-6),
+                "qwen3" => (RopeStyle::SplitHalf, false, true, 1e-6),
                 other => return Err(LlmError::UnsupportedArch(other.to_string())),
             };
             let n_embd = g.arch_u32("embedding_length")? as usize;
@@ -12539,7 +12542,9 @@ mod config {
             if n_head == 0 || n_head_kv == 0 || n_layer == 0 || n_embd == 0 {
                 return Err(LlmError::BadConfig("zero-sized dimension"));
             }
-            if !n_embd.is_multiple_of(n_head) {
+            // The head width is stored when it is not `n_embd / n_head` (Qwen3 4B and up).
+            let key_length = g.arch_u32("attention.key_length").ok().map(|v| v as usize);
+            if key_length.is_none() && !n_embd.is_multiple_of(n_head) {
                 return Err(LlmError::BadConfig(
                     "embedding length is not a multiple of the head count",
                 ));
@@ -12549,7 +12554,10 @@ mod config {
                     "head count is not a multiple of the kv head count",
                 ));
             }
-            let head_dim = n_embd / n_head;
+            let head_dim = key_length.unwrap_or(n_embd / n_head);
+            if head_dim == 0 {
+                return Err(LlmError::BadConfig("zero-sized dimension"));
+            }
             let rope_dim = g
                 .arch_u32("rope.dimension_count")
                 .map_or(head_dim, |v| v as usize);
@@ -12576,6 +12584,7 @@ mod config {
                 rms_eps,
                 rope_style,
                 qkv_bias,
+                qk_norm,
             })
         }
 
@@ -12684,6 +12693,8 @@ mod model {
         pub(crate) bq: Option<Vec<f32>>,
         pub(crate) bk: Option<Vec<f32>>,
         pub(crate) bv: Option<Vec<f32>>,
+        pub(crate) q_norm: Option<Vec<f32>>,
+        pub(crate) k_norm: Option<Vec<f32>>,
         pub(crate) ffn_norm: Vec<f32>,
         pub(crate) w_gate: Mat,
         pub(crate) w_up: Mat,
@@ -12850,6 +12861,26 @@ mod model {
                     bq: bias("attn_q.bias", q_dim)?,
                     bk: bias("attn_k.bias", kv)?,
                     bv: bias("attn_v.bias", kv)?,
+                    q_norm: if cfg.qk_norm {
+                        Some(Model::vector(
+                            g,
+                            bytes,
+                            &p("attn_q_norm.weight"),
+                            cfg.head_dim,
+                        )?)
+                    } else {
+                        None
+                    },
+                    k_norm: if cfg.qk_norm {
+                        Some(Model::vector(
+                            g,
+                            bytes,
+                            &p("attn_k_norm.weight"),
+                            cfg.head_dim,
+                        )?)
+                    } else {
+                        None
+                    },
                     ffn_norm: Model::vector(g, bytes, &p("ffn_norm.weight"), e)?,
                     w_gate: Model::mat(g, n, &p("ffn_gate.weight"), e, ff)?,
                     w_up: Model::mat(g, n, &p("ffn_up.weight"), e, ff)?,
@@ -13191,6 +13222,17 @@ mod session {
         }
     }
 
+    /// RMS-normalise every `head_dim`-wide head of `buf` (any number of tokens) with the shared
+    /// learned weight `w`.
+    fn head_norm(buf: &mut [f32], head_dim: usize, w: &[f32], eps: f32) -> Result<(), LlmError> {
+        let mut tmp = vec![0.0f32; head_dim];
+        for head in buf.chunks_exact_mut(head_dim) {
+            map_op(ops::rmsnorm(head, w, eps, &mut tmp))?;
+            head.copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
     fn map_op<T>(r: Result<T, crate::kernels::OpError>) -> Result<T, LlmError> {
         r.map_err(|_| LlmError::NonFinite)
     }
@@ -13344,6 +13386,10 @@ mod session {
                             *v += b;
                         }
                     }
+                }
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    head_norm(&mut self.q, c.head_dim, qn, c.rms_eps)?;
+                    head_norm(&mut self.kbuf, c.head_dim, kn, c.rms_eps)?;
                 }
                 rope(
                     &mut self.q,
@@ -13519,6 +13565,10 @@ mod session {
                             }
                         }
                     }
+                }
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    head_norm(&mut q, c.head_dim, qn, c.rms_eps)?;
+                    head_norm(&mut kb, c.head_dim, kn, c.rms_eps)?;
                 }
                 for i in 0..t {
                     let pos = base_pos + i;
