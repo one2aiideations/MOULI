@@ -517,3 +517,31 @@ fn gemma4_next_token_distribution_agrees_with_llamacpp() {
         }
     }
 }
+
+#[test]
+fn gemma4_batched_prompt_reading_equals_token_by_token() {
+    let Some(dir) = std::env::var_os("MOULI_TEST_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MOULI_TEST_MODEL_DIR");
+        return;
+    };
+    let path = dir.join(GEMMA4);
+    if !path.exists() {
+        eprintln!("skipped: Gemma 4 model not present");
+        return;
+    }
+    let model = mouli_llm::Model::open(&path).expect("model");
+    let prompt = [2u32, 9079, 5213, 1390, 236881, 34782, 1109];
+    let mut a = mouli_llm::Session::new(&model, 16).expect("session");
+    let batched = a.prefill(&prompt).expect("prefill").to_vec();
+    let mut b = mouli_llm::Session::new(&model, 16).expect("session");
+    let mut stepwise = Vec::new();
+    for &t in &prompt {
+        stepwise = b.forward(t).expect("forward").to_vec();
+    }
+    let worst = batched
+        .iter()
+        .zip(&stepwise)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 2e-2, "logits differ by {worst}");
+}

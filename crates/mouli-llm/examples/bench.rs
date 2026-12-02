@@ -39,7 +39,16 @@ fn main() {
     for _ in 0..reps {
         let mut s = Session::new(&model, np + ng + 1).expect("session");
         let t = Instant::now();
-        let mut logits = s.prefill(&prompt).expect("prefill").to_vec();
+        // MOULI_STEPWISE=1 feeds the prompt one token at a time (to compare with batching).
+        let mut logits = if std::env::var_os("MOULI_STEPWISE").is_some() {
+            let mut l = Vec::new();
+            for &tok in &prompt {
+                l = s.forward(tok).expect("forward").to_vec();
+            }
+            l
+        } else {
+            s.prefill(&prompt).expect("prefill").to_vec()
+        };
         pp.push(np as f64 / t.elapsed().as_secs_f64());
         let t = Instant::now();
         let mut out = Vec::new();

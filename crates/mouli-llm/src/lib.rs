@@ -13869,6 +13869,234 @@ mod session {
             Ok(())
         }
 
+        /// Several tokens (at least two) through the Gemma 4 layers together: the same
+        /// arithmetic as [`Session::g4_forward`], with the weight matrices read once per chunk.
+        fn g4_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), LlmError> {
+            let m = self.model;
+            let c = m.config();
+            let (Some(gc), Some(g4)) = (c.gemma4.as_ref(), m.g4.as_ref()) else {
+                return Err(LlmError::BadConfig("not a gemma4 model"));
+            };
+            let (e, nh, nkv, eps) = (c.n_embd, c.n_head, c.n_head_kv, c.rms_eps);
+            let (nl, ps) = (c.n_layer, gc.n_embd_per_layer);
+            let t = tokens.len();
+            let base_pos = self.pos;
+            let pw = ps * nl;
+            let inv_sqrt2 = 1.0 / 2.0f32.sqrt();
+
+            let mut x = vec![0.0f32; t * e];
+            let es = (e as f32).sqrt();
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut x[i * e..(i + 1) * e];
+                m.embed(tok, row)?;
+                for v in row.iter_mut() {
+                    *v *= es;
+                }
+            }
+            let mut ple = vec![0.0f32; t * pw];
+            let tok_scale = (ps as f32).sqrt() * inv_sqrt2;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut ple[i * pw..(i + 1) * pw];
+                m.row(&g4.ple_embd, tok, row)?;
+                for v in row.iter_mut() {
+                    *v *= tok_scale;
+                }
+            }
+            let mut proj = vec![0.0f32; t * pw];
+            m.matmat(&g4.ple_proj, &x, t, &mut proj)?;
+            let norm_w: Vec<f32> = g4.ple_proj_norm.iter().map(|w| w * inv_sqrt2).collect();
+            let mut tmp = vec![0.0f32; ps];
+            for (i, p) in ple.chunks_exact_mut(pw).enumerate() {
+                for l in 0..nl {
+                    let sl = &proj[i * pw + l * ps..i * pw + (l + 1) * ps];
+                    map_op(ops::rmsnorm(sl, &norm_w, eps * e as f32, &mut tmp))?;
+                    for (a, b) in p[l * ps..(l + 1) * ps].iter_mut().zip(&tmp) {
+                        *a += b;
+                    }
+                }
+            }
+            drop(proj);
+
+            let max_hd = gc.head_swa.max(gc.head_global);
+            let max_ff = g4.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+            let mut q = vec![0.0f32; t * nh * max_hd];
+            let mut kb = vec![0.0f32; t * nkv * max_hd];
+            let mut vb = vec![0.0f32; t * nkv * max_hd];
+            let mut ctx = vec![0.0f32; t * nh * max_hd];
+            let mut tmp_head = vec![0.0f32; max_hd];
+            let mut xn = vec![0.0f32; t * e];
+            let mut o = vec![0.0f32; t * e];
+            let mut gate = vec![0.0f32; t * max_ff];
+            let mut up = vec![0.0f32; t * max_ff];
+            let mut small = vec![0.0f32; t * ps];
+            let mut one = vec![0.0f32; e];
+            for (l, ly) in g4.layers.iter().enumerate() {
+                let hd = gc.head_dim(l);
+                let sliding = gc.sliding[l];
+                let (rope_dim, base, factors) = if sliding {
+                    (gc.rope_dim_swa, gc.rope_base_swa, None)
+                } else {
+                    (
+                        gc.rope_dim_global,
+                        gc.rope_base_global,
+                        Some(&g4.rope_freqs[..]),
+                    )
+                };
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &ly.attn_norm,
+                        eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                let (qd, kd) = (nh * hd, nkv * hd);
+                m.matmat(&ly.wq, &xn, t, &mut q[..t * qd])?;
+                head_norm(&mut q[..t * qd], hd, &ly.q_norm, eps)?;
+                for i in 0..t {
+                    rope_factors(
+                        &mut q[i * qd..(i + 1) * qd],
+                        nh,
+                        hd,
+                        rope_dim,
+                        base_pos + i,
+                        base,
+                        factors,
+                    );
+                }
+                if let (Some(wk), Some(kn)) = (&ly.wk, &ly.k_norm) {
+                    m.matmat(wk, &xn, t, &mut kb[..t * kd])?;
+                    match &ly.wv {
+                        Some(wv) => m.matmat(wv, &xn, t, &mut vb[..t * kd])?,
+                        None => vb[..t * kd].copy_from_slice(&kb[..t * kd]),
+                    }
+                    head_norm(&mut kb[..t * kd], hd, kn, eps)?;
+                    for head in vb[..t * kd].chunks_exact_mut(hd) {
+                        map_op(ops::rmsnorm(head, &[], eps, &mut tmp_head[..hd]))?;
+                        head.copy_from_slice(&tmp_head[..hd]);
+                    }
+                    for i in 0..t {
+                        let pos = base_pos + i;
+                        rope_factors(
+                            &mut kb[i * kd..(i + 1) * kd],
+                            nkv,
+                            hd,
+                            rope_dim,
+                            pos,
+                            base,
+                            factors,
+                        );
+                        for h in 0..nkv {
+                            let at = (h * self.limit + pos) * hd;
+                            let s = i * kd + h * hd;
+                            self.g4k[l][at..at + hd].copy_from_slice(&kb[s..s + hd]);
+                            self.g4v[l][at..at + hd].copy_from_slice(&vb[s..s + hd]);
+                        }
+                    }
+                }
+                let src = gc.kv_source(l);
+                let group = nh / nkv;
+                for i in 0..t {
+                    let pos = base_pos + i;
+                    let start = if sliding {
+                        (pos + 1).saturating_sub(gc.window)
+                    } else {
+                        0
+                    };
+                    for h in 0..nh {
+                        let base_at = (h / group) * self.limit * hd;
+                        let (a, b) = (base_at + start * hd, base_at + (pos + 1) * hd);
+                        let at = i * qd + h * hd;
+                        map_op(ops::attention(
+                            &q[at..at + hd],
+                            &self.g4k[src][a..b],
+                            &self.g4v[src][a..b],
+                            pos + 1 - start,
+                            1.0,
+                            &mut self.scores,
+                            &mut ctx[at..at + hd],
+                        ))?;
+                    }
+                }
+                m.matmat(&ly.wo, &ctx[..t * qd], t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(
+                        &o[r.clone()],
+                        &ly.post_attn_norm,
+                        eps,
+                        &mut one,
+                    ))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv += a;
+                    }
+                }
+
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &ly.ffn_norm,
+                        eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                let ff = ly.gate.rows;
+                m.matmat(&ly.gate, &xn, t, &mut gate[..t * ff])?;
+                m.matmat(&ly.up, &xn, t, &mut up[..t * ff])?;
+                for (g, u) in gate[..t * ff].iter_mut().zip(&up[..t * ff]) {
+                    *g = gelu(*g) * u;
+                }
+                m.matmat(&ly.down, &gate[..t * ff], t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(
+                        &o[r.clone()],
+                        &ly.post_ffw_norm,
+                        eps,
+                        &mut one,
+                    ))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv += a;
+                    }
+                }
+
+                m.matmat(&ly.inp_gate, &x, t, &mut small)?;
+                for i in 0..t {
+                    let p = &ple[i * pw + l * ps..i * pw + (l + 1) * ps];
+                    for (v, p) in small[i * ps..(i + 1) * ps].iter_mut().zip(p) {
+                        *v = gelu(*v) * p;
+                    }
+                }
+                m.matmat(&ly.proj, &small, t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(&o[r.clone()], &ly.post_norm, eps, &mut one))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv = (*xv + a) * ly.out_scale;
+                    }
+                }
+            }
+            self.pos += t;
+            if want_logits {
+                map_op(ops::rmsnorm(
+                    &x[(t - 1) * e..],
+                    &m.output_norm,
+                    eps,
+                    &mut one,
+                ))?;
+                m.matvec(&m.output, &one, &mut self.logits)?;
+                if gc.softcap > 0.0 {
+                    for v in &mut self.logits {
+                        *v = gc.softcap * (*v / gc.softcap).tanh();
+                    }
+                }
+                if self.logits.iter().any(|v| !v.is_finite()) {
+                    return Err(LlmError::NonFinite);
+                }
+            }
+            Ok(())
+        }
+
         fn cache_base(&self, layer: usize, kv_head: usize) -> usize {
             let c = self.model.config();
             ((layer * c.n_head_kv + kv_head) * self.limit) * c.head_dim
@@ -14046,9 +14274,21 @@ mod session {
                 return Err(LlmError::ContextFull);
             }
             if self.model.config().gemma4.is_some() {
-                // Token by token for now; batching the Gemma 4 layers is a later step.
-                for &t in tokens {
-                    self.forward_inner(t, obs)?;
+                if obs.is_some() {
+                    // Observers are not supported for Gemma 4; `forward_inner` reports it.
+                    for &t in tokens {
+                        self.forward_inner(t, obs)?;
+                    }
+                    return Ok(&self.logits);
+                }
+                let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_CHUNK).collect();
+                let last = chunks.len() - 1;
+                for (i, ch) in chunks.into_iter().enumerate() {
+                    if ch.len() == 1 {
+                        self.g4_forward(ch[0])?;
+                    } else {
+                        self.g4_chunk(ch, i == last)?;
+                    }
                 }
                 return Ok(&self.logits);
             }
