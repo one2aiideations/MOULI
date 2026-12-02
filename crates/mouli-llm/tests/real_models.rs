@@ -390,3 +390,130 @@ fn a_streamed_model_equals_a_fully_loaded_one_within_its_budget() {
     );
     assert!(st.evictions > 0, "the budget should force evictions");
 }
+
+const GEMMA4: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
+
+/// Token ids llama.cpp (b12628, `/tokenize` with special parsing) gives for the Gemma 4 vocabulary.
+const GEMMA4_IDS: [(&str, &[u32]); 11] = [
+    ("The capital of France is", &[2, 818, 5279, 529, 7001, 563]),
+    (
+        "भारत की राजधानी क्या है?",
+        &[2, 34782, 1165, 65103, 5234, 820, 236881],
+    ),
+    (
+        "தமிழ்நாட்டின் தலைநகரம் என்ன?",
+        &[2, 124546, 30592, 68345, 225680, 23503, 28694, 236881],
+    ),
+    (
+        "తెలంగాణ రాజధాని ఏది?",
+        &[
+            2, 237151, 60524, 17666, 238326, 60749, 238056, 19857, 25497, 19501, 236881,
+        ],
+    ),
+    (
+        "Hello,  world!\n\nNew line\tTab   spaces",
+        &[
+            2, 9259, 236764, 138, 12392, 236888, 108, 4199, 1757, 255968, 7874, 139, 35220,
+        ],
+    ),
+    (
+        "fn main() { println!(\"{}\", 1 + 2); }",
+        &[
+            2, 15059, 1689, 825, 642, 32374, 183228, 236743, 236770, 900, 236743, 236778, 626, 682,
+        ],
+    ),
+    (
+        "emoji 😀 and café naïve",
+        &[2, 67906, 163543, 532, 33443, 120362],
+    ),
+    ("Line1\n\n\n\nLine5", &[2, 4539, 236770, 110, 4539, 236810]),
+    (
+        "  leading and trailing  ",
+        &[2, 138, 26016, 532, 45330, 138],
+    ),
+    (
+        "2+2 = 4, 3.14159 and 1,000,000",
+        &[
+            2, 236778, 236862, 236778, 578, 236743, 236812, 236764, 236743, 236800, 236761, 236770,
+            236812, 236770, 236810, 236819, 532, 236743, 236770, 236764, 236771, 236771, 236771,
+            236764, 236771, 236771, 236771,
+        ],
+    ),
+    (
+        "<|turn>user\nहाय<turn|>\n<|turn>model\n",
+        &[2, 105, 2364, 107, 20197, 106, 107, 105, 4368, 107],
+    ),
+];
+
+#[test]
+fn gemma4_token_ids_equal_llamacpp() {
+    let Some((_, tok)) = load(GEMMA4) else {
+        eprintln!("skipped: Gemma 4 model not present");
+        return;
+    };
+    for (text, want) in GEMMA4_IDS {
+        assert_eq!(tok.encode(text, true, true), want, "{text:?}");
+    }
+}
+
+/// The next-token distribution of Gemma 4 E4B (Q4_K_M) after a plain prompt and after an Indic
+/// chat turn, against llama.cpp. The architecture (per-layer embeddings, shared key/value layers,
+/// sliding and global attention, logit cap) is checked end to end by this.
+#[test]
+fn gemma4_next_token_distribution_agrees_with_llamacpp() {
+    let Some(dir) = std::env::var_os("MOULI_TEST_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MOULI_TEST_MODEL_DIR");
+        return;
+    };
+    let path = dir.join(GEMMA4);
+    if !path.exists() {
+        eprintln!("skipped: Gemma 4 model not present");
+        return;
+    }
+    let (g, tok) = load(GEMMA4).expect("tokenizer");
+    let template = Template::detect(g.get_str("tokenizer.chat_template").ok(), "gemma4");
+    assert_eq!(template, Template::Gemma4);
+    let chat = tok.encode(
+        &template.render(
+            &[Message {
+                role: Role::User,
+                content: "भारत की राजधानी क्या है?",
+            }],
+            true,
+        ),
+        false,
+        true,
+    );
+    let model = mouli_llm::Model::open(&path).expect("model");
+    type Case<'a> = (Vec<u32>, &'a [(u32, f64)]);
+    let cases: [Case; 2] = [
+        (
+            tok.encode("The capital of France is", true, false),
+            &[
+                (9079, 0.99626),
+                (5213, 0.00254),
+                (1390, 0.00021),
+                (236881, 0.00019),
+            ],
+        ),
+        (chat, &[(34782, 1.0)]),
+    ];
+    for (ids, want) in cases {
+        let mut session = mouli_llm::Session::new(&model, ids.len() + 2).expect("session");
+        let logits = session.prefill(&ids).expect("prefill").to_vec();
+        let max = logits.iter().copied().fold(f32::MIN, f32::max);
+        let sum: f64 = logits.iter().map(|l| f64::from(l - max).exp()).sum();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+        assert_eq!(order[0] as u32, want[0].0, "most likely token");
+        let mut a: Vec<u32> = order.iter().take(want.len()).map(|i| *i as u32).collect();
+        let mut b: Vec<u32> = want.iter().map(|w| w.0).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "the most likely tokens");
+        for (id, p) in want {
+            let q = f64::from(logits[*id as usize] - max).exp() / sum;
+            assert!((q - p).abs() < 0.01, "token {id}: ours {q:.5} vs {p:.5}");
+        }
+    }
+}

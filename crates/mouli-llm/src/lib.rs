@@ -5438,7 +5438,14 @@ pub mod tokenizer {
 
         enum Algo {
             Spm,
-            Bpe { ranks: HashMap<String, usize> },
+            Bpe {
+                ranks: HashMap<String, usize>,
+            },
+            /// Gemma 4: BPE merges over raw UTF-8 with spaces written `▁`, split only at newlines,
+            /// and `<0xXX>` byte tokens for characters outside the vocabulary.
+            SpmBpe {
+                ranks: HashMap<String, usize>,
+            },
         }
 
         /// A ready-to-use tokenizer.
@@ -5576,7 +5583,7 @@ pub mod tokenizer {
 
                 let algo = match cfg.model.as_str() {
                     "llama" | "spm" => Algo::Spm,
-                    "gpt2" | "bpe" => {
+                    "gpt2" | "bpe" | "gemma4" => {
                         let mut ranks = HashMap::with_capacity(cfg.merges.len());
                         for (rank, m) in cfg.merges.iter().enumerate() {
                             if !m.contains(' ') {
@@ -5587,7 +5594,11 @@ pub mod tokenizer {
                             // Keyed by the merge line itself ("left right"); first occurrence wins.
                             ranks.entry(m.clone()).or_insert(rank);
                         }
-                        Algo::Bpe { ranks }
+                        if cfg.model == "gemma4" {
+                            Algo::SpmBpe { ranks }
+                        } else {
+                            Algo::Bpe { ranks }
+                        }
                     }
                     other => return Err(TokenizerError::UnsupportedModel(other.to_string())),
                 };
@@ -5681,6 +5692,9 @@ pub mod tokenizer {
                                 spm::encode(self, piece, first && self.add_space_prefix, &mut out)
                             }
                             Algo::Bpe { ranks } => bpe::encode(self, ranks, piece, &mut out),
+                            Algo::SpmBpe { ranks } => {
+                                bpe::encode_spm(self, ranks, piece, &mut out);
+                            }
                         }
                     }
                     first = false;
@@ -5738,6 +5752,7 @@ pub mod tokenizer {
                 match &self.algo {
                     Algo::Spm => spm::decode(self, ids),
                     Algo::Bpe { .. } => bpe::decode(self, ids),
+                    Algo::SpmBpe { .. } => spm::decode(self, ids),
                 }
             }
 
@@ -6215,6 +6230,7 @@ pub mod tokenizer {
             t: &Tokenizer,
             ranks: &HashMap<String, usize>,
             word: &str,
+            byte_fallback: bool,
             out: &mut Vec<u32>,
         ) {
             let mut syms: Vec<Sym> = Vec::new();
@@ -6286,7 +6302,15 @@ pub mod tokenizer {
                         // Fall back to single mapped characters, then to the unknown token.
                         for (ci, ch) in piece.char_indices() {
                             let s = &piece[ci..ci + ch.len_utf8()];
-                            if let Some(id) = t.lookup(s).or_else(|| t.unknown_id()) {
+                            if let Some(id) = t.lookup(s) {
+                                out.push(id);
+                            } else if byte_fallback {
+                                for b in s.bytes() {
+                                    if let Some(id) = t.byte_id(b).or_else(|| t.unknown_id()) {
+                                        out.push(id);
+                                    }
+                                }
+                            } else if let Some(id) = t.unknown_id() {
                                 out.push(id);
                             }
                         }
@@ -6310,7 +6334,31 @@ pub mod tokenizer {
             };
             for word in words {
                 let mapped: String = word.bytes().map(|b| table[usize::from(b)]).collect();
-                merge_word(t, ranks, &mapped, out);
+                merge_word(t, ranks, &mapped, false, out);
+            }
+        }
+
+        /// Encode one text segment the Gemma 4 way: spaces become `▁`, the text is cut at newline
+        /// runs (a run that is a token of its own stays whole), and each piece is merged by rank.
+        pub(crate) fn encode_spm(
+            t: &Tokenizer,
+            ranks: &HashMap<String, usize>,
+            text: &str,
+            out: &mut Vec<u32>,
+        ) {
+            let text = text.replace(' ', "\u{2581}");
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let newline = rest.starts_with('\n');
+                let end = rest
+                    .find(|c: char| (c == '\n') != newline)
+                    .unwrap_or(rest.len());
+                let (run, tail) = rest.split_at(end);
+                match t.lookup(run) {
+                    Some(id) if newline => out.push(id),
+                    _ => merge_word(t, ranks, run, true, out),
+                }
+                rest = tail;
             }
         }
 
@@ -12166,7 +12214,7 @@ pub mod chat {
     //!
     //! Rendering produces text that contains the marker tokens' names. Encode it with
     //! `parse_special = true` so they become the single tokens they stand for, and with
-    //! `add_bos = false` (the Llama 3 format writes its own `<|begin_of_text|>`).
+    //! `add_bos = false` (the Llama 3 and Gemma 4 formats write their own beginning-of-text token).
     //!
     //! What this does not do: it is not a general template engine and does not run the model's
     //! Jinja text. It knows two formats. The default system lines some templates insert when none is
@@ -12210,6 +12258,8 @@ pub mod chat {
         ChatMl,
         /// `<|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` (Llama 3).
         Llama3,
+        /// `<|turn>role\ncontent<turn|>\n` with `model` for the assistant (Gemma 4).
+        Gemma4,
         /// `Role: content` lines, for a model with no known format.
         Plain,
     }
@@ -12222,6 +12272,7 @@ pub mod chat {
             match chat_template {
                 Some(t) if t.contains("<|im_start|>") => Template::ChatMl,
                 Some(t) if t.contains("<|start_header_id|>") => Template::Llama3,
+                Some(t) if t.contains("<|turn>") => Template::Gemma4,
                 Some(_) => Template::Plain,
                 None if architecture == "qwen2" || architecture == "qwen3" => Template::ChatMl,
                 None => Template::Plain,
@@ -12234,6 +12285,7 @@ pub mod chat {
             match self {
                 Template::ChatMl => "chatml",
                 Template::Llama3 => "llama3",
+                Template::Gemma4 => "gemma4",
                 Template::Plain => "plain",
             }
         }
@@ -12244,6 +12296,7 @@ pub mod chat {
             match self {
                 Template::ChatMl => &["<|im_end|>"],
                 Template::Llama3 => &["<|eot_id|>"],
+                Template::Gemma4 => &["<turn|>"],
                 Template::Plain => &["\nUser:"],
             }
         }
@@ -12280,6 +12333,23 @@ pub mod chat {
                         out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
                     }
                 }
+                Template::Gemma4 => {
+                    out.push_str("<bos>");
+                    for m in messages {
+                        out.push_str("<|turn>");
+                        out.push_str(match m.role {
+                            Role::Assistant => "model",
+                            other => other.word(),
+                        });
+                        out.push('\n');
+                        // The model's own template trims each message.
+                        out.push_str(m.content.trim());
+                        out.push_str("<turn|>\n");
+                    }
+                    if add_generation_prompt {
+                        out.push_str("<|turn>model\n");
+                    }
+                }
                 Template::Plain => {
                     for m in messages {
                         out.push_str(match m.role {
@@ -12296,6 +12366,42 @@ pub mod chat {
                 }
             }
             out
+        }
+    }
+
+    #[cfg(test)]
+    mod gemma4_tests {
+        use super::*;
+
+        #[test]
+        fn gemma4_turns_use_model_for_the_assistant_and_trim() {
+            let msgs = [
+                Message {
+                    role: Role::System,
+                    content: " be brief ",
+                },
+                Message {
+                    role: Role::User,
+                    content: "hi\n",
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: "hello",
+                },
+                Message {
+                    role: Role::User,
+                    content: "bye",
+                },
+            ];
+            assert_eq!(
+                Template::Gemma4.render(&msgs, true),
+                "<bos><|turn>system\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\nhello<turn|>\n<|turn>user\nbye<turn|>\n<|turn>model\n"
+            );
+            assert_eq!(
+                Template::detect(Some("{{ '<|turn>' }}"), "gemma4"),
+                Template::Gemma4
+            );
+            assert_eq!(Template::Gemma4.stop_strings(), &["<turn|>"]);
         }
     }
 
@@ -12507,6 +12613,56 @@ mod config {
         pub qkv_bias: bool,
         /// Whether each head's query and key are RMS-normalised (with a learned weight) before RoPE.
         pub qk_norm: bool,
+        /// Gemma 4 settings (per-layer head widths, sliding windows, shared K/V, per-layer
+        /// embeddings), when the architecture is `gemma4`.
+        pub gemma4: Option<Gemma4Config>,
+    }
+
+    /// What Gemma 4 does differently per layer or has no counterpart for in the other architectures.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Gemma4Config {
+        /// Per layer: true when it attends only to the last `window` positions.
+        pub sliding: Vec<bool>,
+        /// Width of the sliding attention window.
+        pub window: usize,
+        /// Head width of sliding layers and of global layers.
+        pub head_swa: usize,
+        /// Head width of global layers.
+        pub head_global: usize,
+        /// RoPE base of sliding and global layers.
+        pub rope_base_swa: f32,
+        /// RoPE base of global layers.
+        pub rope_base_global: f32,
+        /// Rotated dimensions of sliding and of global layers.
+        pub rope_dim_swa: usize,
+        /// Rotated dimensions of global layers.
+        pub rope_dim_global: usize,
+        /// Width of each layer's own embedding.
+        pub n_embd_per_layer: usize,
+        /// How many layers (from the start) own a key/value cache; later ones read an earlier one.
+        pub kv_layers: usize,
+        /// Logits are `cap * tanh(logit / cap)`; zero for none.
+        pub softcap: f32,
+    }
+
+    impl Gemma4Config {
+        /// Head width of layer `l`.
+        pub fn head_dim(&self, l: usize) -> usize {
+            if self.sliding[l] {
+                self.head_swa
+            } else {
+                self.head_global
+            }
+        }
+
+        /// The layer whose key/value cache layer `l` reads (itself when it owns one).
+        pub fn kv_source(&self, l: usize) -> usize {
+            if l < self.kv_layers {
+                l
+            } else {
+                self.kv_layers - if self.sliding[l] { 2 } else { 1 }
+            }
+        }
     }
 
     impl Config {
@@ -12517,6 +12673,7 @@ mod config {
                 "llama" => (RopeStyle::Interleaved, false, false, 1e-5),
                 "qwen2" => (RopeStyle::SplitHalf, true, false, 1e-6),
                 "qwen3" => (RopeStyle::SplitHalf, false, true, 1e-6),
+                "gemma4" => (RopeStyle::SplitHalf, false, false, 1e-6),
                 other => return Err(LlmError::UnsupportedArch(other.to_string())),
             };
             let n_embd = g.arch_u32("embedding_length")? as usize;
@@ -12569,6 +12726,53 @@ mod config {
             if !rope_base.is_finite() || rope_base <= 0.0 || !rms_eps.is_finite() || rms_eps < 0.0 {
                 return Err(LlmError::BadConfig("rope base or epsilon out of range"));
             }
+            let gemma4 = if arch == "gemma4" {
+                let pattern = match g.get_array(&key("attention.sliding_window_pattern")) {
+                    Ok(crate::gguf::value::Array::Bool(v)) if v.len() == n_layer => v.clone(),
+                    _ => return Err(LlmError::BadConfig("sliding window pattern")),
+                };
+                let shared = g.arch_u32("attention.shared_kv_layers").unwrap_or(0) as usize;
+                if shared + 2 > n_layer {
+                    return Err(LlmError::BadConfig("shared key/value layers"));
+                }
+                let head_swa = g.arch_u32("attention.key_length_swa")? as usize;
+                let cfg = Gemma4Config {
+                    sliding: pattern,
+                    window: g.arch_u32("attention.sliding_window")? as usize,
+                    head_swa,
+                    head_global: head_dim,
+                    rope_base_swa: g.get_f32(&key("rope.freq_base_swa")).unwrap_or(10_000.0),
+                    rope_base_global: rope_base,
+                    rope_dim_swa: g
+                        .arch_u32("rope.dimension_count_swa")
+                        .map_or(head_swa, |v| v as usize),
+                    rope_dim_global: rope_dim,
+                    n_embd_per_layer: g.arch_u32("embedding_length_per_layer_input").unwrap_or(0)
+                        as usize,
+                    kv_layers: n_layer - shared,
+                    softcap: g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0),
+                };
+                if cfg.window == 0
+                    || head_swa == 0
+                    || cfg.rope_dim_swa > head_swa
+                    || !cfg.rope_dim_swa.is_multiple_of(2)
+                {
+                    return Err(LlmError::BadConfig("gemma4 attention geometry"));
+                }
+                // The shared layers read the last own-cache layer of their kind.
+                if !cfg.sliding[cfg.kv_layers - 2..cfg.kv_layers]
+                    .iter()
+                    .any(|s| !*s)
+                    || !cfg.sliding[cfg.kv_layers - 2..cfg.kv_layers]
+                        .iter()
+                        .any(|s| *s)
+                {
+                    return Err(LlmError::BadConfig("gemma4 shared key/value sources"));
+                }
+                Some(cfg)
+            } else {
+                None
+            };
             Ok(Config {
                 arch,
                 n_embd,
@@ -12585,6 +12789,7 @@ mod config {
                 rope_style,
                 qkv_bias,
                 qk_norm,
+                gemma4,
             })
         }
 
@@ -12701,12 +12906,47 @@ mod model {
         pub(crate) w_down: Mat,
     }
 
+    /// One Gemma 4 decoder layer.
+    pub(crate) struct G4Layer {
+        pub(crate) attn_norm: Vec<f32>,
+        pub(crate) wq: Mat,
+        /// Absent in layers that read another layer's key/value cache.
+        pub(crate) wk: Option<Mat>,
+        /// Absent when the value is the key.
+        pub(crate) wv: Option<Mat>,
+        pub(crate) wo: Mat,
+        pub(crate) q_norm: Vec<f32>,
+        pub(crate) k_norm: Option<Vec<f32>>,
+        pub(crate) post_attn_norm: Vec<f32>,
+        pub(crate) ffn_norm: Vec<f32>,
+        pub(crate) gate: Mat,
+        pub(crate) up: Mat,
+        pub(crate) down: Mat,
+        pub(crate) post_ffw_norm: Vec<f32>,
+        pub(crate) inp_gate: Mat,
+        pub(crate) proj: Mat,
+        pub(crate) post_norm: Vec<f32>,
+        pub(crate) out_scale: f32,
+    }
+
+    /// The Gemma 4 weights.
+    pub(crate) struct G4 {
+        pub(crate) layers: Vec<G4Layer>,
+        /// Per-layer token embeddings: one row per token, `n_layer * n_embd_per_layer` wide.
+        pub(crate) ple_embd: Mat,
+        pub(crate) ple_proj: Mat,
+        pub(crate) ple_proj_norm: Vec<f32>,
+        /// Per-pair frequency divisors of the global layers' rotary embedding.
+        pub(crate) rope_freqs: Vec<f32>,
+    }
+
     /// A loaded model: configuration plus weight locations in the GGUF bytes.
     pub struct Model {
         cfg: Config,
         gguf: Gguf,
         backing: Backing,
         pub(crate) layers: Vec<Layer>,
+        pub(crate) g4: Option<G4>,
         pub(crate) token_embd: Mat,
         pub(crate) output_norm: Vec<f32>,
         pub(crate) output: Mat,
@@ -12842,6 +13082,19 @@ mod model {
             } else {
                 token_embd
             };
+            if let Some(gc) = &cfg.gemma4 {
+                let g4 = Model::build_g4(g, bytes, &cfg, gc)?;
+                return Ok(Model {
+                    cfg,
+                    gguf,
+                    backing,
+                    layers: Vec::new(),
+                    g4: Some(g4),
+                    token_embd,
+                    output_norm,
+                    output,
+                });
+            }
             let mut layers = Vec::with_capacity(cfg.n_layer);
             for l in 0..cfg.n_layer {
                 let p = |s: &str| format!("blk.{l}.{s}");
@@ -12892,9 +13145,79 @@ mod model {
                 gguf,
                 backing,
                 layers,
+                g4: None,
                 token_embd,
                 output_norm,
                 output,
+            })
+        }
+
+        fn build_g4(
+            g: &Gguf,
+            bytes: &Backing,
+            cfg: &Config,
+            gc: &crate::config::Gemma4Config,
+        ) -> Result<G4, LlmError> {
+            let n = bytes.len();
+            let (e, nh, nkv, ps) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, gc.n_embd_per_layer);
+            if ps == 0 {
+                return Err(LlmError::BadConfig("gemma4 needs per-layer embeddings"));
+            }
+            let mut layers = Vec::with_capacity(cfg.n_layer);
+            for l in 0..cfg.n_layer {
+                let p = |s: &str| format!("blk.{l}.{s}");
+                let hd = gc.head_dim(l);
+                let owns = l < gc.kv_layers;
+                let ff = g
+                    .tensor(&p("ffn_gate.weight"))
+                    .and_then(|t| t.dims.get(1).copied())
+                    .ok_or_else(|| LlmError::MissingTensor(p("ffn_gate.weight")))?
+                    as usize;
+                let wv = if owns && g.tensor(&p("attn_v.weight")).is_some() {
+                    Some(Model::mat(g, n, &p("attn_v.weight"), e, nkv * hd)?)
+                } else {
+                    None
+                };
+                layers.push(G4Layer {
+                    attn_norm: Model::vector(g, bytes, &p("attn_norm.weight"), e)?,
+                    wq: Model::mat(g, n, &p("attn_q.weight"), e, nh * hd)?,
+                    wk: if owns {
+                        Some(Model::mat(g, n, &p("attn_k.weight"), e, nkv * hd)?)
+                    } else {
+                        None
+                    },
+                    wv,
+                    wo: Model::mat(g, n, &p("attn_output.weight"), nh * hd, e)?,
+                    q_norm: Model::vector(g, bytes, &p("attn_q_norm.weight"), hd)?,
+                    k_norm: if owns {
+                        Some(Model::vector(g, bytes, &p("attn_k_norm.weight"), hd)?)
+                    } else {
+                        None
+                    },
+                    post_attn_norm: Model::vector(g, bytes, &p("post_attention_norm.weight"), e)?,
+                    ffn_norm: Model::vector(g, bytes, &p("ffn_norm.weight"), e)?,
+                    gate: Model::mat(g, n, &p("ffn_gate.weight"), e, ff)?,
+                    up: Model::mat(g, n, &p("ffn_up.weight"), e, ff)?,
+                    down: Model::mat(g, n, &p("ffn_down.weight"), ff, e)?,
+                    post_ffw_norm: Model::vector(g, bytes, &p("post_ffw_norm.weight"), e)?,
+                    inp_gate: Model::mat(g, n, &p("inp_gate.weight"), e, ps)?,
+                    proj: Model::mat(g, n, &p("proj.weight"), ps, e)?,
+                    post_norm: Model::vector(g, bytes, &p("post_norm.weight"), e)?,
+                    out_scale: Model::vector(g, bytes, &p("layer_output_scale.weight"), 1)?[0],
+                });
+            }
+            Ok(G4 {
+                layers,
+                ple_embd: Model::mat(
+                    g,
+                    n,
+                    "per_layer_token_embd.weight",
+                    ps * cfg.n_layer,
+                    cfg.n_vocab,
+                )?,
+                ple_proj: Model::mat(g, n, "per_layer_model_proj.weight", e, ps * cfg.n_layer)?,
+                ple_proj_norm: Model::vector(g, bytes, "per_layer_proj_norm.weight", ps)?,
+                rope_freqs: Model::vector(g, bytes, "rope_freqs.weight", gc.rope_dim_global / 2)?,
             })
         }
 
@@ -12931,7 +13254,11 @@ mod model {
 
         /// The embedding row of `token`.
         pub(crate) fn embed(&self, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
-            let m = &self.token_embd;
+            self.row(&self.token_embd, token, out)
+        }
+
+        /// Row `token` of a table-like matrix (embedding, per-layer embedding), dequantised.
+        pub(crate) fn row(&self, m: &Mat, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
             let row = token as usize;
             if row >= m.rows {
                 return Err(LlmError::BadToken(token));
@@ -13194,6 +13521,41 @@ mod session {
         hidden: Vec<f32>,
         logits: Vec<f32>,
         scores: Vec<f32>,
+        /// Gemma 4 key/value caches (`[layer][kv_head][position][head_dim]`; empty for layers that
+        /// read another layer's cache).
+        g4k: Vec<Vec<f32>>,
+        g4v: Vec<Vec<f32>>,
+    }
+
+    /// Rotate the first `rope_dim` dimensions of every head (split-half pairing), dividing each
+    /// pair's frequency by `factors[i]` when given (proportional RoPE).
+    fn rope_factors(
+        v: &mut [f32],
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        base: f32,
+        factors: Option<&[f32]>,
+    ) {
+        for h in 0..heads {
+            let o = h * head_dim;
+            for i in 0..rope_dim / 2 {
+                let mut freq = base.powf(-((2 * i) as f32) / rope_dim as f32);
+                if let Some(f) = factors {
+                    freq /= f[i];
+                }
+                let (s, c) = (pos as f32 * freq).sin_cos();
+                let (x0, x1) = (v[o + i], v[o + i + rope_dim / 2]);
+                v[o + i] = x0 * c - x1 * s;
+                v[o + i + rope_dim / 2] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    /// GELU, tanh approximation.
+    fn gelu(x: f32) -> f32 {
+        0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
     }
 
     /// Rotate the first `rope_dim` dimensions of every head.
@@ -13246,8 +13608,27 @@ mod session {
                     "max_ctx must be between 1 and the trained context length",
                 ));
             }
-            let cache = c.n_layer * c.n_head_kv * max_ctx * c.head_dim;
+            let gemma = c.gemma4.as_ref();
+            // Gemma 4 sizes its caches per layer (head widths differ), below.
+            let cache = if gemma.is_some() {
+                0
+            } else {
+                c.n_layer * c.n_head_kv * max_ctx * c.head_dim
+            };
             let q_dim = c.n_head * c.head_dim;
+            let (g4k, g4v): (Vec<Vec<f32>>, Vec<Vec<f32>>) = match gemma {
+                Some(g) => (0..c.n_layer)
+                    .map(|l| {
+                        let n = if l < g.kv_layers {
+                            c.n_head_kv * max_ctx * g.head_dim(l)
+                        } else {
+                            0
+                        };
+                        (vec![0.0; n], vec![0.0; n])
+                    })
+                    .unzip(),
+                None => (Vec::new(), Vec::new()),
+            };
             Ok(Session {
                 model,
                 limit: max_ctx,
@@ -13265,6 +13646,8 @@ mod session {
                 hidden: vec![0.0; c.n_ff],
                 logits: vec![0.0; c.n_vocab],
                 scores: vec![0.0; max_ctx],
+                g4k,
+                g4v,
             })
         }
 
@@ -13331,6 +13714,161 @@ mod session {
             Ok(out)
         }
 
+        /// One token through the Gemma 4 layers (see the architecture notes in `PLAN-NEXT`).
+        fn g4_forward(&mut self, token: u32) -> Result<(), LlmError> {
+            let m = self.model;
+            let c = m.config();
+            let (Some(gc), Some(g4)) = (c.gemma4.as_ref(), m.g4.as_ref()) else {
+                return Err(LlmError::BadConfig("not a gemma4 model"));
+            };
+            let (e, nh, nkv, eps) = (c.n_embd, c.n_head, c.n_head_kv, c.rms_eps);
+            let (nl, ps) = (c.n_layer, gc.n_embd_per_layer);
+            let pos = self.pos;
+
+            // Scaled token embedding.
+            m.embed(token, &mut self.x)?;
+            let es = (e as f32).sqrt();
+            for v in &mut self.x {
+                *v *= es;
+            }
+
+            // The per-layer inputs: the token's own per-layer rows plus a projection of the
+            // embedding, normalised.
+            let mut ple = vec![0.0f32; ps * nl];
+            m.row(&g4.ple_embd, token, &mut ple)?;
+            let tok_scale = (ps as f32).sqrt() / 2.0f32.sqrt();
+            for v in &mut ple {
+                *v *= tok_scale;
+            }
+            let mut proj = vec![0.0f32; ps * nl];
+            m.matvec(&g4.ple_proj, &self.x, &mut proj)?;
+            let norm_w: Vec<f32> = g4.ple_proj_norm.iter().map(|w| w / 2.0f32.sqrt()).collect();
+            let mut tmp = vec![0.0f32; ps];
+            for l in 0..nl {
+                let sl = &mut proj[l * ps..(l + 1) * ps];
+                // Scaling the projection by 1/sqrt(n_embd) before the norm is the same as this eps.
+                map_op(ops::rmsnorm(sl, &norm_w, eps * e as f32, &mut tmp))?;
+                for (p, t) in ple[l * ps..(l + 1) * ps].iter_mut().zip(&tmp) {
+                    *p += t;
+                }
+            }
+
+            let max_hd = gc.head_swa.max(gc.head_global);
+            let mut q = vec![0.0f32; nh * max_hd];
+            let mut kb = vec![0.0f32; nkv * max_hd];
+            let mut vb = vec![0.0f32; nkv * max_hd];
+            let mut ctx = vec![0.0f32; nh * max_hd];
+            let mut tmp_head = vec![0.0f32; max_hd];
+            let mut xn = vec![0.0f32; e];
+            let mut o = vec![0.0f32; e];
+            for (l, ly) in g4.layers.iter().enumerate() {
+                let hd = gc.head_dim(l);
+                let sliding = gc.sliding[l];
+                let (rope_dim, base, factors) = if sliding {
+                    (gc.rope_dim_swa, gc.rope_base_swa, None)
+                } else {
+                    (
+                        gc.rope_dim_global,
+                        gc.rope_base_global,
+                        Some(&g4.rope_freqs[..]),
+                    )
+                };
+                map_op(ops::rmsnorm(&self.x, &ly.attn_norm, eps, &mut xn))?;
+                let qd = nh * hd;
+                m.matvec(&ly.wq, &xn, &mut q[..qd])?;
+                head_norm(&mut q[..qd], hd, &ly.q_norm, eps)?;
+                rope_factors(&mut q[..qd], nh, hd, rope_dim, pos, base, factors);
+                if let (Some(wk), Some(kn)) = (&ly.wk, &ly.k_norm) {
+                    let kd = nkv * hd;
+                    m.matvec(wk, &xn, &mut kb[..kd])?;
+                    match &ly.wv {
+                        Some(wv) => m.matvec(wv, &xn, &mut vb[..kd])?,
+                        None => vb[..kd].copy_from_slice(&kb[..kd]),
+                    }
+                    head_norm(&mut kb[..kd], hd, kn, eps)?;
+                    for head in vb[..kd].chunks_exact_mut(hd) {
+                        map_op(ops::rmsnorm(head, &[], eps, &mut tmp_head[..hd]))?;
+                        head.copy_from_slice(&tmp_head[..hd]);
+                    }
+                    rope_factors(&mut kb[..kd], nkv, hd, rope_dim, pos, base, factors);
+                    for h in 0..nkv {
+                        let at = (h * self.limit + pos) * hd;
+                        self.g4k[l][at..at + hd].copy_from_slice(&kb[h * hd..(h + 1) * hd]);
+                        self.g4v[l][at..at + hd].copy_from_slice(&vb[h * hd..(h + 1) * hd]);
+                    }
+                }
+                let src = gc.kv_source(l);
+                let start = if sliding {
+                    (pos + 1).saturating_sub(gc.window)
+                } else {
+                    0
+                };
+                let group = nh / nkv;
+                for h in 0..nh {
+                    let base_at = (h / group) * self.limit * hd;
+                    let (a, b) = (base_at + start * hd, base_at + (pos + 1) * hd);
+                    map_op(ops::attention(
+                        &q[h * hd..(h + 1) * hd],
+                        &self.g4k[src][a..b],
+                        &self.g4v[src][a..b],
+                        pos + 1 - start,
+                        1.0,
+                        &mut self.scores,
+                        &mut ctx[h * hd..(h + 1) * hd],
+                    ))?;
+                }
+                m.matvec(&ly.wo, &ctx[..qd], &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_attn_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+
+                // Feed-forward.
+                map_op(ops::rmsnorm(&self.x, &ly.ffn_norm, eps, &mut xn))?;
+                let ff = ly.gate.rows;
+                let mut gate = vec![0.0f32; ff];
+                let mut up = vec![0.0f32; ff];
+                m.matvec(&ly.gate, &xn, &mut gate)?;
+                m.matvec(&ly.up, &xn, &mut up)?;
+                for (g, u) in gate.iter_mut().zip(&up) {
+                    *g = gelu(*g) * u;
+                }
+                m.matvec(&ly.down, &gate, &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_ffw_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+
+                // This layer's own embedding.
+                let mut t = vec![0.0f32; ps];
+                m.matvec(&ly.inp_gate, &self.x, &mut t)?;
+                for (v, p) in t.iter_mut().zip(&ple[l * ps..(l + 1) * ps]) {
+                    *v = gelu(*v) * p;
+                }
+                m.matvec(&ly.proj, &t, &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+                for x in &mut self.x {
+                    *x *= ly.out_scale;
+                }
+            }
+
+            map_op(ops::rmsnorm(&self.x, &m.output_norm, eps, &mut xn))?;
+            m.matvec(&m.output, &xn, &mut self.logits)?;
+            if gc.softcap > 0.0 {
+                for v in &mut self.logits {
+                    *v = gc.softcap * (*v / gc.softcap).tanh();
+                }
+            }
+            if self.logits.iter().any(|v| !v.is_finite()) {
+                return Err(LlmError::NonFinite);
+            }
+            self.pos += 1;
+            Ok(())
+        }
+
         fn cache_base(&self, layer: usize, kv_head: usize) -> usize {
             let c = self.model.config();
             ((layer * c.n_head_kv + kv_head) * self.limit) * c.head_dim
@@ -13360,6 +13898,15 @@ mod session {
             let c = m.config();
             if self.pos >= self.limit {
                 return Err(LlmError::ContextFull);
+            }
+            if c.gemma4.is_some() {
+                if obs.is_some() {
+                    return Err(LlmError::BadConfig(
+                        "activation observers are not available for gemma4",
+                    ));
+                }
+                self.g4_forward(token)?;
+                return Ok(&self.logits);
             }
             let pos = self.pos;
             m.embed(token, &mut self.x)?;
@@ -13497,6 +14044,13 @@ mod session {
             }
             if tokens.len() > self.remaining() {
                 return Err(LlmError::ContextFull);
+            }
+            if self.model.config().gemma4.is_some() {
+                // Token by token for now; batching the Gemma 4 layers is a later step.
+                for &t in tokens {
+                    self.forward_inner(t, obs)?;
+                }
+                return Ok(&self.logits);
             }
             let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_CHUNK).collect();
             let last = chunks.len() - 1;
@@ -13691,7 +14245,7 @@ mod session {
     }
 }
 
-pub use config::{Config, LlmError, RopeStyle};
+pub use config::{Config, Gemma4Config, LlmError, RopeStyle};
 pub use model::Model;
 pub use sampler::Sampler;
 pub use session::{Observer, Session};
