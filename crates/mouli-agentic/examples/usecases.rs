@@ -16,19 +16,34 @@ struct Engine {
     sess: Option<Session<'static>>,
 }
 
-/// Turn the toolkit's plain transcript into ChatML turns.
+/// Whether the model uses Gemma 4's turn format (`MOULI_FORMAT=gemma4`) instead of ChatML.
+fn gemma() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("MOULI_FORMAT").as_deref() == Ok("gemma4"))
+}
+
+/// The start and end of one turn in the model's format.
+fn turn(role: &str) -> (String, &'static str) {
+    if gemma() {
+        let r = if role == "assistant" { "model" } else { role };
+        (format!("<|turn>{r}\n"), "<turn|>\n")
+    } else {
+        (format!("<|im_start|>{role}\n"), "<|im_end|>\n")
+    }
+}
+
+/// Turn the toolkit's plain transcript into the model's turns.
 fn chatml(convo: &str) -> String {
     let (system, rest) = convo.split_once("\n\nUser: ").unwrap_or((convo, ""));
-    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    let (a, b) = turn("system");
+    let mut out = format!("{}{a}{system}{b}", if gemma() { "<bos>" } else { "" });
     // `rest` is "user text\nAssistant: ...\nTool result: ...\n..."
     let mut role = "user";
     let mut buf = String::new();
     let flush = |role: &str, buf: &mut String, out: &mut String| {
         if !buf.trim().is_empty() {
-            out.push_str(&format!(
-                "<|im_start|>{role}\n{}<|im_end|>\n",
-                buf.trim_end()
-            ));
+            let (a, b) = turn(role);
+            out.push_str(&format!("{a}{}{b}", buf.trim_end()));
         }
         buf.clear();
     };
@@ -50,7 +65,7 @@ fn chatml(convo: &str) -> String {
         buf.push('\n');
     }
     flush(role, &mut buf, &mut out);
-    out.push_str("<|im_start|>assistant\n");
+    out.push_str(&turn("assistant").0);
     out
 }
 
@@ -58,7 +73,7 @@ impl ToolModel for Engine {
     fn complete(&mut self, conversation: &str) -> String {
         let text = chatml(conversation);
         let ids = self.tok.encode(&text, false, true);
-        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<turn|>"]
             .iter()
             .filter_map(|s| self.tok.id_of(s))
             .collect();
