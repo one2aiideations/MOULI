@@ -26373,6 +26373,73 @@ pub mod toolkit {
         None
     }
 
+    /// Rewrites Gemma 4's call body `call:name{key:value,...}` as the JSON the rest of the
+    /// parser reads. Values are numbers, `true`/`false`/`null`, or strings (in `<|"|>` quotes
+    /// or plain quotes); nested values are not supported (`None`).
+    fn gemma_call_json(body: &str) -> Option<String> {
+        const Q: &str = "<|\"|>";
+        let body = body.strip_prefix("call:")?;
+        let (name, args) = body.split_once('{')?;
+        let mut args = args.trim_end().strip_suffix('}')?.trim();
+        let esc = |t: &str| {
+            let mut o = String::from("\"");
+            for c in t.chars() {
+                match c {
+                    '"' => o.push_str("\\\""),
+                    '\\' => o.push_str("\\\\"),
+                    '\n' => o.push_str("\\n"),
+                    '\r' => o.push_str("\\r"),
+                    '\t' => o.push_str("\\t"),
+                    c if (c as u32) < 0x20 => o.push(' '),
+                    c => o.push(c),
+                }
+            }
+            o.push('"');
+            o
+        };
+        let mut out = format!("{{\"name\":{},\"arguments\":{{", esc(name.trim()));
+        let mut first = true;
+        while !args.is_empty() {
+            let (key, after) = args.split_once(':')?;
+            let after = after.trim_start();
+            let (value, rest) = if let Some(r) = after.strip_prefix(Q) {
+                let end = r.find(Q)?;
+                (esc(&r[..end]), &r[end + Q.len()..])
+            } else if let Some(r) = after.strip_prefix('"') {
+                let end = r.find('"')?;
+                (esc(&r[..end]), &r[end + 1..])
+            } else {
+                let end = after.find(',').unwrap_or(after.len());
+                let raw = after[..end].trim();
+                let v = if raw.parse::<f64>().is_ok_and(f64::is_finite)
+                    || matches!(raw, "true" | "false" | "null")
+                {
+                    raw.to_string()
+                } else {
+                    esc(raw)
+                };
+                (v, &after[end..])
+            };
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&esc(key.trim()));
+            out.push(':');
+            out.push_str(&value);
+            args = rest
+                .trim_start()
+                .strip_prefix(',')
+                .unwrap_or(rest)
+                .trim_start();
+            if args == rest.trim_start() && !args.is_empty() {
+                return None;
+            }
+        }
+        out.push_str("}}");
+        Some(out)
+    }
+
     /// Read the tool calls in a model reply: `<tool_call>{"name":..,"arguments":{..}}</tool_call>`
     /// blocks (Hermes and Qwen format), or, if there are none, one plain JSON call inside the text.
     /// A reply with no call returns an empty list (it is a final answer).
@@ -26385,6 +26452,28 @@ pub mod toolkit {
         let mut calls = Vec::new();
         let mut rest = reply;
         let mut tagged = false;
+        // Gemma 4's own form: `<|tool_call>call:name{key:value,...}<tool_call|>`.
+        const G_OPEN: &str = "<|tool_call>";
+        const G_CLOSE: &str = "<tool_call|>";
+        while let Some(s) = rest.find(G_OPEN) {
+            tagged = true;
+            let from = s + G_OPEN.len();
+            let Some(len) = rest[from..].find(G_CLOSE) else {
+                return Err(ParseError::Malformed("unterminated <|tool_call>".into()));
+            };
+            let body = rest[from..from + len].trim();
+            if body.len() > MAX_CALL_BYTES {
+                return Err(ParseError::TooLarge);
+            }
+            let json = gemma_call_json(body)
+                .ok_or_else(|| ParseError::Malformed("unreadable Gemma tool call".into()))?;
+            let v = parse(&json).map_err(ParseError::Malformed)?;
+            calls.push(call_from_value(&v)?);
+            if calls.len() > MAX_CALLS_PER_REPLY {
+                return Err(ParseError::TooMany);
+            }
+            rest = &rest[from + len + G_CLOSE.len()..];
+        }
         while let Some(s) = rest.find(OPEN) {
             tagged = true;
             let from = s + OPEN.len();
@@ -27274,6 +27363,21 @@ arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <fun
             let all = scenarios();
             let s = all.iter().find(|s| s.id == id).unwrap();
             run(s, &Device::sample(), &mut Scripted::new(turns))
+        }
+
+        #[test]
+        fn parses_gemma_native_calls() {
+            let r = "<|tool_call>call:weather{lat:13.0827,lon:80.2707}<tool_call|><|tool_response>";
+            let c = parse_calls(r).unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].name, "weather");
+            assert!(c[0].args.to_json().contains("13.0827"));
+            let r = "<|tool_call>call:send_message{to:<|\"|>Ravi, Jr<|\"|>,text:<|\"|>late \"x\"<|\"|>}<tool_call|>";
+            let c = parse_calls(r).unwrap();
+            assert_eq!(c[0].args.str("to"), Some("Ravi, Jr"));
+            assert_eq!(c[0].args.str("text"), Some("late \"x\""));
+            assert!(parse_calls("<|tool_call>call:x{a:1<tool_call|>").is_err());
+            assert!(parse_calls("<|tool_call>call:x{a:1}").is_err());
         }
 
         #[test]
