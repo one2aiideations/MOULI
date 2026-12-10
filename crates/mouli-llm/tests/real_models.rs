@@ -545,3 +545,26 @@ fn gemma4_batched_prompt_reading_equals_token_by_token() {
         .fold(0.0f32, f32::max);
     assert!(worst < 2e-2, "logits differ by {worst}");
 }
+
+#[test]
+fn gemma4_streamed_with_a_small_budget_equals_fully_loaded() {
+    let Some(dir) = std::env::var_os("MOULI_TEST_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MOULI_TEST_MODEL_DIR");
+        return;
+    };
+    let path = dir.join(GEMMA4);
+    if !path.exists() {
+        eprintln!("skipped: Gemma 4 model not present");
+        return;
+    }
+    let prompt = [2u32, 9079, 5213, 1390];
+    let full = mouli_llm::Model::open(&path).expect("model");
+    let streamed = mouli_llm::Model::open_streamed(&path, 400 << 20).expect("streamed");
+    let mut a = mouli_llm::Session::new(&full, 8).expect("session");
+    let mut b = mouli_llm::Session::new(&streamed, 8).expect("session");
+    let (x, y) = (
+        a.prefill(&prompt).expect("a").to_vec(),
+        b.prefill(&prompt).expect("b").to_vec(),
+    );
+    assert_eq!(x, y, "streamed logits must equal the loaded ones");
+}
