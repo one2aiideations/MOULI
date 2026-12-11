@@ -14059,7 +14059,11 @@ mod session {
         }
 
         /// One token through the Gemma 4 layers (see the architecture notes in `PLAN-NEXT`).
-        fn g4_forward(&mut self, token: u32) -> Result<(), LlmError> {
+        fn g4_forward(
+            &mut self,
+            token: u32,
+            obs: &mut Option<Observer<'_>>,
+        ) -> Result<(), LlmError> {
             let m = self.model;
             let c = m.config();
             let (Some(gc), Some(g4)) = (c.gemma4.as_ref(), m.g4.as_ref()) else {
@@ -14176,6 +14180,11 @@ mod session {
                 m.matvec(&ly.up, &xn, &mut up)?;
                 for (g, u) in gate.iter_mut().zip(&up) {
                     *g = gelu(*g) * u;
+                }
+                if let Some(ob) = obs.as_deref_mut() {
+                    if !ob(l, &gate) {
+                        return Err(observer_failed());
+                    }
                 }
                 m.matvec(&ly.down, &gate, &mut o)?;
                 map_op(ops::rmsnorm(&o, &ly.post_ffw_norm, eps, &mut xn))?;
@@ -14472,12 +14481,7 @@ mod session {
                 return Err(LlmError::ContextFull);
             }
             if c.gemma4.is_some() {
-                if obs.is_some() {
-                    return Err(LlmError::BadConfig(
-                        "activation observers are not available for gemma4",
-                    ));
-                }
-                self.g4_forward(token)?;
+                self.g4_forward(token, obs)?;
                 return Ok(&self.logits);
             }
             let pos = self.pos;
@@ -14619,7 +14623,7 @@ mod session {
             }
             if self.model.config().gemma4.is_some() {
                 if obs.is_some() {
-                    // Observers are not supported for Gemma 4; `forward_inner` reports it.
+                    // An observer sees each token's activations, so go one token at a time.
                     for &t in tokens {
                         self.forward_inner(t, obs)?;
                     }
@@ -14629,7 +14633,7 @@ mod session {
                 let last = chunks.len() - 1;
                 for (i, ch) in chunks.into_iter().enumerate() {
                     if ch.len() == 1 {
-                        self.g4_forward(ch[0])?;
+                        self.g4_forward(ch[0], &mut None)?;
                     } else {
                         self.g4_chunk(ch, i == last)?;
                     }

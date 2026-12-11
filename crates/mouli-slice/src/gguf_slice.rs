@@ -701,10 +701,10 @@ pub fn slice_gguf_compensated(
         GgufSliceError::UnsupportedModel(format!("architecture metadata missing: {e:?}"))
     })?;
 
-    if architecture != "llama" && architecture != "qwen2" {
+    if !matches!(architecture, "llama" | "qwen2" | "gemma4") {
         return Err(GgufSliceError::UnsupportedModel(format!(
             "architecture {architecture:?} is not supported; \
-             expected llama or qwen2"
+             expected llama, qwen2 or gemma4"
         )));
     }
 
