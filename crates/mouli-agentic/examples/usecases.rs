@@ -127,14 +127,17 @@ fn main() {
         .and_then(|v| v.parse::<f64>().ok())
     {
         Some(keep) => {
-            let file = std::fs::read(path).expect("read model");
-            let analysis = mouli_slice::analysis::analyse_gguf(&file).expect("analyse");
+            // Mapped, not read: file-backed pages can be dropped under memory pressure, which
+            // matters on a machine where the 5 GB model plus its sliced copy do not both fit.
+            let mapped = mouli_llm::gguf::MappedGguf::open(path).expect("map model");
+            let file = mapped.bytes();
+            let analysis = mouli_slice::analysis::analyse_gguf(file).expect("analyse");
             // MOULI_SLICE_PLAN=profile ranks neurons by saliency on prompts that are NOT the
             // scenarios: the same system prompt with other requests.
             let mut cal: Option<mouli_slice::compensate::Calibration> = None;
             let importance: Vec<Vec<f64>> =
                 if std::env::var("MOULI_SLICE_PLAN").as_deref() == Ok("profile") {
-                    let full = Model::from_bytes(file.clone()).expect("model");
+                    let full = Model::open(path).expect("model");
                     let system = mouli_agentic::toolkit::system_prompt(&Device::sample());
                     let prompts: Vec<String> = PROFILE_REQUESTS
                         .iter()
@@ -199,7 +202,7 @@ fn main() {
             )
             .expect("plan");
             let corrections: Option<Vec<Vec<f32>>> = cal.as_ref().map(|c| {
-                let comps = mouli_slice::compensate::compensate_gguf(&file, c, &plan.keep, 4)
+                let comps = mouli_slice::compensate::compensate_gguf(file, c, &plan.keep, 4)
                     .expect("compensate");
                 let mean = comps.iter().map(|c| c.error_after).sum::<f64>() / comps.len() as f64;
                 eprintln!(
@@ -208,7 +211,7 @@ fn main() {
                 comps.into_iter().map(|c| c.correction).collect()
             });
             let out = mouli_slice::gguf_slice::slice_gguf_compensated(
-                &file,
+                file,
                 &plan.keep,
                 match std::env::var("MOULI_SLICE_DOWN").as_deref() {
                     Ok("q4_0") => mouli_slice::gguf_slice::DownType::Q4_0,

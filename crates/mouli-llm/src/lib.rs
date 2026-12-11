@@ -2369,17 +2369,21 @@ pub mod gguf {
                 }
 
                 let data_start = align_up(out.len() as u64, alignment)?;
+                // Reserve the whole file up front and free each tensor as soon as it is copied,
+                // so the peak is about one copy of the model, not two.
+                out.reserve(usize::try_from(data_start.saturating_add(cursor)).unwrap_or(0));
                 pad_to(
                     &mut out,
                     usize::try_from(data_start).map_err(|_| GgufError::Overflow)?,
                 );
-                for (t, offset) in self.tensors.iter().zip(offsets) {
+                for (t, offset) in self.tensors.into_iter().zip(offsets) {
                     let at = data_start.checked_add(offset).ok_or(GgufError::Overflow)?;
                     pad_to(
                         &mut out,
                         usize::try_from(at).map_err(|_| GgufError::Overflow)?,
                     );
                     out.extend_from_slice(&t.data);
+                    drop(t);
                 }
                 Ok(out)
             }
