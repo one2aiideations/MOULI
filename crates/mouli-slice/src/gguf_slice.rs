@@ -694,6 +694,34 @@ pub fn slice_gguf_compensated(
     down: DownType,
     corrections: Option<&[Vec<f32>]>,
 ) -> Result<SliceOutcome, GgufSliceError> {
+    slice_core(file, keep, down, &mut |layer| {
+        corrections.and_then(|c| c.get(layer)).cloned()
+    })
+}
+
+/// Like [`slice_gguf_compensated`], but takes the corrections by value and frees each layer's as
+/// soon as it is used. For a large model the corrections are gigabytes, and holding them next to
+/// the sliced tensors is what ran a 10 GB machine out of memory.
+///
+/// # Errors
+/// As [`slice_gguf_compensated`].
+pub fn slice_gguf_compensated_owned(
+    file: &[u8],
+    keep: &[Vec<usize>],
+    down: DownType,
+    mut corrections: Vec<Vec<f32>>,
+) -> Result<SliceOutcome, GgufSliceError> {
+    slice_core(file, keep, down, &mut |layer| {
+        corrections.get_mut(layer).map(std::mem::take)
+    })
+}
+
+fn slice_core(
+    file: &[u8],
+    keep: &[Vec<usize>],
+    down: DownType,
+    next_correction: &mut dyn FnMut(usize) -> Option<Vec<f32>>,
+) -> Result<SliceOutcome, GgufSliceError> {
     let gguf = parse(file)
         .map_err(|e| GgufSliceError::Unreadable(format!("input parse failed: {e:?}")))?;
 
@@ -780,6 +808,7 @@ pub fn slice_gguf_compensated(
 
         let new_up = select_rows(&up_data, up_row_size, indices, &up_name)?;
 
+        let correction = next_correction(layer);
         let (new_down_ty, new_down) = slice_down(&DownJob {
             ty: down_ty,
             source: &down_data,
@@ -788,7 +817,7 @@ pub fn slice_gguf_compensated(
             keep: indices,
             down,
             name: &down_name,
-            correction: corrections.and_then(|c| c.get(layer)).map(Vec::as_slice),
+            correction: correction.as_deref(),
         })?;
 
         for (name, dims, ty, data) in [
@@ -1360,6 +1389,30 @@ mod tests {
                 b.tensor_data(&plain.bytes, name).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn owned_corrections_give_the_same_file_as_borrowed_ones() {
+        let file = build_model(false);
+        let keep = selection();
+        let c0 = vec![0.25f32; 32 * 32];
+        let c1 = vec![-0.5f32; 32 * 32];
+        let borrowed = slice_gguf_compensated(
+            &file,
+            &keep,
+            DownType::Q8_0,
+            Some(&[c0.clone(), c1.clone()]),
+        )
+        .unwrap();
+        let owned =
+            slice_gguf_compensated_owned(&file, &keep, DownType::Q8_0, vec![c0, c1]).unwrap();
+        assert_eq!(borrowed.bytes, owned.bytes);
+        // No corrections at all is the same as the plain slice.
+        let none = slice_gguf_compensated_owned(&file, &keep, DownType::Q8_0, Vec::new()).unwrap();
+        assert_eq!(
+            none.bytes,
+            slice_gguf(&file, &keep, DownType::Q8_0).unwrap().bytes
+        );
     }
 
     #[test]

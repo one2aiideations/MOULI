@@ -210,15 +210,18 @@ fn main() {
                 );
                 comps.into_iter().map(|c| c.correction).collect()
             });
-            let out = mouli_slice::gguf_slice::slice_gguf_compensated(
+            // The calibration activations (about 1.5 GB for Gemma) are no longer needed.
+            drop(cal);
+            let down_type = match std::env::var("MOULI_SLICE_DOWN").as_deref() {
+                Ok("q4_0") => mouli_slice::gguf_slice::DownType::Q4_0,
+                Ok("q5_0") => mouli_slice::gguf_slice::DownType::Q5_0,
+                _ => mouli_slice::gguf_slice::DownType::Q8_0,
+            };
+            let out = mouli_slice::gguf_slice::slice_gguf_compensated_owned(
                 file,
                 &plan.keep,
-                match std::env::var("MOULI_SLICE_DOWN").as_deref() {
-                    Ok("q4_0") => mouli_slice::gguf_slice::DownType::Q4_0,
-                    Ok("q5_0") => mouli_slice::gguf_slice::DownType::Q5_0,
-                    _ => mouli_slice::gguf_slice::DownType::Q8_0,
-                },
-                corrections.as_deref(),
+                down_type,
+                corrections.unwrap_or_default(),
             )
             .expect("slice");
             eprintln!(
