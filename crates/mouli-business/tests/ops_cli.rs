@@ -11,7 +11,7 @@ fn db() -> String {
         .join(format!(
             "mouli-ops-cli-{}-{}.db",
             std::process::id(),
-            mouli_ops::common::new_id()
+            mouli_business::ops::common::new_id()
         ))
         .to_string_lossy()
         .into_owned()

@@ -1,26 +1,71 @@
 [package]
 name = "mouli-business"
 version = "0.1.0"
-edition = "2021"
-description = "Unified MOULI agentic business operating system"
+description = "MOULI-BUSINESS: CRM core, operations engine (ERP), the local-first business monolith and the agentic business service, one feature each"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["crm", "ops", "biz", "service"]
+crm = ["dep:mouli-systems", "dep:mouli-interface"]
+ops = ["dep:rusqlite", "dep:serde_json", "dep:sha2", "dep:uuid"]
+biz = ["dep:base64", "dep:chacha20poly1305", "dep:ed25519-dalek", "dep:rusqlite", "rusqlite/backup", "dep:serde_json", "dep:sha2", "dep:uuid"]
+service = ["dep:axum", "dep:reqwest", "dep:rust_decimal", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tower-http", "dep:tracing", "dep:tracing-subscriber", "dep:uuid", "uuid/serde"]
+
+[[bin]]
+name = "mouli-ops"
+path = "src/bin/mouli-ops.rs"
+required-features = ["ops"]
+
+[[bin]]
+name = "mouli-biz"
+path = "src/bin/mouli-biz.rs"
+required-features = ["biz"]
 
 [[bin]]
 name = "mouli-business"
-path = "src/main.rs"
+path = "src/bin/mouli-business.rs"
+required-features = ["service"]
+
+[[test]]
+name = "ops_api"
+path = "tests/ops_api.rs"
+required-features = ["ops"]
+
+[[test]]
+name = "ops_cli"
+path = "tests/ops_cli.rs"
+required-features = ["ops"]
+
+[[test]]
+name = "ops_demo"
+path = "tests/ops_demo.rs"
+required-features = ["ops"]
+
+[[test]]
+name = "ops_flows"
+path = "tests/ops_flows.rs"
+required-features = ["ops"]
 
 [dependencies]
-axum = { version = "0.7", features = ["macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rust_decimal = { version = "1", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.5", features = ["trace"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-
-[dev-dependencies]
+mouli-systems = { path = "../mouli-systems", default-features = false, features = ["auth"], optional = true }
+mouli-interface = { path = "../mouli-interface", optional = true }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+base64 = { version = "0.22", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+ed25519-dalek = { version = "2", optional = true }
+axum = { version = "0.7", features = ["macros"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+rust_decimal = { version = "1", features = ["serde"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
+tower-http = { version = "0.5", features = ["trace"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [lints]
 workspace = true

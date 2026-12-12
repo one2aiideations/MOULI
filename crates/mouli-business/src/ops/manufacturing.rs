@@ -1,8 +1,8 @@
 //! Bills of materials, work orders, MRP and quality holds.
 
-use crate::common::*;
-use crate::inventory;
-use crate::procurement;
+use crate::ops::common::*;
+use crate::ops::inventory;
+use crate::ops::procurement;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

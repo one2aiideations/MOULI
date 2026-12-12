@@ -1,7 +1,7 @@
 //! Built-in self-test behind `mouli-ops test`: 150+ named checks over every module.
 
-use crate::common::{self, Ctx, FakeClock, TestLedger};
-use crate::{
+use crate::ops::common::{self, Ctx, FakeClock, TestLedger};
+use crate::ops::{
     admin_reports, api, hr, inventory, manufacturing, procurement, projects_service, sales, server,
 };
 use rusqlite::Connection;
@@ -1918,7 +1918,7 @@ fn part5(env: &mut Env) -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
     let gconn = expect_ok(env, "g_open_db", common::open_db(&gpath))?;
-    expect_ok(env, "g_schema", crate::schema::create_schema(&gconn))?;
+    expect_ok(env, "g_schema", crate::ops::schema::create_schema(&gconn))?;
     expect_ok(
         env,
         "g_bootstrap",
@@ -2290,7 +2290,7 @@ fn part6(env: &mut Env) -> Result<(), String> {
 /// Runs every check against a fresh in-memory database; the error names the first failure.
 pub fn run_selftest() -> Result<serde_json::Value, String> {
     let conn = common::open_memory()?;
-    crate::schema::create_schema(&conn)?;
+    crate::ops::schema::create_schema(&conn)?;
     let now = ts(2026, 3, 1, 9, 0);
     admin_reports::bootstrap_tenant(&conn, "acme", "admin", now)?;
     let admin = Ctx {

@@ -1,6 +1,6 @@
 //! All table definitions (SQLite). Every table carries `tenant_id` and every foreign key is tenant-scoped.
 
-use crate::common::{e, Res};
+use crate::ops::common::{e, Res};
 use rusqlite::Connection;
 
 /// Create every table and index if it does not exist.

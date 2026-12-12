@@ -1,9 +1,9 @@
 //! Customer service cases with SLAs, renewals and account health.
 
-use crate::model::{
+use crate::crm::model::{
     Band, Case, Health, Money, Priority, Provenance, Renewal, RenewalStatus, SlaStatus,
 };
-use crate::{Crm, Ctx, Error, Result};
+use crate::crm::{Crm, Ctx, Error, Result};
 
 const DAY: u64 = 86_400;
 
@@ -325,8 +325,8 @@ impl Crm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leads::LeadInput;
-    use crate::Config;
+    use crate::crm::leads::LeadInput;
+    use crate::crm::Config;
 
     fn setup() -> (Crm, Ctx, String) {
         let mut crm = Crm::new(Config::default());

@@ -8,8 +8,8 @@
 //! agent can draft segments, campaigns and plans through these same calls; it cannot send
 //! without that approval.
 
-use crate::model::{Lead, LeadStatus, Provenance};
-use crate::{Crm, Ctx, Error, Result};
+use crate::crm::model::{Lead, LeadStatus, Provenance};
+use crate::crm::{Crm, Ctx, Error, Result};
 
 /// Who a segment selects from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +178,7 @@ impl Crm {
                 name: name.trim().into(),
                 kind,
                 min_score,
-                source: source.map(crate::normalise),
+                source: source.map(crate::crm::normalise),
             },
         );
         self.note(ctx, "crm.segment.write", &id, "ok");
@@ -424,8 +424,8 @@ impl Crm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leads::LeadInput;
-    use crate::Config;
+    use crate::crm::leads::LeadInput;
+    use crate::crm::Config;
 
     struct Log {
         sent: Vec<(String, String)>,

@@ -1,12 +1,12 @@
 //! Tenant administration (warehouses, roles, approval limits, first-run bootstrap),
 //! notifications and the read-only reports.
 
-use crate::common::*;
-use crate::hr;
-use crate::inventory;
-use crate::procurement;
-use crate::projects_service;
-use crate::sales;
+use crate::ops::common::*;
+use crate::ops::hr;
+use crate::ops::inventory;
+use crate::ops::procurement;
+use crate::ops::projects_service;
+use crate::ops::sales;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

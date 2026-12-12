@@ -3,7 +3,6 @@
 //!
 //! Run `mouli-biz test` for the built-in regression suite, `mouli-biz business-demo` to load demo
 //! data, and `mouli-biz serve [host] [port]` for the HTTP API (loopback by default).
-#![recursion_limit = "1024"]
 // Store methods mirror SQL columns one to one, so some take many arguments.
 #![allow(clippy::too_many_arguments)]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -6784,7 +6783,8 @@ fn tests() -> Result<Value, String> {
     )
 }
 
-fn main() {
+/// Runs the `mouli-biz` command line (exits the process with status 1 on error).
+pub fn main() {
     if let Err(e) = run() {
         eprintln!("MOULI-BUSINESS error: {}", e);
         std::process::exit(1)

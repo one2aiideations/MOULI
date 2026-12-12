@@ -1,7 +1,7 @@
 //! Opportunity pipeline: stage moves, approval for large wins, forecast.
 
-use crate::model::{Opportunity, Provenance, Stage};
-use crate::{Approval, ApprovalState, Crm, Ctx, Error, Outcome, Result};
+use crate::crm::model::{Opportunity, Provenance, Stage};
+use crate::crm::{Approval, ApprovalState, Crm, Ctx, Error, Outcome, Result};
 use std::collections::BTreeMap;
 
 /// Forecast for one currency, in minor units.
@@ -221,9 +221,9 @@ impl Crm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leads::LeadInput;
-    use crate::model::Money;
-    use crate::Config;
+    use crate::crm::leads::LeadInput;
+    use crate::crm::model::Money;
+    use crate::crm::Config;
 
     fn deal(crm: &mut Crm, c: &Ctx, email: &str, minor: i64, cur: &str) -> String {
         let l = crm

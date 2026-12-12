@@ -1,7 +1,7 @@
 //! Timeline, activities, AI suggestions, consent and marketing eligibility.
 
-use crate::model::{Provenance, TimelineEvent};
-use crate::{ConsentRecord, Crm, Ctx, Error, Result};
+use crate::crm::model::{Provenance, TimelineEvent};
+use crate::crm::{ConsentRecord, Crm, Ctx, Error, Result};
 
 impl Crm {
     /// Record a human activity (note, call, meeting) on an account.
@@ -159,9 +159,9 @@ impl Crm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leads::LeadInput;
-    use crate::model::Money;
-    use crate::Config;
+    use crate::crm::leads::LeadInput;
+    use crate::crm::model::Money;
+    use crate::crm::Config;
 
     fn setup() -> (Crm, Ctx, String, String) {
         let mut crm = Crm::new(Config::default());

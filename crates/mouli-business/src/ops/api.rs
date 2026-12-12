@@ -1,7 +1,9 @@
 //! REST-style router: maps `(method, path, body)` to the operations of the other modules.
 
-use crate::common::*;
-use crate::{admin_reports, hr, inventory, manufacturing, procurement, projects_service, sales};
+use crate::ops::common::*;
+use crate::ops::{
+    admin_reports, hr, inventory, manufacturing, procurement, projects_service, sales,
+};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 

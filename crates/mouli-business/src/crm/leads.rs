@@ -1,9 +1,9 @@
 //! Leads: capture, duplicate detection, scoring, assignment, qualification, conversion.
 
-use crate::model::{
+use crate::crm::model::{
     Account, Contact, Lead, LeadStatus, Money, Opportunity, Provenance, Score, Stage,
 };
-use crate::{normalise, Crm, Ctx, Error, Result};
+use crate::crm::{normalise, Crm, Ctx, Error, Result};
 
 /// Input for [`Crm::capture_lead`].
 #[derive(Debug, Clone, Default)]
@@ -323,7 +323,7 @@ impl Crm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Config;
+    use crate::crm::Config;
 
     fn ctx(t: &str) -> Ctx {
         Ctx::new(t, "ann", &["crm.*"], 100)

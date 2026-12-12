@@ -11,8 +11,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::api::{self, Api};
-use crate::common::{self, Clock, Ctx, JournalEntry, Ledger, SystemClock};
+use crate::ops::api::{self, Api};
+use crate::ops::common::{self, Clock, Ctx, JournalEntry, Ledger, SystemClock};
 
 /// Where and how to serve.
 pub struct ServerConfig {
@@ -440,8 +440,8 @@ pub fn serve(config: &ServerConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin_reports;
-    use crate::common::{new_id, JournalLine};
+    use crate::ops::admin_reports;
+    use crate::ops::common::{new_id, JournalLine};
 
     fn full_request(method: &str, target: &str, extra: &[(&str, &str)], body: &str) -> Vec<u8> {
         let mut s = format!("{} {} HTTP/1.1\r\nHost: localhost\r\n", method, target);
@@ -462,7 +462,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let conn = common::open_db(&path).unwrap();
-        crate::schema::create_schema(&conn).unwrap();
+        crate::ops::schema::create_schema(&conn).unwrap();
         admin_reports::bootstrap_tenant(&conn, "acme", "admin", 1).unwrap();
         (path, conn)
     }

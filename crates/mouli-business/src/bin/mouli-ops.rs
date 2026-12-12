@@ -2,8 +2,8 @@
 //! self-test and serve the HTTP API.
 #![forbid(unsafe_code)]
 
-use mouli_ops::common::{self, Clock, Ctx, SystemClock};
-use mouli_ops::{admin_reports, demo, schema, selftest, server};
+use mouli_business::ops::common::{self, Clock, Ctx, SystemClock};
+use mouli_business::ops::{admin_reports, demo, schema, selftest, server};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::sync::Mutex;

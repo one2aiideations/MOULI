@@ -1,7 +1,9 @@
 //! End-to-end checks of the main business flows against an in-memory database.
 
-use mouli_ops::common::{self, Ctx, Ledger, TestLedger};
-use mouli_ops::{hr, inventory, manufacturing, procurement, projects_service, sales, schema};
+use mouli_business::ops::common::{self, Ctx, Ledger, TestLedger};
+use mouli_business::ops::{
+    hr, inventory, manufacturing, procurement, projects_service, sales, schema,
+};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 

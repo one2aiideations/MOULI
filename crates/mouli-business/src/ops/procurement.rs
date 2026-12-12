@@ -1,7 +1,7 @@
 //! Suppliers, requisitions with approval and escalation, RFQs, purchase orders, goods receipts, three-way bill matching and payment proposals.
 
-use crate::common::*;
-use crate::inventory;
+use crate::ops::common::*;
+use crate::ops::inventory;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 

@@ -1,10 +1,10 @@
 //! Leads, opportunities, quotations, orders, deliveries, invoices and receipts.
 
-use crate::common::{
+use crate::ops::common::{
     audit, e, idem_check, idem_store, in_tx, money_str, new_id, next_number, require_perm, ymd,
     Ctx, JournalEntry, JournalLine, Ledger, Res,
 };
-use crate::inventory;
+use crate::ops::inventory;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 

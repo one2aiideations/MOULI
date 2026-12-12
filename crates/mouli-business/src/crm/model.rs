@@ -1,6 +1,6 @@
 //! Records and value types. Money is exact (integer minor units); every record carries its tenant.
 
-use crate::Error;
+use crate::crm::Error;
 
 /// An amount in minor units (cents) of one currency. Never a float.
 #[derive(Debug, Clone, PartialEq, Eq)]

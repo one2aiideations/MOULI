@@ -1,6 +1,6 @@
 //! Items, movements, FIFO and weighted-average valuation, reservations, serial numbers and cycle counts.
 
-use crate::common::{
+use crate::ops::common::{
     audit, e, in_tx, mmul_qty, new_id, require_perm, ymd, Ctx, JournalEntry, JournalLine, Ledger,
     Res,
 };
@@ -906,7 +906,7 @@ pub fn post_cycle_count(
                 continue;
             }
             let item = item_row(tx, &ctx.tenant, &item_id)?;
-            let line_value = crate::common::mmul_qty(item.wa_cost, delta.abs())?;
+            let line_value = crate::ops::common::mmul_qty(item.wa_cost, delta.abs())?;
             let signed = if delta > 0 { line_value } else { -line_value };
             total_value = total_value
                 .checked_add(signed)

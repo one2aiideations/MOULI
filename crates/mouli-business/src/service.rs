@@ -406,8 +406,9 @@ fn app(state: Arc<AppState>) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
+/// Runs the business HTTP service until it is stopped.
 #[tokio::main]
-async fn main() {
+pub async fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();

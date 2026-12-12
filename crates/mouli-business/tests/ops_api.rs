@@ -1,9 +1,9 @@
 //! The REST router and the admin/report helpers, driven the way a client would.
 
-use mouli_ops::admin_reports;
-use mouli_ops::api::{parse_query, status_for, Api};
-use mouli_ops::common::{self, Ctx, FakeClock, TestLedger};
-use mouli_ops::schema;
+use mouli_business::ops::admin_reports;
+use mouli_business::ops::api::{parse_query, status_for, Api};
+use mouli_business::ops::common::{self, Ctx, FakeClock, TestLedger};
+use mouli_business::ops::schema;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 

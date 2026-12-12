@@ -1,9 +1,9 @@
 //! The demo loader on a fresh in-memory tenant.
 
-use mouli_ops::admin_reports;
-use mouli_ops::common::{self, Ctx, FakeClock, TestLedger};
-use mouli_ops::demo::load_demo;
-use mouli_ops::schema;
+use mouli_business::ops::admin_reports;
+use mouli_business::ops::common::{self, Ctx, FakeClock, TestLedger};
+use mouli_business::ops::demo::load_demo;
+use mouli_business::ops::schema;
 
 #[test]
 fn demo_loads_once_and_everything_balances() {

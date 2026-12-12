@@ -4,14 +4,14 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::admin_reports;
-use crate::common::{jopt_str, jstr, qty_from_int, Clock, Ctx, Ledger, Res};
-use crate::hr;
-use crate::inventory::{self, CreateItem, ReceiveParams};
-use crate::manufacturing;
-use crate::procurement::{self, CreateSupplier, GrLineIn, PoLineIn};
-use crate::projects_service;
-use crate::sales::{self, CreateCustomer, DeliveryLineIn, OrderLineIn};
+use crate::ops::admin_reports;
+use crate::ops::common::{jopt_str, jstr, qty_from_int, Clock, Ctx, Ledger, Res};
+use crate::ops::hr;
+use crate::ops::inventory::{self, CreateItem, ReceiveParams};
+use crate::ops::manufacturing;
+use crate::ops::procurement::{self, CreateSupplier, GrLineIn, PoLineIn};
+use crate::ops::projects_service;
+use crate::ops::sales::{self, CreateCustomer, DeliveryLineIn, OrderLineIn};
 
 /// Employee: code, first name, last name, in Operations?, engineer/rep position, hire date, salary.
 type EmployeeSpec = (

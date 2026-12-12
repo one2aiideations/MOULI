@@ -93,9 +93,9 @@ impl Authorizer for AuthorityGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leads::LeadInput;
-    use crate::model::{Money, Stage};
-    use crate::{Config, Crm, Ctx, Error, Outcome};
+    use crate::crm::leads::LeadInput;
+    use crate::crm::model::{Money, Stage};
+    use crate::crm::{Config, Crm, Ctx, Error, Outcome};
     use mouli_systems::auth::org::Level;
     use mouli_systems::auth::policy::{Effect, Rule};
     use mouli_systems::auth::principal::Kind;
