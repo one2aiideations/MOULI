@@ -227,34 +227,67 @@ impl<B: Backend> Device<B> {
         }
     }
 
-    /// Every application with its capabilities, their risk, and whether this role may run them.
-    fn apps_text(&self) -> String {
-        let mut by_app: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
-        for s in self.ws.capability_specs() {
-            let app = s.name.split('.').next().unwrap_or(&s.name);
-            let risk = match s.risk {
-                mouli_interface::Risk::Read => "reads",
-                mouli_interface::Risk::Write => "changes",
-                mouli_interface::Risk::Consequential => "needs approval",
-            };
-            let who = if self.ws.role_can(&self.role, &s.name) {
-                "you may"
+    /// One capability line: its risk and whether this role may run it.
+    fn capability_line(&self, s: &mouli_interface::CapabilitySpec) -> String {
+        let risk = match s.risk {
+            mouli_interface::Risk::Read => "reads",
+            mouli_interface::Risk::Write => "changes",
+            mouli_interface::Risk::Consequential => "needs approval",
+        };
+        let who = if self.ws.role_can(&self.role, &s.name) {
+            "you may"
+        } else {
+            "not for your role"
+        };
+        format!("  {}  {risk}; {who}", s.name)
+    }
+
+    /// `/apps`: the list of applications and tools; `/apps <name>`: one entry in detail. Any
+    /// registered capability the list does not claim is shown too, so the two cannot drift apart
+    /// unseen.
+    fn apps_text(&self, arg: &str) -> String {
+        let catalog = mouli_interface::Catalog::builtin();
+        let specs = self.ws.capability_specs();
+        let arg = arg.trim();
+        if arg.is_empty() {
+            let mut out = catalog.overview();
+            let stray = catalog.unlisted(&specs);
+            if !stray.is_empty() {
+                out.push_str("\n\nRegistered but not in the list:\n");
+                let lines: Vec<String> = specs
+                    .iter()
+                    .filter(|s| stray.contains(&s.name.as_str()))
+                    .map(|s| self.capability_line(s))
+                    .collect();
+                out.push_str(&lines.join("\n"));
+            }
+            return out;
+        }
+        let Some(entry) = catalog.get(arg) else {
+            let near: Vec<&str> = catalog.search(arg).iter().take(4).map(|e| e.name).collect();
+            return if near.is_empty() {
+                format!("No application or tool matches \"{arg}\". /apps lists them.")
             } else {
-                "not for your role"
+                format!(
+                    "No application or tool called \"{arg}\". Did you mean: {}?",
+                    near.join(", ")
+                )
             };
-            by_app
-                .entry(app)
-                .or_default()
-                .push(format!("  {}  {risk}; {who}", s.name));
+        };
+        let mut out = catalog.detail(entry);
+        let lines: Vec<String> = specs
+            .iter()
+            .filter(|s| {
+                let prefix = s.name.split('.').next().unwrap_or(&s.name);
+                entry.capabilities.contains(&prefix)
+            })
+            .map(|s| self.capability_line(s))
+            .collect();
+        if !lines.is_empty() {
+            out.push_str("Capabilities:\n");
+            out.push_str(&lines.join("\n"));
         }
-        if by_app.is_empty() {
-            return "No applications are registered.".into();
-        }
-        by_app
-            .into_iter()
-            .map(|(app, lines)| format!("{app}\n{}", lines.join("\n")))
-            .collect::<Vec<_>>()
-            .join("\n")
+        out.trim_end().to_string()
     }
 
     /// The artifact store: the newest version of each file the workspace holds.
@@ -289,7 +322,7 @@ impl<B: Backend> Device<B> {
             .collect();
         t.push_str(&keys.join(", "));
         t.push_str(
-            "\nCommands: /help, /apps, /files, /save [name], /unlock <name>, /contrast on|off, /textsize 1-3, /signin <name> <role>, /<capability> name=value",
+            "\nCommands: /help, /apps [name], /files, /save [name], /unlock <name>, /contrast on|off, /textsize 1-3, /signin <name> <role>, /<capability> name=value",
         );
         let mine: Vec<String> = self
             .ws
@@ -691,7 +724,7 @@ impl<B: Backend> Device<B> {
     fn send(&mut self, text: &str) {
         match text.trim() {
             "/apps" => {
-                let t = self.apps_text();
+                let t = self.apps_text("");
                 self.notice(&t);
                 return;
             }
@@ -701,6 +734,11 @@ impl<B: Backend> Device<B> {
                 return;
             }
             _ => {}
+        }
+        if let Some(rest) = text.trim().strip_prefix("/apps ") {
+            let t = self.apps_text(rest);
+            self.notice(&t);
+            return;
         }
         if let Some(rest) = text.trim().strip_prefix("/unlock") {
             if rest.is_empty() || rest.starts_with(' ') {

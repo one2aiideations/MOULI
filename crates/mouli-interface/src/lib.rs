@@ -25,6 +25,7 @@ pub mod approval;
 pub mod artifact;
 pub mod audit;
 pub mod capability;
+pub mod catalog;
 pub mod error;
 pub mod ids;
 pub mod intent;
@@ -36,6 +37,7 @@ pub mod workflow;
 pub mod workspace;
 
 pub use capability::{Application, Call, CapabilitySpec, Output, Resource, Risk};
+pub use catalog::{Catalog, Entry, Kind, Need, Status};
 pub use error::{Error, Result};
 pub use policy::{Policy, Role as Permissions, Verdict};
 pub use workspace::{PendingCall, Reply, Workspace, LOCKOUT_REFUSALS};

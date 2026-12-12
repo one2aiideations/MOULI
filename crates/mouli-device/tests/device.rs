@@ -1461,6 +1461,79 @@ fn apps_and_files_commands_show_what_exists_and_what_the_role_may_do() {
 }
 
 #[test]
+fn apps_shows_the_list_with_status_details_on_request_and_stray_capabilities() {
+    let mut d = Device::new(workspace(), Echo(vec![]), "acme", "zed", "owner").unwrap();
+    d.on_key(Key::F(1));
+    type_line(&mut d, "/apps");
+    let all = chat_texts(&d).pop().unwrap().1;
+    assert!(all.starts_with("Applications"), "{all}");
+    assert!(
+        all.contains("Studio") && all.contains("Calculator"),
+        "{all}"
+    );
+    assert!(all.contains("Mail") && all.contains("unverified"), "{all}");
+    assert!(all.contains("Registered but not in the list:"), "{all}");
+    assert!(all.contains("note.read  reads; you may"), "{all}");
+
+    type_line(&mut d, "/apps studio");
+    let one = chat_texts(&d).pop().unwrap().1;
+    assert!(one.contains("Studio (application, untested)"), "{one}");
+    assert!(one.contains("Try: new spreadsheet"), "{one}");
+    assert!(!one.contains("note.read"), "{one}");
+
+    type_line(&mut d, "/apps Code Review");
+    assert!(chat_texts(&d).pop().unwrap().1.contains("(tool, untested)"));
+
+    type_line(&mut d, "/apps spreadsheet");
+    let near = chat_texts(&d).pop().unwrap().1;
+    assert!(near.contains("Did you mean: Studio"), "{near}");
+
+    type_line(&mut d, "/apps zebra");
+    assert!(chat_texts(&d)
+        .pop()
+        .unwrap()
+        .1
+        .contains("No application or tool matches"));
+}
+
+#[test]
+fn every_screen_the_list_opens_is_a_real_tab() {
+    let tabs: BTreeSet<String> = Tab::ALL
+        .iter()
+        .map(|t| format!("{t:?}").to_lowercase())
+        .collect();
+    for e in mouli_interface::Catalog::builtin().entries() {
+        if let Some(screen) = e.opens {
+            assert!(
+                tabs.contains(screen),
+                "{} opens {screen}, which is not a tab",
+                e.id
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "office")]
+fn every_capability_the_apps_register_has_an_entry_in_the_list() {
+    let (mut ws, _apps) = app_workspace();
+    let _code = mouli_apps::register_code(&mut ws).unwrap();
+    let _crm = mouli_apps::register_crm(&mut ws, "acme", Box::new(|| 0)).unwrap();
+    let _player = mouli_apps::register_player(&mut ws, Box::new(PlayLog::default())).unwrap();
+    let specs = ws.capability_specs();
+    assert!(
+        specs.len() > 10,
+        "expected the real capabilities, got {}",
+        specs.len()
+    );
+    let stray = mouli_interface::Catalog::builtin().unlisted(&specs);
+    assert!(
+        stray.is_empty(),
+        "capabilities with no entry in the list: {stray:?}"
+    );
+}
+
+#[test]
 fn save_writes_the_last_answer_to_a_new_file_and_never_overwrites() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Device::new(workspace(), Echo(vec![]), "acme", "alice", "clerk").unwrap();
