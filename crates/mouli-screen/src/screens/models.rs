@@ -87,7 +87,7 @@ impl Screen for ModelPicker {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Choose a model"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Choose a model"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 20 || inner.h < 6 {
             return;
@@ -101,8 +101,8 @@ impl Screen for ModelPicker {
                 mb(self.budget_mb),
                 self.ctx
             ),
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
         let list_top = inner.y + 2;
         let list_h = inner.h.saturating_sub(5);
@@ -111,22 +111,22 @@ impl Screen for ModelPicker {
                 inner.x + 2,
                 list_top,
                 "No models found.",
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
             g.text(
                 inner.x + 2,
                 list_top + 1,
                 "Copy a .gguf model file onto a USB stick or disk, plug it in,",
-                theme::TEXT,
-                theme::BG,
+                theme::text(),
+                theme::bg(),
             );
             g.text(
                 inner.x + 2,
                 list_top + 2,
                 "then press r to look again.",
-                theme::TEXT,
-                theme::BG,
+                theme::text(),
+                theme::bg(),
             );
         } else {
             let top = self.cursor.window(list_h);
@@ -134,37 +134,41 @@ impl Screen for ModelPicker {
             for (i, row) in self.rows.iter().enumerate().skip(top).take(list_h) {
                 let y = list_top + (i - top);
                 let sel = i == self.cursor.selected;
-                let bg = if sel { theme::SELECT } else { theme::BG };
+                let bg = if sel { theme::select() } else { theme::bg() };
                 g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
                 g.text(
                     inner.x + 1,
                     y,
                     if sel { ">" } else { " " },
-                    theme::ACCENT,
+                    theme::accent(),
                     bg,
                 );
-                g.text(inner.x + 3, y, &format!("{:>2}", i + 1), theme::DIM, bg);
+                g.text(inner.x + 3, y, &format!("{:>2}", i + 1), theme::dim(), bg);
                 g.text_fit(
                     inner.x + 6,
                     y,
                     name_w,
                     &row.name,
-                    if row.fits { theme::TEXT } else { theme::DIM },
+                    if row.fits {
+                        theme::text()
+                    } else {
+                        theme::dim()
+                    },
                     bg,
                 );
                 let col = inner.x + 7 + name_w;
-                g.text(col, y, &format!("{:>9}", mb(row.size_mb)), theme::DIM, bg);
+                g.text(col, y, &format!("{:>9}", mb(row.size_mb)), theme::dim(), bg);
                 g.text(
                     col + 11,
                     y,
                     &fit(row.arch.as_deref().unwrap_or("?"), 8),
-                    theme::DIM,
+                    theme::dim(),
                     bg,
                 );
                 let (tag, colour) = if row.fits {
-                    ("fits", theme::OK)
+                    ("fits", theme::ok())
                 } else {
-                    ("too big", theme::BAD)
+                    ("too big", theme::bad())
                 };
                 g.text(col + 20, y, tag, colour, bg);
             }
@@ -175,8 +179,8 @@ impl Screen for ModelPicker {
             foot,
             inner.w - 2,
             &self.message,
-            theme::WARN,
-            theme::BG,
+            theme::warn(),
+            theme::bg(),
         );
     }
 

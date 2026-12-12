@@ -91,7 +91,7 @@ impl Screen for StudioScreen {
 
     fn draw(&self, g: &mut Grid, area: Rect) {
         let title = format!("Studio  {} block(s)", self.blocks.len());
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 16 || inner.h < 6 {
             return;
@@ -106,27 +106,31 @@ impl Screen for StudioScreen {
                 inner.x + 2,
                 inner.y + 1,
                 "The document is empty. Type below to add a paragraph;",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             g.text(
                 inner.x + 2,
                 inner.y + 2,
                 "start a line with \"# \" to add a heading.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
         }
         for (i, (line, heading)) in lines.iter().skip(top).take(view_h).enumerate() {
-            let fg = if *heading { theme::ACCENT } else { theme::TEXT };
-            g.text(inner.x + 2, inner.y + i, line, fg, theme::BG);
+            let fg = if *heading {
+                theme::accent()
+            } else {
+                theme::text()
+            };
+            g.text(inner.x + 2, inner.y + i, line, fg, theme::bg());
         }
         let by = inner.y + inner.h - 3;
         g.boxed(
             Rect::new(inner.x, by, inner.w, 3),
             None,
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
         let typed = self.input();
         let tail: String = typed
@@ -137,17 +141,23 @@ impl Screen for StudioScreen {
             .into_iter()
             .rev()
             .collect();
-        g.text(inner.x + 2, by + 1, ">", theme::ACCENT, theme::BG);
-        let used = g.text(inner.x + 4, by + 1, &tail, theme::TEXT, theme::BG);
-        g.text(inner.x + 4 + used, by + 1, "_", theme::ACCENT, theme::BG);
+        g.text(inner.x + 2, by + 1, ">", theme::accent(), theme::bg());
+        let used = g.text(inner.x + 4, by + 1, &tail, theme::text(), theme::bg());
+        g.text(
+            inner.x + 4 + used,
+            by + 1,
+            "_",
+            theme::accent(),
+            theme::bg(),
+        );
         if !self.message.is_empty() {
             g.text_fit(
                 inner.x + 2,
                 area.y + area.h - 1,
                 inner.w.saturating_sub(2),
                 &format!(" {} ", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

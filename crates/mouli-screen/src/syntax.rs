@@ -103,14 +103,17 @@ pub enum Kind {
 
 impl Kind {
     /// The colour used on the editor background.
-    pub const fn colour(self) -> Color {
+    pub fn colour(self) -> Color {
         match self {
-            Kind::Plain => theme::TEXT,
-            Kind::Keyword | Kind::Key => theme::ACCENT,
-            Kind::Type => Color(0xCE93D8),
-            Kind::Str => theme::OK,
-            Kind::Comment => theme::DIM,
-            Kind::Number | Kind::Heading => theme::WARN,
+            Kind::Plain => theme::text(),
+            Kind::Keyword | Kind::Key => theme::accent(),
+            Kind::Type => match theme::mode() {
+                theme::Mode::Classic => Color(0x6A1B9A),
+                theme::Mode::Dark => Color(0xCE93D8),
+            },
+            Kind::Str => theme::ok(),
+            Kind::Comment => theme::dim(),
+            Kind::Number | Kind::Heading => theme::warn(),
         }
     }
 }
@@ -721,7 +724,7 @@ mod tests {
             Kind::Heading,
             Kind::Key,
         ] {
-            let (a, b) = (lum(k.colour()), lum(theme::BG));
+            let (a, b) = (lum(k.colour()), lum(theme::bg()));
             let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
             assert!(ratio >= 4.5, "{k:?} {ratio}");
         }

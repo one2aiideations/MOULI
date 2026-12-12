@@ -244,23 +244,23 @@ impl MenuBar {
     pub fn draw_bar(&self, c: &mut Canvas, status: &str, right: i32) {
         let width = c.width as i32;
         let right = right.min(width);
-        fill(c, Rect::new(0, 0, width, MENU_H), SURFACE);
-        hline(c, 0, MENU_H - 1, width, OUTLINE);
+        fill(c, Rect::new(0, 0, width, MENU_H), surface());
+        hline(c, 0, MENU_H - 1, width, edge());
         let face = ui_medium();
         let y = (MENU_H - face.line_height) / 2;
         for (i, (m, r)) in self.menus.iter().zip(self.title_rects()).enumerate() {
             let open = self.open == Some(i);
             if open {
-                fill(c, r, HOVER);
+                fill(c, r, hover());
             }
             // The first menu carries the brand, in the primary colour.
-            let colour = if i == 0 { PRIMARY } else { ON_SURFACE };
+            let colour = if i == 0 { primary() } else { on_surface() };
             text(c, face, r.x + 14, y, m.title, colour);
         }
         if !status.is_empty() {
             let w = text_width(face, status);
             let x = (right - w - 14).max(0);
-            text(c, face, x, y, status, ON_SURFACE_DIM);
+            text(c, face, x, y, status, on_surface_dim());
         }
     }
 
@@ -269,8 +269,8 @@ impl MenuBar {
         let Some(open) = self.open else { return };
         let d = self.dropdown_rect(open);
         shadow(c, d);
-        fill(c, d, SURFACE_HIGH);
-        outline(c, d, OUTLINE);
+        fill(c, d, surface_high());
+        outline(c, d, edge());
         let (face, small) = (ui(), ui_small());
         for (k, (it, r)) in self.menus[open]
             .items
@@ -279,14 +279,14 @@ impl MenuBar {
             .enumerate()
         {
             let Some(cmd) = it.command else {
-                hline(c, r.x + 8, r.y + r.h / 2, r.w - 16, OUTLINE);
+                hline(c, r.x + 8, r.y + r.h / 2, r.w - 16, edge());
                 continue;
             };
             let enabled = Self::enabled(cmd, has_window);
             if enabled && self.hover == Some(k) {
-                fill(c, r, HOVER);
+                fill(c, r, hover());
             }
-            let colour = if enabled { ON_SURFACE } else { DISABLED };
+            let colour = if enabled { on_surface() } else { disabled() };
             text(
                 c,
                 face,
@@ -296,7 +296,11 @@ impl MenuBar {
                 colour,
             );
             let sw = text_width(small, it.shortcut);
-            let dim = if enabled { ON_SURFACE_DIM } else { DISABLED };
+            let dim = if enabled {
+                on_surface_dim()
+            } else {
+                disabled()
+            };
             text(
                 c,
                 small,

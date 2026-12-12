@@ -232,18 +232,18 @@ impl Screen for PlayerScreen {
 
     fn draw(&self, g: &mut Grid, area: Rect) {
         let v = &self.view;
-        g.fill(area, theme::BG);
+        g.fill(area, theme::bg());
         let state_colour = match v.state.as_str() {
-            "playing" => theme::OK,
-            "failed" => theme::BAD,
-            "paused" | "loading" => theme::WARN,
-            _ => theme::DIM,
+            "playing" => theme::ok(),
+            "failed" => theme::bad(),
+            "paused" | "loading" => theme::warn(),
+            _ => theme::dim(),
         };
         g.boxed(
             area,
             Some(&format!("Player  {}", v.state)),
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         let inner = area.inset(1);
         if inner.w < 24 || inner.h < 7 {
@@ -259,11 +259,11 @@ impl Screen for PlayerScreen {
             }
         });
         let fg = if v.now.is_some() {
-            theme::TEXT
+            theme::text()
         } else {
             state_colour
         };
-        g.text_fit(x, inner.y, w, &now, fg, theme::BG);
+        g.text_fit(x, inner.y, w, &now, fg, theme::bg());
         // Progress.
         let times = match v.duration {
             Some(d) => format!("{} / {}", clock(v.position), clock(d)),
@@ -278,13 +278,19 @@ impl Screen for PlayerScreen {
                     u64::from(v.position.min(d)),
                     u64::from(d),
                     state_colour,
-                    theme::BG,
+                    theme::bg(),
                 ),
-                _ => g.bar((x, inner.y + 1), bar_w, 0, 1, state_colour, theme::BG),
+                _ => g.bar((x, inner.y + 1), bar_w, 0, 1, state_colour, theme::bg()),
             }
-            g.text(x + bar_w + 2, inner.y + 1, &times, theme::DIM, theme::BG);
+            g.text(
+                x + bar_w + 2,
+                inner.y + 1,
+                &times,
+                theme::dim(),
+                theme::bg(),
+            );
         } else {
-            g.text_fit(x, inner.y + 1, w, &times, theme::DIM, theme::BG);
+            g.text_fit(x, inner.y + 1, w, &times, theme::dim(), theme::bg());
         }
         // Settings.
         // Short labels when the window is narrow, so nothing is cut off.
@@ -308,14 +314,14 @@ impl Screen for PlayerScreen {
             flag(v.shuffle),
             v.repeat
         );
-        g.text_fit(x, inner.y + 2, w, &settings, theme::DIM, theme::BG);
+        g.text_fit(x, inner.y + 2, w, &settings, theme::dim(), theme::bg());
         if v.shorts {
             g.text(
                 x,
                 inner.y + 3,
                 "Shorts feed: the next Short starts by itself.",
-                theme::ACCENT,
-                theme::BG,
+                theme::accent(),
+                theme::bg(),
             );
         }
         // Queue.
@@ -324,13 +330,13 @@ impl Screen for PlayerScreen {
             x,
             top,
             &format!("Queue ({})", v.queue.len()),
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         let input_rows = usize::from(self.adding.is_some()) * 2;
         let list_h = (inner.y + inner.h).saturating_sub(top + 1 + input_rows);
         if v.queue.is_empty() && list_h > 0 {
-            g.text(x + 2, top + 1, "empty", theme::DIM, theme::BG);
+            g.text(x + 2, top + 1, "empty", theme::dim(), theme::bg());
         }
         let first = self.cursor.window(list_h);
         for (row, (i, r)) in v
@@ -342,7 +348,11 @@ impl Screen for PlayerScreen {
             .enumerate()
         {
             let selected = i == self.cursor.selected;
-            let bg = if selected { theme::SELECT } else { theme::BG };
+            let bg = if selected {
+                theme::select()
+            } else {
+                theme::bg()
+            };
             let mark = if r.current { '>' } else { ' ' };
             let line = format!("{mark} {i:>3}  [{:<5}] {}", r.kind, r.title);
             g.text_fit(
@@ -351,9 +361,9 @@ impl Screen for PlayerScreen {
                 w,
                 &line,
                 if r.current {
-                    theme::ACCENT
+                    theme::accent()
                 } else {
-                    theme::TEXT
+                    theme::text()
                 },
                 bg,
             );
@@ -365,8 +375,8 @@ impl Screen for PlayerScreen {
                 x,
                 by,
                 "Add a YouTube link, a file path or a media address:",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             let typed: String = buf.iter().collect();
             let tail: String = typed
@@ -377,9 +387,9 @@ impl Screen for PlayerScreen {
                 .into_iter()
                 .rev()
                 .collect();
-            g.text(x, by + 1, ">", theme::ACCENT, theme::BG);
-            let used = g.text(x + 2, by + 1, &tail, theme::TEXT, theme::BG);
-            g.text(x + 2 + used, by + 1, "_", theme::ACCENT, theme::BG);
+            g.text(x, by + 1, ">", theme::accent(), theme::bg());
+            let used = g.text(x + 2, by + 1, &tail, theme::text(), theme::bg());
+            g.text(x + 2 + used, by + 1, "_", theme::accent(), theme::bg());
         }
         if !self.message.is_empty() {
             g.text_fit(
@@ -387,8 +397,8 @@ impl Screen for PlayerScreen {
                 area.y + area.h - 1,
                 area.w.saturating_sub(4),
                 &format!(" {} ", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

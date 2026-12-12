@@ -1180,21 +1180,21 @@ mod tests {
         let c = d.render(&s);
         assert_eq!((c.width, c.height), (1024, 768));
         // The menu bar is the base surface with an outline under it; the desktop is the wallpaper.
-        assert_eq!(c.get(500, 5), Some(crate::theme::SURFACE));
-        assert_eq!(c.get(500, MENU_H as usize - 1), Some(crate::theme::OUTLINE));
-        assert_eq!(c.get(5, 700), Some(crate::theme::WALLPAPER));
+        assert_eq!(c.get(500, 5), Some(crate::theme::surface()));
+        assert_eq!(c.get(500, MENU_H as usize - 1), Some(crate::theme::edge()));
+        assert_eq!(c.get(5, 700), Some(crate::theme::wallpaper()));
         // The pointer's tip is black at the hot spot.
         assert_eq!(c.get(700, 650), Some(0));
-        // The front window's title bar is raised; the one behind it is on the base surface.
+        // The front window's title bar stands out; the one behind it is on the base surface.
         let front = d.wm.top().unwrap().title_bar();
         assert_eq!(
             c.get((front.x + 60) as usize, (front.y + 4) as usize),
-            Some(crate::theme::SURFACE_HIGH)
+            Some(crate::theme::title_active())
         );
         let back = d.wm.windows[0].title_bar();
         assert_eq!(
             c.get((back.x + 60) as usize, (back.y + 4) as usize),
-            Some(crate::theme::SURFACE)
+            Some(crate::theme::surface())
         );
     }
 

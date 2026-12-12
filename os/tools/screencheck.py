@@ -30,17 +30,18 @@ def lit(pix):
     return n
 
 
-WALLPAPER = (0x26, 0x32, 0x38)  # the desktop's background colour (mouli-desk theme::WALLPAPER)
+WALLPAPER = (0xDD, 0xDD, 0xDD)  # the Classic (default) desktop background (mouli-desk theme::wallpaper)
+WALLPAPER_DARK = (0x26, 0x32, 0x38)  # the same in the Dark look
 DESKTOP_MIN = 0.15  # share of the screen the wallpaper must cover when the desktop is up
 
 
 def wallpaper_share(pix):
-    """The fraction of pixels that are exactly the desktop wallpaper colour."""
+    """The fraction of pixels that are exactly a desktop wallpaper colour (Classic or Dark)."""
     n = len(pix) // 3
     if n == 0:
         return 0.0
-    want = bytes(WALLPAPER)
-    hits = sum(1 for i in range(0, n * 3, 3) if pix[i:i + 3] == want)
+    wants = (bytes(WALLPAPER), bytes(WALLPAPER_DARK))
+    hits = sum(1 for i in range(0, n * 3, 3) if pix[i:i + 3] in wants)
     return hits / n
 
 

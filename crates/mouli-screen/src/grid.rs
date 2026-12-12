@@ -15,30 +15,138 @@ impl Color {
     }
 }
 
-/// The palette: Google's Material Design dark theme (material.io, 2014 to 2021 colour system).
-/// A dark surface, one accent, and colours that carry meaning (ok, warning, bad) so a person can
-/// read state at a glance. Every text colour keeps at least 4.5:1 contrast against the surface,
-/// which a test checks.
+/// The palette, in two looks: Classic (the default) and Google's Material Design dark theme.
+/// Every text colour keeps at least 4.5:1 contrast against the surfaces it is drawn on, in both
+/// looks, which a test checks.
 pub mod theme {
+    // The look is chosen at run time with `set_mode`; every colour is read through a function so a
+    // change shows on the next draw.
     use super::Color;
-    /// Screen background: the Material dark surface, #121212.
-    pub const BG: Color = Color(0x121212);
-    /// A raised panel's background: the surface with a 1dp elevation overlay.
-    pub const PANEL: Color = Color(0x1E1E1E);
-    /// A selected row's background: Blue 400 at 24% over the surface.
-    pub const SELECT: Color = Color(0x1E3549);
-    /// Normal text: white at 87% (high emphasis) over the surface.
-    pub const TEXT: Color = Color(0xE0E0E0);
-    /// Secondary text: white at about 60% (medium emphasis), Grey 500.
-    pub const DIM: Color = Color(0x9E9E9E);
-    /// Accent (titles, focus): Blue 200, the Material dark primary.
-    pub const ACCENT: Color = Color(0x90CAF9);
-    /// Good / allowed / verified: Green 300.
-    pub const OK: Color = Color(0x81C784);
-    /// Needs attention: Amber 300.
-    pub const WARN: Color = Color(0xFFD54F);
-    /// Bad / denied / failed: Red 300.
-    pub const BAD: Color = Color(0xE57373);
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// Which look is in use.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        /// Black text on white, grey panels (the default).
+        Classic,
+        /// Material Design dark theme.
+        Dark,
+    }
+
+    static MODE: AtomicU8 = AtomicU8::new(0);
+
+    const NO_OVERRIDE: u8 = 255;
+
+    thread_local! {
+        static HERE: Cell<u8> = const { Cell::new(NO_OVERRIDE) };
+    }
+
+    /// The look in use now.
+    pub fn mode() -> Mode {
+        let here = HERE.with(Cell::get);
+        let v = if here == NO_OVERRIDE {
+            MODE.load(Ordering::Relaxed)
+        } else {
+            here
+        };
+        if v == 1 {
+            Mode::Dark
+        } else {
+            Mode::Classic
+        }
+    }
+
+    /// Chooses the look for the calling thread only (`None` goes back to the shared choice).
+    /// This lets tests check both looks without disturbing tests running at the same time.
+    pub fn set_mode_here(m: Option<Mode>) {
+        HERE.with(|h| h.set(m.map_or(NO_OVERRIDE, |m| u8::from(m == Mode::Dark))));
+    }
+
+    /// Chooses the look; it applies from the next draw.
+    pub fn set_mode(m: Mode) {
+        MODE.store(u8::from(m == Mode::Dark), Ordering::Relaxed);
+    }
+
+    struct Palette {
+        bg: u32,
+        panel: u32,
+        select: u32,
+        text: u32,
+        dim: u32,
+        accent: u32,
+        ok: u32,
+        warn: u32,
+        bad: u32,
+    }
+
+    const CLASSIC: Palette = Palette {
+        bg: 0xFFFFFF,
+        panel: 0xE0E0E0,
+        select: 0xC4C4C4,
+        text: 0x000000,
+        dim: 0x4D4D4D,
+        accent: 0x0D2C8C,
+        ok: 0x1B5E20,
+        warn: 0x7A5200,
+        bad: 0xB71C1C,
+    };
+
+    const DARK: Palette = Palette {
+        bg: 0x121212,
+        panel: 0x1E1E1E,
+        select: 0x1E3549,
+        text: 0xE0E0E0,
+        dim: 0x9E9E9E,
+        accent: 0x90CAF9,
+        ok: 0x81C784,
+        warn: 0xFFD54F,
+        bad: 0xE57373,
+    };
+
+    fn p() -> &'static Palette {
+        match mode() {
+            Mode::Classic => &CLASSIC,
+            Mode::Dark => &DARK,
+        }
+    }
+
+    /// Screen background (Dark: Material surface #121212).
+    pub fn bg() -> Color {
+        Color(p().bg)
+    }
+    /// A raised panel's background (title and hint strips).
+    pub fn panel() -> Color {
+        Color(p().panel)
+    }
+    /// A selected row's background.
+    pub fn select() -> Color {
+        Color(p().select)
+    }
+    /// Normal text.
+    pub fn text() -> Color {
+        Color(p().text)
+    }
+    /// Secondary text.
+    pub fn dim() -> Color {
+        Color(p().dim)
+    }
+    /// Accent (titles, focus, keywords).
+    pub fn accent() -> Color {
+        Color(p().accent)
+    }
+    /// Good / allowed / verified.
+    pub fn ok() -> Color {
+        Color(p().ok)
+    }
+    /// Needs attention.
+    pub fn warn() -> Color {
+        Color(p().warn)
+    }
+    /// Bad / denied / failed.
+    pub fn bad() -> Color {
+        Color(p().bad)
+    }
 }
 
 /// One character cell.
@@ -95,8 +203,8 @@ impl Grid {
     pub fn new(cols: usize, rows: usize) -> Self {
         let blank = Cell {
             ch: ' ',
-            fg: theme::TEXT,
-            bg: theme::BG,
+            fg: theme::text(),
+            bg: theme::bg(),
         };
         Self {
             cols,
@@ -142,7 +250,7 @@ impl Grid {
     pub fn fill(&mut self, r: Rect, bg: Color) {
         for y in r.y..r.y.saturating_add(r.h) {
             for x in r.x..r.x.saturating_add(r.w) {
-                self.put(x, y, ' ', theme::TEXT, bg);
+                self.put(x, y, ' ', theme::text(), bg);
             }
         }
     }
@@ -203,7 +311,7 @@ impl Grid {
             if room > 0 {
                 let label = fit(t, room);
                 self.put(r.x + 2, r.y, ' ', edge, bg);
-                let n = self.text(r.x + 3, r.y, &label, theme::TEXT, bg);
+                let n = self.text(r.x + 3, r.y, &label, theme::text(), bg);
                 self.put(r.x + 3 + n, r.y, ' ', edge, bg);
             }
         }
@@ -230,7 +338,7 @@ impl Grid {
             if i < filled {
                 self.put(col + i, row, '\u{2588}', fg, bg);
             } else {
-                self.put(col + i, row, '\u{2591}', theme::DIM, bg);
+                self.put(col + i, row, '\u{2591}', theme::dim(), bg);
             }
         }
     }
@@ -324,18 +432,18 @@ mod tests {
     #[test]
     fn drawing_outside_the_grid_is_clipped_not_a_panic() {
         let mut g = Grid::new(5, 2);
-        assert_eq!(g.text(3, 0, "abcdef", theme::TEXT, theme::BG), 2);
-        g.put(99, 99, 'x', theme::TEXT, theme::BG);
-        g.fill(Rect::new(4, 1, 50, 50), theme::PANEL);
+        assert_eq!(g.text(3, 0, "abcdef", theme::text(), theme::bg()), 2);
+        g.put(99, 99, 'x', theme::text(), theme::bg());
+        g.fill(Rect::new(4, 1, 50, 50), theme::panel());
         assert_eq!(g.get(5, 0), None);
-        assert_eq!(g.get(4, 1).map(|c| c.bg), Some(theme::PANEL));
+        assert_eq!(g.get(4, 1).map(|c| c.bg), Some(theme::panel()));
         assert_eq!(g.to_text(), "   ab\n\n");
     }
 
     #[test]
     fn control_characters_never_reach_the_screen() {
         let mut g = Grid::new(6, 1);
-        g.text(0, 0, "a\tb\nc\u{1b}", theme::TEXT, theme::BG);
+        g.text(0, 0, "a\tb\nc\u{1b}", theme::text(), theme::bg());
         assert_eq!(g.row_text(0), "a b c");
     }
 
@@ -351,8 +459,8 @@ mod tests {
     #[test]
     fn text_fit_pads_so_old_text_is_erased() {
         let mut g = Grid::new(10, 1);
-        g.text(0, 0, "XXXXXXXXXX", theme::TEXT, theme::BG);
-        g.text_fit(1, 0, 6, "hi", theme::TEXT, theme::BG);
+        g.text(0, 0, "XXXXXXXXXX", theme::text(), theme::bg());
+        g.text_fit(1, 0, 6, "hi", theme::text(), theme::bg());
         assert_eq!(g.row_text(0), "Xhi    XXX");
         assert_eq!(g.get(7, 0).map(|c| c.ch), Some('X'));
     }
@@ -363,18 +471,23 @@ mod tests {
         g.boxed(
             Rect::new(0, 0, 12, 4),
             Some("Chat"),
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         assert_eq!(g.to_text(), "\u{250c}\u{2500} Chat \u{2500}\u{2500}\u{2500}\u{2510}\n\u{2502}          \u{2502}\n\u{2502}          \u{2502}\n\u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}\n");
         // Degenerate boxes are ignored, and a long title is shortened.
-        g.boxed(Rect::new(0, 0, 1, 1), Some("x"), theme::ACCENT, theme::BG);
+        g.boxed(
+            Rect::new(0, 0, 1, 1),
+            Some("x"),
+            theme::accent(),
+            theme::bg(),
+        );
         let mut small = Grid::new(14, 3);
         small.boxed(
             Rect::new(0, 0, 14, 3),
             Some("A very long title"),
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         assert_eq!(
             small.row_text(0),
@@ -385,8 +498,8 @@ mod tests {
         tiny.boxed(
             Rect::new(0, 0, 8, 3),
             Some("A very long title"),
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         assert_eq!(tiny.row_text(0), "\u{250c}\u{2500} .. \u{2500}\u{2510}");
     }
@@ -394,19 +507,19 @@ mod tests {
     #[test]
     fn bars_fill_in_proportion() {
         let mut g = Grid::new(10, 1);
-        g.bar((0, 0), 10, 3, 10, theme::OK, theme::BG);
+        g.bar((0, 0), 10, 3, 10, theme::ok(), theme::bg());
         let full = (0..10)
             .filter(|c| g.get(*c, 0).map(|x| x.ch) == Some('\u{2588}'))
             .count();
         assert_eq!(full, 3);
-        g.bar((0, 0), 10, 99, 10, theme::OK, theme::BG);
+        g.bar((0, 0), 10, 99, 10, theme::ok(), theme::bg());
         assert_eq!(
             (0..10)
                 .filter(|c| g.get(*c, 0).map(|x| x.ch) == Some('\u{2588}'))
                 .count(),
             10
         );
-        g.bar((0, 0), 10, 5, 0, theme::OK, theme::BG);
+        g.bar((0, 0), 10, 5, 0, theme::ok(), theme::bg());
         assert_eq!(
             (0..10)
                 .filter(|c| g.get(*c, 0).map(|x| x.ch) == Some('\u{2588}'))
@@ -452,20 +565,27 @@ mod tests {
     #[test]
     fn every_text_colour_is_readable_on_the_surfaces_it_is_used_on() {
         use super::theme::*;
-        for (name, fg) in [
-            ("TEXT", TEXT),
-            ("DIM", DIM),
-            ("ACCENT", ACCENT),
-            ("OK", OK),
-            ("WARN", WARN),
-            ("BAD", BAD),
-        ] {
-            for (surface, bg) in [("BG", BG), ("PANEL", PANEL)] {
-                let ratio = contrast(fg.0, bg.0);
-                assert!(ratio >= 4.5, "{name} on {surface} is only {ratio:.2}:1");
+        for m in [Mode::Classic, Mode::Dark] {
+            set_mode_here(Some(m));
+            for (name, fg) in [
+                ("text", text()),
+                ("dim", dim()),
+                ("accent", accent()),
+                ("ok", ok()),
+                ("warn", warn()),
+                ("bad", bad()),
+            ] {
+                for (surface, bg) in [("bg", bg()), ("panel", panel())] {
+                    let ratio = contrast(fg.0, bg.0);
+                    assert!(
+                        ratio >= 4.5,
+                        "{m:?}: {name} on {surface} is only {ratio:.2}:1"
+                    );
+                }
             }
+            // Normal text must also stay readable on a selected row.
+            assert!(contrast(text().0, select().0) >= 4.5, "{m:?}");
         }
-        // Normal text must also stay readable on a selected row.
-        assert!(contrast(TEXT.0, SELECT.0) >= 4.5);
+        set_mode_here(None);
     }
 }

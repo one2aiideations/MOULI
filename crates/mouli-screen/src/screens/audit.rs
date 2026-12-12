@@ -69,11 +69,11 @@ pub fn is_problem(outcome: &str) -> bool {
 
 fn outcome_colour(outcome: &str) -> Color {
     if outcome.starts_with("denied") || outcome.starts_with("failed") {
-        theme::BAD
+        theme::bad()
     } else if outcome.starts_with("pending") {
-        theme::WARN
+        theme::warn()
     } else {
-        theme::OK
+        theme::ok()
     }
 }
 
@@ -171,33 +171,40 @@ impl Screen for Audit {
                 self.rows.len()
             ),
         };
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 40 || inner.h < 6 {
             return;
         }
         let (text, colour) = match &self.chain {
-            Chain::Unchecked => ("Chain not checked yet".to_string(), theme::DIM),
+            Chain::Unchecked => ("Chain not checked yet".to_string(), theme::dim()),
             Chain::Verified => (
                 format!(
                     "Chain verified: all {} records link to the one before",
                     self.rows.len()
                 ),
-                theme::OK,
+                theme::ok(),
             ),
             Chain::Broken(seq) => (
                 format!("CHAIN BROKEN at record {seq}: the log was changed after it was written"),
-                theme::BAD,
+                theme::bad(),
             ),
         };
-        g.text_fit(inner.x + 1, inner.y, inner.w - 2, &text, colour, theme::BG);
+        g.text_fit(
+            inner.x + 1,
+            inner.y,
+            inner.w - 2,
+            &text,
+            colour,
+            theme::bg(),
+        );
         let head = inner.y + 2;
         g.text(
             inner.x + 1,
             head,
             "  seq  time        who         action                outcome",
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
         let list_h = inner.h.saturating_sub(7);
         if view.is_empty() {
@@ -211,27 +218,27 @@ impl Screen for Audit {
                 } else {
                     "No problems recorded."
                 },
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
         }
         let top = self.cursor.window(list_h);
         for (i, r) in view.iter().enumerate().skip(top).take(list_h) {
             let y = head + 1 + (i - top);
             let sel = i == self.cursor.selected;
-            let bg = if sel { theme::SELECT } else { theme::BG };
+            let bg = if sel { theme::select() } else { theme::bg() };
             g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
             g.text(
                 inner.x + 1,
                 y,
                 if sel { ">" } else { " " },
-                theme::ACCENT,
+                theme::accent(),
                 bg,
             );
-            g.text(inner.x + 2, y, &format!("{:>4}", r.seq), theme::DIM, bg);
-            g.text_fit(inner.x + 8, y, 10, &r.time, theme::DIM, bg);
-            g.text_fit(inner.x + 20, y, 10, &r.actor, theme::TEXT, bg);
-            g.text_fit(inner.x + 32, y, 20, &r.action, theme::TEXT, bg);
+            g.text(inner.x + 2, y, &format!("{:>4}", r.seq), theme::dim(), bg);
+            g.text_fit(inner.x + 8, y, 10, &r.time, theme::dim(), bg);
+            g.text_fit(inner.x + 20, y, 10, &r.actor, theme::text(), bg);
+            g.text_fit(inner.x + 32, y, 20, &r.action, theme::text(), bg);
             g.text_fit(
                 inner.x + 54,
                 y,
@@ -246,8 +253,8 @@ impl Screen for Audit {
             g.boxed(
                 Rect::new(inner.x, y, inner.w, 4),
                 None,
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             // A hash is shown as its first 16 characters, not shortened with dots, so it can be
             // compared by eye with another listing.
@@ -257,8 +264,8 @@ impl Screen for Audit {
                 y + 1,
                 inner.w - 4,
                 &format!("target {}   hash {hash}", fit(&r.target, 24)),
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             // The list column is narrow, so the full outcome is spelled out here.
             g.text_fit(
@@ -267,7 +274,7 @@ impl Screen for Audit {
                 inner.w - 4,
                 &format!("{}: {}", r.action, r.outcome),
                 outcome_colour(&r.outcome),
-                theme::BG,
+                theme::bg(),
             );
         }
     }
@@ -421,7 +428,7 @@ mod tests {
         let cell = g.get(3, 1).unwrap();
         assert_eq!(
             cell.fg,
-            theme::BAD,
+            theme::bad(),
             "the warning is drawn in the warning colour"
         );
         a.chain = Chain::Unchecked;
@@ -453,10 +460,10 @@ mod tests {
                 .unwrap();
             g.get(col, y).unwrap().fg
         };
-        assert_eq!(colour_of("denied: role"), theme::BAD);
-        assert_eq!(colour_of("pending approval"), theme::WARN);
-        assert_eq!(colour_of("failed: no such"), theme::BAD);
-        assert_eq!(colour_of("ok via llama"), theme::OK);
+        assert_eq!(colour_of("denied: role"), theme::bad());
+        assert_eq!(colour_of("pending approval"), theme::warn());
+        assert_eq!(colour_of("failed: no such"), theme::bad());
+        assert_eq!(colour_of("ok via llama"), theme::ok());
     }
 
     #[test]

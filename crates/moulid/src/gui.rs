@@ -723,9 +723,12 @@ struct ViewOpts {
     contrast: bool,
     /// How many screen pixels each desktop pixel covers (1 to 3).
     scale: usize,
+    /// Whether the Dark look is chosen (the default is Classic).
+    dark: bool,
 }
 
 const CONTRAST_KEY: &str = "view.contrast";
+const THEME_KEY: &str = "view.theme";
 const SCALE_KEY: &str = "view.scale";
 const MAX_SCALE: usize = 3;
 
@@ -736,6 +739,7 @@ fn load_view(store: Option<&crate::persist::Store>) -> ViewOpts {
         .unwrap_or_default();
     ViewOpts {
         contrast: saved.get(CONTRAST_KEY).is_some_and(|v| v == "on"),
+        dark: saved.get(THEME_KEY).is_some_and(|v| v == "dark"),
         scale: saved
             .get(SCALE_KEY)
             .and_then(|v| v.parse().ok())
@@ -786,6 +790,29 @@ fn save_view(store: Option<&crate::persist::Store>, key: &str, value: &str) -> &
             Err(_) => " (It could not be saved.)",
         },
         None => " (No MOULI-DATA disk, so it is forgotten at power-off.)",
+    }
+}
+
+/// Puts the chosen look (Classic or Dark) into use for the next picture drawn.
+fn apply_theme(v: &ViewOpts) {
+    use mouli_screen::grid::theme::{set_mode, Mode};
+    set_mode(if v.dark { Mode::Dark } else { Mode::Classic });
+}
+
+/// Handles `/theme [classic|dark]`. Returns the notice to show; the caller then calls
+/// [`apply_theme`].
+fn theme_command(arg: &str, view: &mut ViewOpts, store: Option<&crate::persist::Store>) -> String {
+    match arg.trim() {
+        "" => format!(
+            "The look is {}. Type /theme classic or /theme dark.",
+            if view.dark { "dark" } else { "classic" }
+        ),
+        a @ ("classic" | "dark") => {
+            view.dark = a == "dark";
+            let saved = save_view(store, THEME_KEY, a);
+            format!("Look set to {a}.{saved}")
+        }
+        _ => "Type /theme classic or /theme dark.".into(),
     }
 }
 
@@ -999,6 +1026,13 @@ fn settings_rows(
         note: note.into(),
     };
     vec![
+        row(
+            "theme",
+            "Look",
+            if view.dark { "dark" } else { "classic" }.into(),
+            &["classic", "dark"],
+            "Classic is black on white; Dark is light on dark. Takes effect at once.",
+        ),
         row(
             "contrast",
             "High contrast",
@@ -1561,6 +1595,7 @@ where
     let _tty = TtyGuard::new();
     let (w, h) = display.size();
     let mut view = load_view(settings.as_ref());
+    apply_theme(&view);
     let mut idle_min = load_idle(settings.as_ref());
     let mut idle = IdleBlank::new(idle_min, Instant::now());
     let mut wanted_scale = view.scale;
@@ -1955,6 +1990,11 @@ where
                 }
                 Action::Setting { id, value } => {
                     let note = match id.as_str() {
+                        "theme" => {
+                            let note = theme_command(&value, &mut view, settings.as_ref());
+                            apply_theme(&view);
+                            note
+                        }
                         "contrast" => contrast_command(&value, &mut view, settings.as_ref()),
                         "textsize" => {
                             let k = value.trim_end_matches('x').to_string();
@@ -1989,6 +2029,13 @@ where
                     device.shell.chat.push(Role::User, &text);
                     let arg = text.trim_start()["/keymap".len()..].to_string();
                     let note = layout_command(&arg, settings.as_ref());
+                    device.shell.chat.push(Role::Notice, &note);
+                }
+                Action::Send(text) if text.trim_start().starts_with("/theme") => {
+                    device.shell.chat.push(Role::User, &text);
+                    let arg = text.trim_start()["/theme".len()..].to_string();
+                    let note = theme_command(&arg, &mut view, settings.as_ref());
+                    apply_theme(&view);
                     device.shell.chat.push(Role::Notice, &note);
                 }
                 Action::Send(text) if text.trim_start().starts_with("/contrast") => {
@@ -3099,9 +3146,18 @@ mod tests {
             v,
             ViewOpts {
                 contrast: false,
-                scale: 1
+                scale: 1,
+                dark: false
             }
         );
+        // The look: Classic by default, Dark when chosen, saved and read back.
+        assert!(theme_command("", &mut v, Some(&store)).contains("classic"));
+        assert!(theme_command("neon", &mut v, Some(&store)).contains("classic or"));
+        assert!(!v.dark);
+        assert!(theme_command("dark", &mut v, Some(&store)).contains("kept"));
+        assert!(v.dark && load_view(Some(&store)).dark);
+        assert!(theme_command("classic", &mut v, Some(&store)).contains("classic"));
+        assert!(!load_view(Some(&store)).dark);
         assert!(contrast_command("", &mut v, Some(&store)).contains("off"));
         assert!(contrast_command("loud", &mut v, Some(&store)).contains("on or"));
         assert!(!v.contrast);
@@ -3132,9 +3188,10 @@ mod tests {
         let device = build_device(Some(&dir)).unwrap();
         let mut session = Session::new(Shots(shots.clone()), tx.clone(), rx, device);
         session.settings = Some(crate::persist::Store::open(&dir).unwrap());
-        // ^O opens Settings; Enter changes the first row (High contrast) to on; ^Q quits.
+        // ^O opens Settings; Down then Enter changes the second row (High contrast) to on; ^Q quits.
         for e in [
             Ev::Key(Key::Ctrl('o')),
+            Ev::Key(Key::Down),
             Ev::Key(Key::Enter),
             Ev::Key(Key::Ctrl('q')),
         ] {
@@ -3167,6 +3224,7 @@ mod tests {
             &ViewOpts {
                 contrast: true,
                 scale: 1,
+                dark: false,
             },
             2,
             &m,
@@ -3175,6 +3233,8 @@ mod tests {
             10,
         );
         let get = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(get("theme").value, "classic");
+        assert_eq!(get("theme").choices, ["classic", "dark"]);
         assert_eq!(get("contrast").value, "on");
         assert_eq!(get("textsize").value, "2x");
         assert_eq!(get("idle").value, "10 min");
@@ -3361,6 +3421,7 @@ mod tests {
             &ViewOpts {
                 contrast: false,
                 scale: 1,
+                dark: false,
             },
             1,
             &ModelsInfo::only("m"),
@@ -3424,8 +3485,8 @@ mod tests {
             width: 2,
             height: 1,
             pixels: vec![
-                mouli_screen::grid::theme::BG.0,
-                mouli_screen::grid::theme::TEXT.0,
+                mouli_screen::grid::theme::bg().0,
+                mouli_screen::grid::theme::text().0,
             ],
         };
         let plain = shape(
@@ -3433,6 +3494,7 @@ mod tests {
             ViewOpts {
                 contrast: false,
                 scale: 1,
+                dark: false,
             },
         );
         assert_eq!(plain, c);
@@ -3441,11 +3503,13 @@ mod tests {
             ViewOpts {
                 contrast: true,
                 scale: 2,
+                dark: false,
             },
         );
         assert_eq!((big.width, big.height), (4, 2));
-        assert_eq!(big.pixels[0], 0);
-        assert_eq!(big.pixels[3], 0xFFFFFF);
+        // Classic (the default) keeps a white ground and black text in high contrast.
+        assert_eq!(big.pixels[0], 0xFFFFFF);
+        assert_eq!(big.pixels[3], 0);
     }
 
     #[test]

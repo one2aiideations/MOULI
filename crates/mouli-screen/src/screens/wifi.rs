@@ -188,43 +188,48 @@ impl Screen for WifiScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Wi-Fi"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Wi-Fi"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 30 || inner.h < 6 {
             return;
         }
         let line = |g: &mut Grid, y: usize, text: &str, c| {
-            g.text_fit(inner.x + 2, y, inner.w - 4, text, c, theme::BG);
+            g.text_fit(inner.x + 2, y, inner.w - 4, text, c, theme::bg());
         };
         match &self.phase {
             WifiPhase::Idle | WifiPhase::Scanning => {
-                line(g, inner.y + 1, "Looking for networks...", theme::DIM);
+                line(g, inner.y + 1, "Looking for networks...", theme::dim());
             }
             WifiPhase::Joining(ssid) => {
                 line(
                     g,
                     inner.y + 1,
                     &format!("Connecting to {ssid}..."),
-                    theme::DIM,
+                    theme::dim(),
                 );
-                line(g, inner.y + 2, "This can take half a minute.", theme::DIM);
+                line(g, inner.y + 2, "This can take half a minute.", theme::dim());
             }
             WifiPhase::Password(ssid) => {
-                line(g, inner.y + 1, &format!("Password for {ssid}"), theme::TEXT);
+                line(
+                    g,
+                    inner.y + 1,
+                    &format!("Password for {ssid}"),
+                    theme::text(),
+                );
                 let stars: String = "*".repeat(self.password.len());
                 g.boxed(
                     Rect::new(inner.x + 2, inner.y + 3, inner.w - 4, 3),
                     Some("typing is hidden"),
-                    theme::ACCENT,
-                    theme::BG,
+                    theme::accent(),
+                    theme::bg(),
                 );
                 g.text_fit(
                     inner.x + 4,
                     inner.y + 4,
                     inner.w - 8,
                     &stars,
-                    theme::TEXT,
-                    theme::BG,
+                    theme::text(),
+                    theme::bg(),
                 );
             }
             WifiPhase::Choosing => {
@@ -233,7 +238,7 @@ impl Screen for WifiScreen {
                         g,
                         inner.y + 1,
                         "No networks to show. Press r to look again.",
-                        theme::DIM,
+                        theme::dim(),
                     );
                 }
                 let list_h = inner.h.saturating_sub(5).max(1);
@@ -241,29 +246,29 @@ impl Screen for WifiScreen {
                 for (i, r) in self.rows.iter().enumerate().skip(top).take(list_h) {
                     let y = inner.y + 1 + (i - top);
                     let sel = i == self.cursor.selected;
-                    let bg = if sel { theme::SELECT } else { theme::BG };
+                    let bg = if sel { theme::select() } else { theme::bg() };
                     g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
                     g.text(
                         inner.x + 1,
                         y,
                         if sel { ">" } else { " " },
-                        theme::ACCENT,
+                        theme::accent(),
                         bg,
                     );
                     let bars = "*".repeat(usize::from(r.bars.clamp(1, 4)));
-                    g.text(inner.x + 3, y, &format!("{bars:<4}"), theme::OK, bg);
+                    g.text(inner.x + 3, y, &format!("{bars:<4}"), theme::ok(), bg);
                     g.text_fit(
                         inner.x + 8,
                         y,
                         inner.w.saturating_sub(26),
                         &r.ssid,
-                        theme::TEXT,
+                        theme::text(),
                         bg,
                     );
                     let (label, c) = match r.security {
-                        WifiSecurity::Open => ("open", theme::WARN),
-                        WifiSecurity::Password => ("password", theme::DIM),
-                        WifiSecurity::Unsupported => ("not supported", theme::BAD),
+                        WifiSecurity::Open => ("open", theme::warn()),
+                        WifiSecurity::Password => ("password", theme::dim()),
+                        WifiSecurity::Unsupported => ("not supported", theme::bad()),
                     };
                     let lx = (inner.x + inner.w).saturating_sub(16);
                     g.text_fit(lx, y, 15, label, c, bg);
@@ -276,8 +281,8 @@ impl Screen for WifiScreen {
                 inner.y + inner.h - 2,
                 inner.w - 4,
                 &self.message,
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

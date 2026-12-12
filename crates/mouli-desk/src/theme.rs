@@ -1,30 +1,81 @@
-//! Colours from Google's Material Design dark theme (material.io): a dark surface that rises in
-//! lightness with elevation, white text at 87% and 60%, and Blue 200 / Blue 700 as the primary.
-//! They match the screens drawn inside the windows (`mouli_screen::grid::theme`).
+//! The colours of the desktop around the windows, in two looks that follow
+//! [`mouli_screen::grid::theme`]: Classic (the default: black on white and grey, a black title bar,
+//! hard shadows, in the spirit of early graphical desktops) and Dark (Material Design dark: a dark
+//! surface that rises in lightness with elevation, white text at 87% and 60%, Blue 200 / Blue 700 as
+//! the primary). The look is read on every call, so a change shows on the next draw.
+use mouli_screen::grid::theme::{mode, Mode};
 
-/// The desktop behind the windows: Blue Grey 900.
-pub const WALLPAPER: u32 = 0x263238;
-/// The base surface (menu bar, hint strip, windows behind): the dark surface plus a 1dp overlay.
-pub const SURFACE: u32 = 0x1E1E1E;
-/// A raised surface (front window title bar, menus, dialogs): the 8dp overlay.
-pub const SURFACE_HIGH: u32 = 0x2C2C2C;
+fn pick(classic: u32, dark: u32) -> u32 {
+    match mode() {
+        Mode::Classic => classic,
+        Mode::Dark => dark,
+    }
+}
+
+/// True when the Classic look is in use.
+pub fn classic() -> bool {
+    mode() == Mode::Classic
+}
+
+/// The desktop behind the windows.
+pub fn wallpaper() -> u32 {
+    pick(0xDDDDDD, 0x263238)
+}
+/// The base surface (menu bar, hint strip, windows behind).
+pub fn surface() -> u32 {
+    pick(0xFFFFFF, 0x1E1E1E)
+}
+/// A raised surface (menus, dialogs, the front window's strip in Dark).
+pub fn surface_high() -> u32 {
+    pick(0xFFFFFF, 0x2C2C2C)
+}
 /// Thin edges between surfaces.
-pub const OUTLINE: u32 = 0x3F3F3F;
+pub fn edge() -> u32 {
+    pick(0x000000, 0x3F3F3F)
+}
 /// Edge of the front window.
-pub const OUTLINE_ACTIVE: u32 = 0x5A5A5A;
-/// Text and icons on a surface: white at 87%.
-pub const ON_SURFACE: u32 = 0xE0E0E0;
-/// Secondary text: white at about 60%.
-pub const ON_SURFACE_DIM: u32 = 0x9E9E9E;
-/// Disabled text: white at 38%.
-pub const DISABLED: u32 = 0x6C6C6C;
-/// The primary colour on dark surfaces: Blue 200.
-pub const PRIMARY: u32 = 0x90CAF9;
-/// A filled primary control (the OK button, a selected icon): Blue 700, white text on it.
-pub const PRIMARY_FILL: u32 = 0x1976D2;
+pub fn edge_active() -> u32 {
+    pick(0x000000, 0x5A5A5A)
+}
+/// Text and icons on a surface.
+pub fn on_surface() -> u32 {
+    pick(0x000000, 0xE0E0E0)
+}
+/// Secondary text.
+pub fn on_surface_dim() -> u32 {
+    pick(0x4D4D4D, 0x9E9E9E)
+}
+/// Disabled text.
+pub fn disabled() -> u32 {
+    pick(0x8C8C8C, 0x6C6C6C)
+}
+/// The primary colour on surfaces.
+pub fn primary() -> u32 {
+    pick(0x000000, 0x90CAF9)
+}
+/// A filled primary control (the OK button, a selected icon); text on it is [`on_primary`].
+pub fn primary_fill() -> u32 {
+    pick(0x000000, 0x1976D2)
+}
 /// Text on a filled primary control.
-pub const ON_PRIMARY: u32 = 0xFFFFFF;
-/// A hovered or selected menu item: Blue 400 at 24% over the surface.
-pub const HOVER: u32 = 0x1E3549;
+pub fn on_primary() -> u32 {
+    0xFFFFFF
+}
+/// A hovered or selected menu item.
+pub fn hover() -> u32 {
+    pick(0xC4C4C4, 0x1E3549)
+}
+/// The title bar of the front window.
+pub fn title_active() -> u32 {
+    pick(0x000000, 0x2C2C2C)
+}
+/// Text and buttons on the front window's title bar.
+pub fn on_title_active() -> u32 {
+    pick(0xFFFFFF, 0xE0E0E0)
+}
+/// The empty part of a progress bar.
+pub fn track() -> u32 {
+    pick(0xFFFFFF, 0x3F3F3F)
+}
 /// Pure black, for shadows and the pointer outline.
 pub const BLACK: u32 = 0x000000;

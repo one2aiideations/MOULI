@@ -325,19 +325,19 @@ impl Review {
                         inner.w.saturating_sub(4),
                         text,
                         diff_colour(text),
-                        theme::BG,
+                        theme::bg(),
                     );
                 }
                 RowKind::Same | RowKind::Changed => {
                     let changed = row.kind == RowKind::Changed;
                     if let Some(t) = &row.left {
-                        let col = if changed { theme::BAD } else { theme::TEXT };
-                        g.text_fit(lx, y, half, t, col, theme::BG);
+                        let col = if changed { theme::bad() } else { theme::text() };
+                        g.text_fit(lx, y, half, t, col, theme::bg());
                     }
-                    g.text(rx - 1, y, "|", theme::DIM, theme::BG);
+                    g.text(rx - 1, y, "|", theme::dim(), theme::bg());
                     if let Some(t) = &row.right {
-                        let col = if changed { theme::OK } else { theme::TEXT };
-                        g.text_fit(rx, y, half, t, col, theme::BG);
+                        let col = if changed { theme::ok() } else { theme::text() };
+                        g.text_fit(rx, y, half, t, col, theme::bg());
                     }
                 }
             }
@@ -347,15 +347,15 @@ impl Review {
 
 fn diff_colour(line: &str) -> Color {
     if line.starts_with("+++") || line.starts_with("---") {
-        theme::DIM
+        theme::dim()
     } else if line.starts_with('+') {
-        theme::OK
+        theme::ok()
     } else if line.starts_with('-') {
-        theme::BAD
+        theme::bad()
     } else if line.starts_with("@@") {
-        theme::ACCENT
+        theme::accent()
     } else {
-        theme::TEXT
+        theme::text()
     }
 }
 
@@ -406,7 +406,7 @@ impl Screen for Review {
         } else {
             format!("Code review  {}", self.state.label())
         };
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 30 || inner.h < 6 {
             return;
@@ -416,8 +416,8 @@ impl Screen for Review {
                 inner.x + 2,
                 inner.y + 1,
                 "No change is waiting for review.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         }
@@ -426,31 +426,31 @@ impl Screen for Review {
             inner.y,
             inner.w - 3,
             &self.summary,
-            theme::TEXT,
-            theme::BG,
+            theme::text(),
+            theme::bg(),
         );
         let list_h = (inner.h / 4).clamp(2, 6).min(self.files.len());
         let top = self.cursor.window(list_h);
         for (i, f) in self.files.iter().enumerate().skip(top).take(list_h) {
             let y = inner.y + 1 + (i - top);
             let sel = i == self.cursor.selected;
-            let bg = if sel { theme::SELECT } else { theme::BG };
+            let bg = if sel { theme::select() } else { theme::bg() };
             g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
             g.text(
                 inner.x + 1,
                 y,
                 if sel { ">" } else { " " },
-                theme::ACCENT,
+                theme::accent(),
                 bg,
             );
-            g.text(inner.x + 3, y, &format!("+{}", f.added), theme::OK, bg);
-            g.text(inner.x + 9, y, &format!("-{}", f.removed), theme::BAD, bg);
+            g.text(inner.x + 3, y, &format!("+{}", f.added), theme::ok(), bg);
+            g.text(inner.x + 9, y, &format!("-{}", f.removed), theme::bad(), bg);
             g.text_fit(
                 inner.x + 15,
                 y,
                 inner.w.saturating_sub(17),
                 &f.path,
-                theme::TEXT,
+                theme::text(),
                 bg,
             );
         }
@@ -462,12 +462,12 @@ impl Screen for Review {
                 break;
             }
             let (mark, col) = if c.passed {
-                ("ok ", theme::OK)
+                ("ok ", theme::ok())
             } else {
-                ("FAIL ", theme::BAD)
+                ("FAIL ", theme::bad())
             };
-            x += g.text(x, cy, mark, col, theme::BG);
-            x += g.text(x, cy, &format!("{}  ", c.name), theme::DIM, theme::BG);
+            x += g.text(x, cy, mark, col, theme::bg());
+            x += g.text(x, cy, &format!("{}  ", c.name), theme::dim(), theme::bg());
         }
         let dy = cy + 1;
         let end = inner.y + inner.h;
@@ -477,8 +477,8 @@ impl Screen for Review {
         g.boxed(
             Rect::new(inner.x, dy, inner.w, end - dy),
             self.selected().map(|f| f.path.as_str()),
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
         if let Some(f) = self.selected() {
             let rows = (end - dy).saturating_sub(2);
@@ -495,10 +495,14 @@ impl Screen for Review {
                         let mark = if skipped { "[ ]" } else { "[x]" };
                         (
                             format!("{}{mark} {line}", if cur { ">" } else { " " }),
-                            if skipped { theme::DIM } else { theme::ACCENT },
+                            if skipped {
+                                theme::dim()
+                            } else {
+                                theme::accent()
+                            },
                         )
                     } else if skipped {
-                        (line.clone(), theme::DIM)
+                        (line.clone(), theme::dim())
                     } else {
                         (line.clone(), diff_colour(line))
                     };
@@ -508,7 +512,7 @@ impl Screen for Review {
                         inner.w.saturating_sub(4),
                         &text,
                         col,
-                        theme::BG,
+                        theme::bg(),
                     );
                 }
             }
@@ -519,8 +523,8 @@ impl Screen for Review {
                 area.y + area.h - 1,
                 inner.w.saturating_sub(2),
                 &format!(" {} ", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

@@ -133,7 +133,7 @@ impl Screen for SheetScreen {
         } else {
             format!("Sheet  {}", self.name)
         };
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < GUTTER + COL_W + 2 || inner.h < 5 {
             return;
@@ -141,18 +141,24 @@ impl Screen for SheetScreen {
         // The formula bar: the selected cell's name and its contents (or the edit in progress).
         let label = cell_label(self.cursor.0, self.cursor.1);
         let (content, colour) = match self.editing() {
-            Some(e) => (format!("{e}_"), theme::ACCENT),
-            None => (self.raw_here(), theme::TEXT),
+            Some(e) => (format!("{e}_"), theme::accent()),
+            None => (self.raw_here(), theme::text()),
         };
-        g.fill(Rect::new(inner.x, inner.y, inner.w, 1), theme::PANEL);
-        g.text(inner.x + 1, inner.y, &label, theme::ACCENT, theme::PANEL);
+        g.fill(Rect::new(inner.x, inner.y, inner.w, 1), theme::panel());
+        g.text(
+            inner.x + 1,
+            inner.y,
+            &label,
+            theme::accent(),
+            theme::panel(),
+        );
         g.text_fit(
             inner.x + 6,
             inner.y,
             inner.w.saturating_sub(7),
             &content,
             colour,
-            theme::PANEL,
+            theme::panel(),
         );
 
         let cols = ((inner.w - GUTTER) / COL_W).clamp(1, MAX_COLS as usize) as u32;
@@ -173,14 +179,14 @@ impl Screen for SheetScreen {
         self.left.set(left);
 
         let head_y = inner.y + 1;
-        g.fill(Rect::new(inner.x, head_y, inner.w, 1), theme::PANEL);
+        g.fill(Rect::new(inner.x, head_y, inner.w, 1), theme::panel());
         for c in 0..cols {
             let col = left + c;
             let name = char::from(b'A' + col as u8).to_string();
             let x = inner.x + GUTTER + c as usize * COL_W;
             let on = col == self.cursor.1;
-            let fg = if on { theme::ACCENT } else { theme::DIM };
-            g.text(x + COL_W / 2, head_y, &name, fg, theme::PANEL);
+            let fg = if on { theme::accent() } else { theme::dim() };
+            g.text(x + COL_W / 2, head_y, &name, fg, theme::panel());
         }
         for r in 0..rows {
             let row = top + r;
@@ -189,16 +195,20 @@ impl Screen for SheetScreen {
             }
             let y = head_y + 1 + r as usize;
             let fg = if row == self.cursor.0 {
-                theme::ACCENT
+                theme::accent()
             } else {
-                theme::DIM
+                theme::dim()
             };
-            g.text(inner.x + 1, y, &format!("{:>4}", row + 1), fg, theme::BG);
+            g.text(inner.x + 1, y, &format!("{:>4}", row + 1), fg, theme::bg());
             for c in 0..cols {
                 let col = left + c;
                 let x = inner.x + GUTTER + c as usize * COL_W;
                 let selected = (row, col) == self.cursor;
-                let bg = if selected { theme::SELECT } else { theme::BG };
+                let bg = if selected {
+                    theme::select()
+                } else {
+                    theme::bg()
+                };
                 g.fill(Rect::new(x, y, COL_W, 1), bg);
                 let shown = match (selected, self.editing()) {
                     (true, Some(e)) => format!("{e}_"),
@@ -216,9 +226,9 @@ impl Screen for SheetScreen {
                     0
                 };
                 let fg = if shown.starts_with('#') {
-                    theme::BAD
+                    theme::bad()
                 } else {
-                    theme::TEXT
+                    theme::text()
                 };
                 g.text(x + pad, y, &text, fg, bg);
             }
@@ -229,8 +239,8 @@ impl Screen for SheetScreen {
                 area.y + area.h - 1,
                 inner.w.saturating_sub(2),
                 &format!(" {} ", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

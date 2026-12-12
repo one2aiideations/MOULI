@@ -59,10 +59,10 @@ pub struct Chat {
 
 fn label(role: Role) -> (&'static str, Color) {
     match role {
-        Role::User => ("you", theme::ACCENT),
-        Role::Assistant => ("mouli", theme::OK),
-        Role::Tool => ("tool", theme::WARN),
-        Role::Notice => ("note", theme::DIM),
+        Role::User => ("you", theme::accent()),
+        Role::Assistant => ("mouli", theme::ok()),
+        Role::Tool => ("tool", theme::warn()),
+        Role::Notice => ("note", theme::dim()),
     }
 }
 
@@ -199,7 +199,7 @@ impl Chat {
             out.push((String::new(), colour, String::new()));
         }
         if self.busy && !self.streaming {
-            out.push(("mouli".to_string(), theme::OK, "thinking...".to_string()));
+            out.push(("mouli".to_string(), theme::ok(), "thinking...".to_string()));
         }
         out
     }
@@ -262,7 +262,7 @@ impl Screen for Chat {
         } else {
             format!("Chat  {}", self.model)
         };
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 12 || inner.h < 5 {
             return;
@@ -280,22 +280,22 @@ impl Screen for Chat {
                 inner.x + 2,
                 inner.y + 1,
                 "Ready. Type a message and press Enter.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
         }
         for (row, (name, colour, text)) in lines[start..end].iter().enumerate() {
             let y = inner.y + row;
-            g.text(inner.x + 1, y, name, *colour, theme::BG);
-            g.text(inner.x + 1 + LABEL_W, y, text, theme::TEXT, theme::BG);
+            g.text(inner.x + 1, y, name, *colour, theme::bg());
+            g.text(inner.x + 1 + LABEL_W, y, text, theme::text(), theme::bg());
         }
         if scroll > 0 {
             g.text(
                 inner.x + inner.w - 14,
                 inner.y,
                 &format!(" {scroll} lines up "),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
         // Input box.
@@ -309,26 +309,42 @@ impl Screen for Chat {
             } else {
                 None
             },
-            if self.busy { theme::DIM } else { theme::ACCENT },
-            theme::BG,
+            if self.busy {
+                theme::dim()
+            } else {
+                theme::accent()
+            },
+            theme::bg(),
         );
         let field_w = inner.w.saturating_sub(5);
         let (first, cursor_col) = window(self.cursor, self.input.len(), field_w);
-        g.text(inner.x + 1, box_rect.y + 1, ">", theme::ACCENT, theme::BG);
+        g.text(
+            inner.x + 1,
+            box_rect.y + 1,
+            ">",
+            theme::accent(),
+            theme::bg(),
+        );
         let shown: String = if self.secret.is_some() {
             "*".repeat(self.input.iter().skip(first).take(field_w).count())
         } else {
             self.input.iter().skip(first).take(field_w).collect()
         };
-        g.text(inner.x + 3, box_rect.y + 1, &shown, theme::TEXT, theme::BG);
+        g.text(
+            inner.x + 3,
+            box_rect.y + 1,
+            &shown,
+            theme::text(),
+            theme::bg(),
+        );
         if !self.busy {
             let c = self.input.get(self.cursor).copied().unwrap_or(' ');
             g.put(
                 inner.x + 3 + cursor_col,
                 box_rect.y + 1,
                 c,
-                theme::BG,
-                theme::TEXT,
+                theme::bg(),
+                theme::text(),
             );
         }
         if !self.status.is_empty() {
@@ -337,8 +353,8 @@ impl Screen for Chat {
                 inner.x + 2,
                 area.y + area.h - 1,
                 &format!(" {s} "),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }
@@ -651,7 +667,7 @@ mod tests {
         let row = 10 - 2 - 1; // the input line inside the bottom box
         let cell = (0..40)
             .filter_map(|x| g.get(x, row))
-            .find(|cell| cell.bg == theme::TEXT)
+            .find(|cell| cell.bg == theme::text())
             .expect("cursor cell");
         assert_eq!(cell.ch, ' ', "the cursor sits after the last character");
         c.set_input(&"0123456789".repeat(10));
