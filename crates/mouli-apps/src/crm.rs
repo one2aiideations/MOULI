@@ -7,9 +7,9 @@
 //! requester cannot approve then still holds, and the real four-eyes check is the workspace's:
 //! `crm.approval.decide` is a consequential capability, so a second person must approve it there.
 
-use mouli_crm::leads::LeadInput;
-use mouli_crm::model::{Money, Stage};
-use mouli_crm::{Config, Crm, Ctx, Error as CrmError, Outcome};
+use mouli_business::crm::leads::LeadInput;
+use mouli_business::crm::model::{Money, Stage};
+use mouli_business::crm::{Config, Crm, Ctx, Error as CrmError, Outcome};
 use mouli_interface::{Application, Call, CapabilitySpec, Error, Output, Result, Risk};
 use std::cell::RefCell;
 use std::rc::Rc;

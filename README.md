@@ -33,11 +33,11 @@ runs `moulid`'s own console.
 | `mouli-interface` | The governed workspace: sessions, intents, policy, approvals, data washing, routing, audit |
 | `mouli-apps` | Sheet, Studio, CRM and Code as governed capabilities |
 | `mouli-sheet`, `mouli-studio` | Spreadsheet core; documents (the other engines are fail-closed stubs) |
-| `mouli-crm` | CRM domain: leads, pipeline with approvals, cases, renewals, consent |
 | `mouli-code` | Unified-diff engine, patch policy, atomic apply and exact rollback |
 | `mouli-project` | Project management: tasks, dependencies, critical path, kanban |
 | `mouli-mail`, `mouli-web` | Mail server, browser agent layer |
-| `mouli-biz`, `mouli-business`, `mouli-ops`, `mouli-data`, `mouli-system` | Business, operations, data and control-centre applications |
+| `mouli-business` | Business in one crate, one feature each: `crm` (leads, pipeline with approvals, cases, renewals, consent), `ops` (the ERP engine: sales, procurement, inventory, manufacturing, HR, projects), `biz` (local-first CRM/ERP monolith), `service` (agentic HTTP service). Commands `mouli-ops`, `mouli-biz`, `mouli-business`. |
+| `mouli-data`, `mouli-system` | Data and control-centre applications |
 
 ## Screens and desktop
 
@@ -61,7 +61,7 @@ runs `moulid`'s own console.
 ## Product specifications (no code yet)
 
 `mouli-architecture`, `mouli-chemistry`, `mouli-cloud`, `mouli-commerce`, `mouli-compliance`, `mouli-connect`,
-`mouli-drug`, `mouli-edu`, `mouli-erp`, `mouli-finance`, `mouli-health`, `mouli-insure`, `mouli-intelligence`,
+`mouli-drug`, `mouli-edu`, `mouli-finance`, `mouli-health`, `mouli-insure`, `mouli-intelligence`,
 `mouli-legal`, `mouli-logistics`, `mouli-master-prompts`, `mouli-materials`, `mouli-quantum`, `mouli-solver` and
 `mouli-work` are specification folders only.
 

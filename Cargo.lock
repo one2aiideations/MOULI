@@ -2584,8 +2584,8 @@ dependencies = [
 name = "mouli-apps"
 version = "0.1.0"
 dependencies = [
+ "mouli-business",
  "mouli-code",
- "mouli-crm",
  "mouli-interface",
  "mouli-player",
  "mouli-sheet",
@@ -2594,27 +2594,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mouli-biz"
-version = "0.13.0"
-dependencies = [
- "base64 0.22.1",
- "chacha20poly1305",
- "ed25519-dalek",
- "rusqlite",
- "serde_json",
- "sha2",
- "uuid",
-]
-
-[[package]]
 name = "mouli-business"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "mouli-interface",
+ "mouli-systems",
  "reqwest",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower-http 0.5.2",
  "tracing",
@@ -2627,14 +2621,6 @@ name = "mouli-code"
 version = "0.1.0"
 dependencies = [
  "tempfile",
-]
-
-[[package]]
-name = "mouli-crm"
-version = "0.1.0"
-dependencies = [
- "mouli-interface",
- "mouli-systems",
 ]
 
 [[package]]
@@ -2754,16 +2740,6 @@ dependencies = [
 [[package]]
 name = "mouli-neuro"
 version = "0.1.0"
-
-[[package]]
-name = "mouli-ops"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde_json",
- "sha2",
- "uuid",
-]
 
 [[package]]
 name = "mouli-pki"
