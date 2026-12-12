@@ -84,7 +84,7 @@ impl Screen for SettingsScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Settings"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Settings"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 30 || inner.h < 5 {
             return;
@@ -94,8 +94,8 @@ impl Screen for SettingsScreen {
                 inner.x + 2,
                 inner.y + 1,
                 "No settings.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         }
@@ -111,16 +111,16 @@ impl Screen for SettingsScreen {
         for (i, r) in self.rows.iter().enumerate().skip(top).take(list_h) {
             let y = inner.y + 1 + (i - top);
             let sel = i == self.cursor.selected;
-            let bg = if sel { theme::SELECT } else { theme::BG };
+            let bg = if sel { theme::select() } else { theme::bg() };
             g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
             g.text(
                 inner.x + 1,
                 y,
                 if sel { ">" } else { " " },
-                theme::ACCENT,
+                theme::accent(),
                 bg,
             );
-            g.text_fit(inner.x + 3, y, label_w, &r.label, theme::TEXT, bg);
+            g.text_fit(inner.x + 3, y, label_w, &r.label, theme::text(), bg);
             let vx = inner.x + 4 + label_w;
             let shown = if r.choices.is_empty() {
                 r.value.clone()
@@ -133,9 +133,9 @@ impl Screen for SettingsScreen {
                 inner.w.saturating_sub(vx - inner.x + 1),
                 &shown,
                 if r.choices.is_empty() {
-                    theme::DIM
+                    theme::dim()
                 } else {
-                    theme::ACCENT
+                    theme::accent()
                 },
                 bg,
             );
@@ -147,8 +147,8 @@ impl Screen for SettingsScreen {
                 note_y,
                 inner.w - 4,
                 &r.note,
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
         }
         if !self.message.is_empty() {
@@ -157,8 +157,8 @@ impl Screen for SettingsScreen {
                 note_y - 1,
                 inner.w - 4,
                 &self.message,
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

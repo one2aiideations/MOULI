@@ -535,7 +535,7 @@ impl Screen for PreviewScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Preview"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Preview"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 10 || inner.h < 3 {
             return;
@@ -548,8 +548,8 @@ impl Screen for PreviewScreen {
                     inner.y,
                     inner.w - 2,
                     "Open an HTML or Markdown file in Code (F9).",
-                    theme::DIM,
-                    theme::BG,
+                    theme::dim(),
+                    theme::bg(),
                 );
             }
             Some(p) => {
@@ -561,8 +561,8 @@ impl Screen for PreviewScreen {
                     inner.y,
                     inner.w - 2,
                     &title,
-                    theme::ACCENT,
-                    theme::BG,
+                    theme::accent(),
+                    theme::bg(),
                 );
                 let body = p
                     .dom()
@@ -580,8 +580,8 @@ impl Screen for PreviewScreen {
                         inner.y + 1 + i,
                         inner.w - 2,
                         line,
-                        theme::TEXT,
-                        theme::BG,
+                        theme::text(),
+                        theme::bg(),
                     );
                 }
             }
@@ -592,8 +592,8 @@ impl Screen for PreviewScreen {
                 inner.y + inner.h - 1,
                 inner.w - 2,
                 &self.message,
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

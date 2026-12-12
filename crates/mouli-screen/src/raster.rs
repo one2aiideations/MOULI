@@ -67,17 +67,32 @@ impl Canvas {
     #[must_use]
     pub fn high_contrast(&self) -> Canvas {
         use crate::grid::theme;
-        let table = [
-            (theme::BG.0, 0x000000),
-            (theme::PANEL.0, 0x000000),
-            (theme::SELECT.0, 0x0047AB),
-            (theme::TEXT.0, 0xFFFFFF),
-            (theme::DIM.0, 0xE0E0E0),
-            (theme::ACCENT.0, 0x66E0FF),
-            (theme::OK.0, 0x33FF66),
-            (theme::WARN.0, 0xFFE600),
-            (theme::BAD.0, 0xFF6666),
-        ];
+        // Dark: black ground and white text. Classic keeps its look: white ground and black text,
+        // with stronger accents and a vivid yellow selection bar.
+        let table = match theme::mode() {
+            theme::Mode::Dark => [
+                (theme::bg().0, 0x000000),
+                (theme::panel().0, 0x000000),
+                (theme::select().0, 0x0047AB),
+                (theme::text().0, 0xFFFFFF),
+                (theme::dim().0, 0xE0E0E0),
+                (theme::accent().0, 0x66E0FF),
+                (theme::ok().0, 0x33FF66),
+                (theme::warn().0, 0xFFE600),
+                (theme::bad().0, 0xFF6666),
+            ],
+            theme::Mode::Classic => [
+                (theme::bg().0, 0xFFFFFF),
+                (theme::panel().0, 0xFFFFFF),
+                (theme::select().0, 0xFFE600),
+                (theme::text().0, 0x000000),
+                (theme::dim().0, 0x1A1A1A),
+                (theme::accent().0, 0x0000CC),
+                (theme::ok().0, 0x006400),
+                (theme::warn().0, 0x7A3E00),
+                (theme::bad().0, 0xB00000),
+            ],
+        };
         let stretch = |v: u32| -> u32 {
             match v {
                 0..=0x3F => 0,
@@ -412,28 +427,36 @@ mod tests {
 
     #[test]
     fn high_contrast_maps_interface_colours_and_stretches_the_rest() {
-        let c = Canvas {
-            width: 5,
-            height: 1,
-            pixels: vec![
-                theme::BG.0,
-                theme::TEXT.0,
-                theme::SELECT.0,
-                0x808080,
-                0x20_30_F0,
-            ],
-        };
-        let h = c.high_contrast();
-        assert_eq!(h.pixels[0], 0x000000);
-        assert_eq!(h.pixels[1], 0xFFFFFF);
-        assert_eq!(h.pixels[2], 0x0047AB);
-        // Mid grey is pushed apart from black and white but stays in between.
-        let mid = h.pixels[3] & 0xFF;
-        assert!(mid > 0 && mid < 0xFF);
-        assert_eq!(h.pixels[3], (mid << 16) | (mid << 8) | mid);
-        assert_eq!(h.pixels[4], 0x0000FF);
-        // Text on the background is now far apart in brightness.
-        assert!(h.pixels[1] - h.pixels[0] > c.pixels[1] - c.pixels[0]);
+        for (mode, ground, ink, selected) in [
+            (theme::Mode::Dark, 0x000000, 0xFFFFFF, 0x0047AB),
+            (theme::Mode::Classic, 0xFFFFFF, 0x000000, 0xFFE600),
+        ] {
+            theme::set_mode_here(Some(mode));
+            let c = Canvas {
+                width: 5,
+                height: 1,
+                pixels: vec![
+                    theme::bg().0,
+                    theme::text().0,
+                    theme::select().0,
+                    0x808080,
+                    0x20_30_F0,
+                ],
+            };
+            let h = c.high_contrast();
+            assert_eq!(h.pixels[0], ground, "{mode:?}");
+            assert_eq!(h.pixels[1], ink, "{mode:?}");
+            assert_eq!(h.pixels[2], selected, "{mode:?}");
+            // Mid grey is pushed apart from black and white but stays in between.
+            let mid = h.pixels[3] & 0xFF;
+            assert!(mid > 0 && mid < 0xFF);
+            assert_eq!(h.pixels[3], (mid << 16) | (mid << 8) | mid);
+            assert_eq!(h.pixels[4], 0x0000FF);
+            // Text on the background is now at least as far apart in brightness.
+            let gap = |a: u32, b: u32| a.abs_diff(b);
+            assert!(gap(h.pixels[1], h.pixels[0]) >= gap(c.pixels[1], c.pixels[0]));
+        }
+        theme::set_mode_here(None);
     }
 
     #[test]
@@ -628,7 +651,7 @@ mod tests {
     #[test]
     fn png_structure_and_pixels_round_trip() {
         let mut g = Grid::new(6, 2);
-        g.text(0, 0, "MOULI", theme::ACCENT, theme::BG);
+        g.text(0, 0, "MOULI", theme::accent(), theme::bg());
         let canvas = render(
             &g,
             RasterCfg {
@@ -728,8 +751,8 @@ mod tests {
 
         fn cell(ch: char) -> Canvas {
             let mut g = Grid::new(3, 3);
-            g.fill(crate::grid::Rect::new(0, 0, 3, 3), theme::BG);
-            g.put(1, 1, ch, theme::TEXT, theme::BG);
+            g.fill(crate::grid::Rect::new(0, 0, 3, 3), theme::bg());
+            g.put(1, 1, ch, theme::text(), theme::bg());
             render_text(&g)
         }
 
@@ -740,7 +763,7 @@ mod tests {
         fn ink(c: &Canvas, col: usize, row: usize) -> usize {
             (0..CELL_H)
                 .flat_map(|y| (0..CELL_W).map(move |x| (x, y)))
-                .filter(|&(x, y)| px(c, col, row, x, y) != theme::BG.0)
+                .filter(|&(x, y)| px(c, col, row, x, y) != theme::bg().0)
                 .count()
         }
 
@@ -769,16 +792,16 @@ mod tests {
         #[test]
         fn vertical_and_horizontal_lines_join_across_cells() {
             let mut g = Grid::new(2, 2);
-            g.fill(crate::grid::Rect::new(0, 0, 2, 2), theme::BG);
-            g.put(0, 0, '\u{2502}', theme::TEXT, theme::BG);
-            g.put(0, 1, '\u{2502}', theme::TEXT, theme::BG);
-            g.put(1, 0, '\u{2500}', theme::TEXT, theme::BG);
+            g.fill(crate::grid::Rect::new(0, 0, 2, 2), theme::bg());
+            g.put(0, 0, '\u{2502}', theme::text(), theme::bg());
+            g.put(0, 1, '\u{2502}', theme::text(), theme::bg());
+            g.put(1, 0, '\u{2500}', theme::text(), theme::bg());
             let c = render_text(&g);
             let col = CELL_W / 2;
             for y in 0..2 * CELL_H {
                 assert_eq!(
                     c.pixels[y * c.width + col],
-                    theme::TEXT.0,
+                    theme::text().0,
                     "gap in the line at row {y}"
                 );
             }
@@ -786,7 +809,7 @@ mod tests {
             for x in CELL_W..2 * CELL_W {
                 assert_eq!(
                     c.pixels[row * c.width + x],
-                    theme::TEXT.0,
+                    theme::text().0,
                     "gap at column {x}"
                 );
             }
@@ -796,11 +819,11 @@ mod tests {
         fn corners_draw_only_their_two_arms() {
             let c = cell('\u{250C}'); // down and right
             let (cx, cy) = (CELL_W / 2, CELL_H / 2);
-            assert_eq!(px(&c, 1, 1, cx, cy), theme::TEXT.0);
-            assert_eq!(px(&c, 1, 1, CELL_W - 1, cy), theme::TEXT.0);
-            assert_eq!(px(&c, 1, 1, cx, CELL_H - 1), theme::TEXT.0);
-            assert_eq!(px(&c, 1, 1, 0, cy), theme::BG.0, "no arm to the left");
-            assert_eq!(px(&c, 1, 1, cx, 0), theme::BG.0, "no arm upwards");
+            assert_eq!(px(&c, 1, 1, cx, cy), theme::text().0);
+            assert_eq!(px(&c, 1, 1, CELL_W - 1, cy), theme::text().0);
+            assert_eq!(px(&c, 1, 1, cx, CELL_H - 1), theme::text().0);
+            assert_eq!(px(&c, 1, 1, 0, cy), theme::bg().0, "no arm to the left");
+            assert_eq!(px(&c, 1, 1, cx, 0), theme::bg().0, "no arm upwards");
         }
 
         #[test]
@@ -809,12 +832,12 @@ mod tests {
             assert_eq!(ink(&full, 1, 1), CELL_W * CELL_H);
             let half = cell('\u{2584}');
             assert_eq!(ink(&half, 1, 1), CELL_W * (CELL_H / 2));
-            assert_eq!(px(&half, 1, 1, 0, CELL_H - 1), theme::TEXT.0);
-            assert_eq!(px(&half, 1, 1, 0, 0), theme::BG.0);
+            assert_eq!(px(&half, 1, 1, 0, CELL_H - 1), theme::text().0);
+            assert_eq!(px(&half, 1, 1, 0, 0), theme::bg().0);
             let shade = cell('\u{2591}');
             assert_eq!(
                 px(&shade, 1, 1, 3, 3),
-                blend(theme::BG.0, theme::TEXT.0, 64)
+                blend(theme::bg().0, theme::text().0, 64)
             );
         }
 

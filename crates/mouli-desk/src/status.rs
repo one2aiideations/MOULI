@@ -8,7 +8,7 @@
 use crate::geom::Rect;
 use crate::menu::MENU_H;
 use crate::paint::{fill, line, outline, px, text, text_width, vline};
-use crate::theme::{DISABLED, HOVER, ON_SURFACE, ON_SURFACE_DIM, PRIMARY};
+use crate::theme::{disabled, hover, on_surface, on_surface_dim, primary};
 use mouli_screen::raster::Canvas;
 use mouli_screen::typeface::{ui_medium, ui_small};
 
@@ -245,7 +245,12 @@ fn draw_wifi(c: &mut Canvas, cx: i32, cy: i32, lit: i32, connected: bool) {
             for (i, r) in [4.0f64, 8.0, 12.0].iter().enumerate() {
                 if (d - r).abs() < 0.8 {
                     let on = connected && (i as i32) < lit;
-                    px(c, ox + dx, oy + dy, if on { ON_SURFACE } else { DISABLED });
+                    px(
+                        c,
+                        ox + dx,
+                        oy + dy,
+                        if on { on_surface() } else { disabled() },
+                    );
                 }
             }
         }
@@ -253,16 +258,16 @@ fn draw_wifi(c: &mut Canvas, cx: i32, cy: i32, lit: i32, connected: bool) {
     fill(
         c,
         Rect::new(ox - 1, oy - 1, 3, 3),
-        if connected { ON_SURFACE } else { DISABLED },
+        if connected { on_surface() } else { disabled() },
     );
 }
 
 fn draw_ethernet(c: &mut Canvas, cx: i32, cy: i32) {
-    outline(c, Rect::new(cx - 8, cy - 6, 16, 10), ON_SURFACE);
+    outline(c, Rect::new(cx - 8, cy - 6, 16, 10), on_surface());
     for k in 0..4 {
-        vline(c, cx - 5 + k * 3, cy - 3, 4, ON_SURFACE);
+        vline(c, cx - 5 + k * 3, cy - 3, 4, on_surface());
     }
-    vline(c, cx, cy + 4, 4, ON_SURFACE);
+    vline(c, cx, cy + 4, 4, on_surface());
 }
 
 fn draw_bluetooth(c: &mut Canvas, cx: i32, cy: i32, colour: u32) {
@@ -281,25 +286,25 @@ fn draw_power(c: &mut Canvas, cx: i32, cy: i32) {
             let d = f64::from(dx * dx + dy * dy).sqrt();
             // A ring with a gap at the top.
             if (d - 7.0).abs() < 0.9 && !(dy < 0 && dx.abs() <= 3) {
-                px(c, cx + dx, cy + dy, ON_SURFACE);
+                px(c, cx + dx, cy + dy, on_surface());
             }
         }
     }
-    vline(c, cx, cy - 8, 8, ON_SURFACE);
-    vline(c, cx + 1, cy - 8, 8, ON_SURFACE);
+    vline(c, cx, cy - 8, 8, on_surface());
+    vline(c, cx + 1, cy - 8, 8, on_surface());
 }
 
 fn draw_battery(c: &mut Canvas, x: i32, cy: i32, b: &Battery) {
     let colour = if b.charging {
-        PRIMARY
+        primary()
     } else if b.percent < 15 {
         LOW
     } else {
-        ON_SURFACE
+        on_surface()
     };
     let body = Rect::new(x, cy - 5, 22, 11);
-    outline(c, body, ON_SURFACE_DIM);
-    fill(c, Rect::new(x + 22, cy - 2, 2, 5), ON_SURFACE_DIM);
+    outline(c, body, on_surface_dim());
+    fill(c, Rect::new(x + 22, cy - 2, 2, 5), on_surface_dim());
     let inner = i32::from(b.percent.min(100)) * 18 / 100;
     if inner > 0 {
         fill(c, Rect::new(x + 2, cy - 3, inner, 7), colour);
@@ -312,15 +317,15 @@ pub fn draw(c: &mut Canvas, s: &SystemStatus, pointer: (i32, i32)) {
     let cy = (MENU_H - 1) / 2;
     for (item, r) in layout(width, s) {
         if r.contains(pointer.0, pointer.1) {
-            fill(c, r, HOVER);
+            fill(c, r, hover());
         }
         let cx = r.x + r.w / 2;
         match item {
             StatusItem::Bluetooth => {
                 let colour = match s.bluetooth {
-                    Bluetooth::Connected(_) => PRIMARY,
-                    Bluetooth::On => ON_SURFACE,
-                    _ => DISABLED,
+                    Bluetooth::Connected(_) => primary(),
+                    Bluetooth::On => on_surface(),
+                    _ => disabled(),
                 };
                 draw_bluetooth(c, cx, cy, colour);
             }
@@ -329,7 +334,7 @@ pub fn draw(c: &mut Canvas, s: &SystemStatus, pointer: (i32, i32)) {
                 NetKind::Wifi => draw_wifi(c, cx, cy, signal_arcs(s.network.bars), true),
                 NetKind::None => {
                     draw_wifi(c, cx, cy, 0, false);
-                    line(c, (cx - 9, cy + 8), (cx + 9, cy - 8), DISABLED);
+                    line(c, (cx - 9, cy + 8), (cx + 9, cy - 8), disabled());
                 }
             },
             StatusItem::Battery => {
@@ -342,7 +347,7 @@ pub fn draw(c: &mut Canvas, s: &SystemStatus, pointer: (i32, i32)) {
                         r.x + 4 + 28,
                         cy - face.line_height / 2,
                         &SystemStatus::battery_text(b),
-                        ON_SURFACE,
+                        on_surface(),
                     );
                 }
             }
@@ -354,7 +359,7 @@ pub fn draw(c: &mut Canvas, s: &SystemStatus, pointer: (i32, i32)) {
                     r.x + 10,
                     cy - face.line_height / 2,
                     &s.clock_text(),
-                    ON_SURFACE,
+                    on_surface(),
                 );
             }
             StatusItem::Power => draw_power(c, cx, cy),

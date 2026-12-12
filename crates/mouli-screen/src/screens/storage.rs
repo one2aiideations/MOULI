@@ -182,7 +182,7 @@ impl Screen for StorageScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Storage"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Storage"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 24 || inner.h < 6 {
             return;
@@ -197,8 +197,8 @@ impl Screen for StorageScreen {
             inner.y,
             inner.w - 2,
             &place,
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
         let space = match (self.free, self.total) {
             (Some(f), Some(t)) if t > 0 => {
@@ -215,8 +215,8 @@ impl Screen for StorageScreen {
             inner.y + 1,
             inner.w - 2,
             &space,
-            theme::TEXT,
-            theme::BG,
+            theme::text(),
+            theme::bg(),
         );
         let list_top = inner.y + 3;
         let list_h = inner.h.saturating_sub(6);
@@ -225,8 +225,8 @@ impl Screen for StorageScreen {
                 inner.x + 2,
                 list_top,
                 "Nothing stored yet.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
         } else {
             let top = self.cursor.window(list_h);
@@ -234,13 +234,13 @@ impl Screen for StorageScreen {
             for (i, row) in self.rows.iter().enumerate().skip(top).take(list_h) {
                 let y = list_top + (i - top);
                 let sel = i == self.cursor.selected;
-                let bg = if sel { theme::SELECT } else { theme::BG };
+                let bg = if sel { theme::select() } else { theme::bg() };
                 g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
                 g.text(
                     inner.x + 1,
                     y,
                     if sel { ">" } else { " " },
-                    theme::ACCENT,
+                    theme::accent(),
                     bg,
                 );
                 g.text_fit(
@@ -248,7 +248,7 @@ impl Screen for StorageScreen {
                     y,
                     name_w,
                     &fit(&row.name, name_w),
-                    theme::TEXT,
+                    theme::text(),
                     bg,
                 );
                 let col = inner.x + 4 + name_w;
@@ -256,10 +256,10 @@ impl Screen for StorageScreen {
                     col,
                     y,
                     &format!("{:>9}", size_text(row.bytes)),
-                    theme::DIM,
+                    theme::dim(),
                     bg,
                 );
-                g.text(col + 10, y, row.kind.label(), theme::DIM, bg);
+                g.text(col + 10, y, row.kind.label(), theme::dim(), bg);
             }
         }
         let foot = inner.y + inner.h - 2;
@@ -268,16 +268,16 @@ impl Screen for StorageScreen {
             foot,
             inner.w - 2,
             &self.message,
-            theme::WARN,
-            theme::BG,
+            theme::warn(),
+            theme::bg(),
         );
         g.text_fit(
             inner.x + 1,
             foot + 1,
             inner.w - 2,
             &format!("Listed: {}", size_text(self.listed_bytes())),
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
     }
 

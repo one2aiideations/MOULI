@@ -893,8 +893,12 @@ impl EditorScreen {
 
     fn draw_files(&self, g: &mut Grid, r: Rect) {
         let focused = self.focus == Focus::Files;
-        let edge = if focused { theme::ACCENT } else { theme::DIM };
-        g.boxed(r, Some("Files"), edge, theme::BG);
+        let edge = if focused {
+            theme::accent()
+        } else {
+            theme::dim()
+        };
+        g.boxed(r, Some("Files"), edge, theme::bg());
         let inner = r.inset(1);
         if inner.h == 0 || inner.w == 0 {
             return;
@@ -905,8 +909,8 @@ impl EditorScreen {
                 inner.y,
                 inner.w,
                 "No files. Ctrl-R lists them.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         }
@@ -915,11 +919,11 @@ impl EditorScreen {
             let selected = i == self.tree.selected;
             let open = self.path.as_deref() == Some(f.as_str());
             let bg = if selected && focused {
-                theme::SELECT
+                theme::select()
             } else {
-                theme::BG
+                theme::bg()
             };
-            let fg = if open { theme::ACCENT } else { theme::TEXT };
+            let fg = if open { theme::accent() } else { theme::text() };
             let mark = if open {
                 if self.dirty {
                     '*'
@@ -936,13 +940,17 @@ impl EditorScreen {
 
     fn draw_text(&self, g: &mut Grid, r: Rect) {
         let focused = self.focus == Focus::Text;
-        let edge = if focused { theme::ACCENT } else { theme::DIM };
+        let edge = if focused {
+            theme::accent()
+        } else {
+            theme::dim()
+        };
         let title = match &self.path {
             Some(p) if self.dirty => format!("{p} *"),
             Some(p) => p.clone(),
             None => "Editor".to_string(),
         };
-        g.boxed(r, Some(&title), edge, theme::BG);
+        g.boxed(r, Some(&title), edge, theme::bg());
         let inner = r.inset(1);
         if inner.w <= GUTTER + 2 || inner.h < 2 {
             return;
@@ -953,8 +961,8 @@ impl EditorScreen {
                 inner.y,
                 inner.w - 1,
                 "Choose a file on the left and press Enter.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         };
@@ -984,8 +992,12 @@ impl EditorScreen {
                 break;
             };
             let current = row == self.buf.row;
-            let num_fg = if current { theme::ACCENT } else { theme::DIM };
-            g.text(inner.x, y, &format!("{:>4} ", row + 1), num_fg, theme::BG);
+            let num_fg = if current {
+                theme::accent()
+            } else {
+                theme::dim()
+            };
+            g.text(inner.x, y, &format!("{:>4} ", row + 1), num_fg, theme::bg());
             let kinds = classify(lang, line);
             for (k, (ch, kind)) in line.iter().zip(&kinds).enumerate().skip(left).take(text_w) {
                 g.put(
@@ -993,7 +1005,7 @@ impl EditorScreen {
                     y,
                     *ch,
                     kind.colour(),
-                    theme::BG,
+                    theme::bg(),
                 );
             }
             if let Some(((r1, c1), (r2, c2))) = self.selection() {
@@ -1002,8 +1014,8 @@ impl EditorScreen {
                     let to = if row == r2 { c2 } else { line.len() + 1 };
                     for k in from.max(left)..to.min(left + text_w) {
                         let ch = line.get(k).copied().unwrap_or(' ');
-                        let fg = kinds.get(k).map_or(theme::TEXT, |kd| kd.colour());
-                        g.put(inner.x + GUTTER + k - left, y, ch, fg, theme::SELECT);
+                        let fg = kinds.get(k).map_or(theme::text(), |kd| kd.colour());
+                        g.put(inner.x + GUTTER + k - left, y, ch, fg, theme::select());
                     }
                 }
             }
@@ -1015,8 +1027,8 @@ impl EditorScreen {
                             inner.x + GUTTER + pc - left,
                             y,
                             ch,
-                            theme::WARN,
-                            theme::SELECT,
+                            theme::warn(),
+                            theme::select(),
                         );
                     }
                 }
@@ -1025,7 +1037,7 @@ impl EditorScreen {
                 let cx = inner.x + GUTTER + self.buf.col - left;
                 let under = line.get(self.buf.col).copied().unwrap_or(' ');
                 let under = if under.is_control() { ' ' } else { under };
-                g.put(cx, y, under, theme::BG, theme::ACCENT);
+                g.put(cx, y, under, theme::bg(), theme::accent());
             }
         }
     }
@@ -1063,9 +1075,9 @@ impl Screen for EditorScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.fill(area, theme::BG);
+        g.fill(area, theme::bg());
         if area.h < 5 || area.w < 24 {
-            g.text(area.x, area.y, "Editor", theme::DIM, theme::BG);
+            g.text(area.x, area.y, "Editor", theme::dim(), theme::bg());
             return;
         }
         let body = Rect::new(area.x, area.y, area.w, area.h - 1);
@@ -1084,18 +1096,32 @@ impl Screen for EditorScreen {
         }
         if let Some(q) = &self.goto {
             let line = format!("Go to line: {q}_   Enter go  Esc cancel");
-            g.text_fit(area.x, status_y, area.w, &line, theme::ACCENT, theme::BG);
+            g.text_fit(
+                area.x,
+                status_y,
+                area.w,
+                &line,
+                theme::accent(),
+                theme::bg(),
+            );
         } else if let Some(q) = &self.find {
             let line = format!("Find: {q}_   Enter next  Esc close");
-            g.text_fit(area.x, status_y, area.w, &line, theme::ACCENT, theme::BG);
+            g.text_fit(
+                area.x,
+                status_y,
+                area.w,
+                &line,
+                theme::accent(),
+                theme::bg(),
+            );
         } else if !self.message.is_empty() {
             g.text_fit(
                 area.x,
                 status_y,
                 area.w,
                 &format!(" {}", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         } else if let Some(p) = &self.path {
             let (l, c) = self.position();
@@ -1104,7 +1130,7 @@ impl Screen for EditorScreen {
                 Lang::of(p).name(),
                 self.buf.lines.len()
             );
-            g.text_fit(area.x, status_y, area.w, &line, theme::DIM, theme::BG);
+            g.text_fit(area.x, status_y, area.w, &line, theme::dim(), theme::bg());
         }
     }
 
@@ -1442,14 +1468,14 @@ mod tests {
             .flat_map(|x| (0..14).map(move |y| (x, y)))
             .find(|&(x, y)| cell(x, y).ch == 'p' && cell(x + 1, y).ch == 'u')
             .unwrap();
-        assert_eq!(cell(x, y).bg, theme::ACCENT, "the cursor");
-        assert_eq!(cell(x + 4, y).fg, theme::ACCENT, "keyword fn");
+        assert_eq!(cell(x, y).bg, theme::accent(), "the cursor");
+        assert_eq!(cell(x + 4, y).fg, theme::accent(), "keyword fn");
         e.on_key(Key::Down);
         let mut g2 = Grid::new(90, 14);
         e.draw(&mut g2, a);
         assert_eq!(
             g2.get(x + 1, y + 1).unwrap().fg,
-            theme::DIM,
+            theme::dim(),
             "comment colour"
         );
     }
@@ -1653,7 +1679,7 @@ mod tests {
             .flat_map(|x| (0..14).map(move |y| (x, y)))
             .find(|&(x, y)| g.get(x, y).unwrap().ch == ')' && g.get(x - 1, y).unwrap().ch == 'a')
             .unwrap();
-        assert_eq!(g.get(x, y).unwrap().bg, theme::SELECT);
+        assert_eq!(g.get(x, y).unwrap().bg, theme::select());
         e.on_key(Key::Down);
     }
 

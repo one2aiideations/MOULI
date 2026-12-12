@@ -145,14 +145,14 @@ impl Shell {
     /// Draws the whole interface into `grid`.
     pub fn draw(&self, grid: &mut Grid) {
         let area = grid.area();
-        grid.fill(area, theme::BG);
+        grid.fill(area, theme::bg());
         if area.h < 4 || area.w < 20 {
-            grid.text(0, 0, "MOULI", theme::ACCENT, theme::BG);
+            grid.text(0, 0, "MOULI", theme::accent(), theme::bg());
             return;
         }
         // Header: brand, tabs, status.
-        grid.fill(Rect::new(0, 0, area.w, 1), theme::PANEL);
-        grid.text(1, 0, "MOULI", theme::ACCENT, theme::PANEL);
+        grid.fill(Rect::new(0, 0, area.w, 1), theme::panel());
+        grid.text(1, 0, "MOULI", theme::accent(), theme::panel());
         let mut x = 8;
         // When every full name does not fit, only the active tab keeps its name; the others show
         // just their function key, so every screen stays reachable.
@@ -169,9 +169,9 @@ impl Shell {
                 format!(" {} {} ", tab.key_name(), tab.label())
             };
             let (fg, bg) = if on {
-                (theme::BG, theme::ACCENT)
+                (theme::bg(), theme::accent())
             } else {
-                (theme::DIM, theme::PANEL)
+                (theme::dim(), theme::panel())
             };
             x += grid.text(x, 0, &label, fg, bg);
         }
@@ -180,15 +180,22 @@ impl Shell {
         if !self.status.is_empty() && room >= 8 {
             let s = fit(&self.status, room);
             let sx = area.w.saturating_sub(s.chars().count() + 1);
-            grid.text(sx, 0, &s, theme::DIM, theme::PANEL);
+            grid.text(sx, 0, &s, theme::dim(), theme::panel());
         }
         // Body.
         let body = Rect::new(0, 1, area.w, area.h - 2);
         self.current_ref().draw(grid, body);
         // Footer.
-        grid.fill(Rect::new(0, area.h - 1, area.w, 1), theme::PANEL);
+        grid.fill(Rect::new(0, area.h - 1, area.w, 1), theme::panel());
         let hints = self.current_ref().hints();
-        grid.text_fit(1, area.h - 1, area.w - 2, &hints, theme::DIM, theme::PANEL);
+        grid.text_fit(
+            1,
+            area.h - 1,
+            area.w - 2,
+            &hints,
+            theme::dim(),
+            theme::panel(),
+        );
     }
 }
 

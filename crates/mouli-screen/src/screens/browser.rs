@@ -153,19 +153,19 @@ impl BrowserScreen {
     /// Draws the address bar into one row of the grid.
     pub fn draw_bar(&self, g: &mut Grid) {
         let w = g.cols();
-        g.fill(Rect::new(0, 0, w, 1), theme::PANEL);
-        let on = |b: bool| if b { theme::TEXT } else { theme::DIM };
-        g.text(1, 0, "<", on(self.history.can_back()), theme::PANEL);
-        g.text(3, 0, ">", on(self.history.can_forward()), theme::PANEL);
-        g.text(5, 0, "r", on(self.page.is_some()), theme::PANEL);
+        g.fill(Rect::new(0, 0, w, 1), theme::panel());
+        let on = |b: bool| if b { theme::text() } else { theme::dim() };
+        g.text(1, 0, "<", on(self.history.can_back()), theme::panel());
+        g.text(3, 0, ">", on(self.history.can_forward()), theme::panel());
+        g.text(5, 0, "r", on(self.page.is_some()), theme::panel());
         if w <= 8 {
             return;
         }
         let field = Rect::new(7, 0, w - 8, 1);
         let bg = if self.editing {
-            theme::BG
+            theme::bg()
         } else {
-            theme::PANEL
+            theme::panel()
         };
         g.fill(field, bg);
         let mut shown: String = self.address.chars().collect();
@@ -180,9 +180,9 @@ impl BrowserScreen {
             field.w,
             &shown,
             if self.editing {
-                theme::TEXT
+                theme::text()
             } else {
-                theme::ACCENT
+                theme::accent()
             },
             bg,
         );
@@ -333,7 +333,7 @@ impl Screen for BrowserScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Browser"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Browser"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 10 || inner.h < 3 {
             return;
@@ -343,8 +343,8 @@ impl Screen for BrowserScreen {
             inner.y,
             inner.w - 2,
             &self.address,
-            theme::ACCENT,
-            theme::BG,
+            theme::accent(),
+            theme::bg(),
         );
         let line = match &self.page {
             Some(_) => self.title().unwrap_or_else(|| "page".into()),
@@ -355,16 +355,16 @@ impl Screen for BrowserScreen {
             inner.y + 1,
             inner.w - 2,
             &line,
-            theme::TEXT,
-            theme::BG,
+            theme::text(),
+            theme::bg(),
         );
         g.text_fit(
             inner.x + 1,
             inner.y + 2,
             inner.w - 2,
             &self.status,
-            theme::DIM,
-            theme::BG,
+            theme::dim(),
+            theme::bg(),
         );
     }
 

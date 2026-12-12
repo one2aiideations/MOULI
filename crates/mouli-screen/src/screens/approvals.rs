@@ -86,7 +86,7 @@ impl Screen for Approvals {
         } else {
             format!("Approvals  {} waiting", self.rows.len())
         };
-        g.boxed(area, Some(&title), theme::ACCENT, theme::BG);
+        g.boxed(area, Some(&title), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 30 || inner.h < 6 {
             return;
@@ -96,22 +96,22 @@ impl Screen for Approvals {
                 inner.x + 2,
                 inner.y + 1,
                 "Nothing is waiting for approval.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             g.text(
                 inner.x + 2,
                 inner.y + 3,
                 "Risky actions (sending, deleting, paying) stop here until a second",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             g.text(
                 inner.x + 2,
                 inner.y + 4,
                 "person approves them. Nobody can approve their own request.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         }
@@ -121,23 +121,23 @@ impl Screen for Approvals {
         for (i, row) in self.rows.iter().enumerate().skip(top).take(list_h) {
             let y = inner.y + (i - top);
             let sel = i == self.cursor.selected;
-            let bg = if sel { theme::SELECT } else { theme::BG };
+            let bg = if sel { theme::select() } else { theme::bg() };
             g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
             g.text(
                 inner.x + 1,
                 y,
                 if sel { ">" } else { " " },
-                theme::ACCENT,
+                theme::accent(),
                 bg,
             );
-            g.text_fit(inner.x + 3, y, 12, &row.id, theme::DIM, bg);
-            g.text_fit(inner.x + 16, y, 22, &row.capability, theme::TEXT, bg);
+            g.text_fit(inner.x + 3, y, 12, &row.id, theme::dim(), bg);
+            g.text_fit(inner.x + 16, y, 22, &row.capability, theme::text(), bg);
             g.text_fit(
                 inner.x + 40,
                 y,
                 inner.w.saturating_sub(42),
                 &format!("asked by {}", row.requester),
-                theme::DIM,
+                theme::dim(),
                 bg,
             );
         }
@@ -146,8 +146,8 @@ impl Screen for Approvals {
             g.boxed(
                 Rect::new(inner.x, dy, inner.w, inner.h - list_h - 1),
                 Some("This request"),
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             let text_w = inner.w.saturating_sub(4);
             let mut y = dy + 1;
@@ -155,7 +155,7 @@ impl Screen for Approvals {
                 if y >= inner.y + inner.h - 1 {
                     return;
                 }
-                g.text(inner.x + 2, y, label, theme::DIM, theme::BG);
+                g.text(inner.x + 2, y, label, theme::dim(), theme::bg());
                 for (i, part) in wrap(value, text_w.saturating_sub(12))
                     .into_iter()
                     .enumerate()
@@ -163,12 +163,12 @@ impl Screen for Approvals {
                     if y + i >= inner.y + inner.h - 1 {
                         break;
                     }
-                    g.text(inner.x + 14, y + i, &part, colour, theme::BG);
+                    g.text(inner.x + 14, y + i, &part, colour, theme::bg());
                 }
                 y += wrap(value, text_w.saturating_sub(12)).len().max(1);
             };
-            line(g, "action", &row.capability, theme::TEXT);
-            line(g, "asked by", &row.requester, theme::TEXT);
+            line(g, "action", &row.capability, theme::text());
+            line(g, "asked by", &row.requester, theme::text());
             line(
                 g,
                 "details",
@@ -177,12 +177,12 @@ impl Screen for Approvals {
                 } else {
                     &row.detail
                 },
-                theme::WARN,
+                theme::warn(),
             );
             if row.can_decide {
-                line(g, "you can", "approve (a) or refuse (r)", theme::OK);
+                line(g, "you can", "approve (a) or refuse (r)", theme::ok());
             } else {
-                line(g, "you can", &fit(&row.why_not, text_w), theme::BAD);
+                line(g, "you can", &fit(&row.why_not, text_w), theme::bad());
             }
         }
         if !self.message.is_empty() {
@@ -191,8 +191,8 @@ impl Screen for Approvals {
                 area.y + area.h - 1,
                 inner.w.saturating_sub(2),
                 &format!(" {} ", self.message),
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
     }

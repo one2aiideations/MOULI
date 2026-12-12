@@ -29,11 +29,11 @@ impl Severity {
     }
 
     /// The colour used for it.
-    pub const fn colour(self) -> Color {
+    pub fn colour(self) -> Color {
         match self {
-            Severity::Low => theme::DIM,
-            Severity::Medium => theme::WARN,
-            Severity::High | Severity::Critical => theme::BAD,
+            Severity::Low => theme::dim(),
+            Severity::Medium => theme::warn(),
+            Severity::High | Severity::Critical => theme::bad(),
         }
     }
 }
@@ -82,9 +82,9 @@ impl SecurityScreen {
 
     fn level(&self) -> (&'static str, Color) {
         match self.score {
-            0..=24 => ("calm", theme::OK),
-            25..=59 => ("watch", theme::WARN),
-            _ => ("at risk", theme::BAD),
+            0..=24 => ("calm", theme::ok()),
+            25..=59 => ("watch", theme::warn()),
+            _ => ("at risk", theme::bad()),
         }
     }
 }
@@ -123,13 +123,13 @@ impl Screen for SecurityScreen {
     }
 
     fn draw(&self, g: &mut Grid, area: Rect) {
-        g.boxed(area, Some("Security"), theme::ACCENT, theme::BG);
+        g.boxed(area, Some("Security"), theme::accent(), theme::bg());
         let inner = area.inset(1);
         if inner.w < 30 || inner.h < 6 {
             return;
         }
         let (word, colour) = self.level();
-        g.text(inner.x + 2, inner.y, "risk", theme::DIM, theme::BG);
+        g.text(inner.x + 2, inner.y, "risk", theme::dim(), theme::bg());
         let bar_w = inner.w.saturating_sub(26).clamp(10, 40);
         g.bar(
             (inner.x + 8, inner.y),
@@ -137,22 +137,22 @@ impl Screen for SecurityScreen {
             u64::from(self.score),
             100,
             colour,
-            theme::BG,
+            theme::bg(),
         );
         g.text(
             inner.x + 9 + bar_w,
             inner.y,
             &format!("{}/100  {}", self.score, word),
             colour,
-            theme::BG,
+            theme::bg(),
         );
         if self.findings.is_empty() {
             g.text(
                 inner.x + 2,
                 inner.y + 2,
                 "No findings. Nothing unusual has been seen.",
-                theme::DIM,
-                theme::BG,
+                theme::dim(),
+                theme::bg(),
             );
             return;
         }
@@ -161,13 +161,13 @@ impl Screen for SecurityScreen {
         for (i, f) in self.findings.iter().enumerate().skip(top).take(list_h) {
             let y = inner.y + 2 + (i - top);
             let sel = i == self.cursor.selected;
-            let bg = if sel { theme::SELECT } else { theme::BG };
+            let bg = if sel { theme::select() } else { theme::bg() };
             g.fill(Rect::new(inner.x, y, inner.w, 1), bg);
             g.text(
                 inner.x + 1,
                 y,
                 if sel { ">" } else { " " },
-                theme::ACCENT,
+                theme::accent(),
                 bg,
             );
             g.text_fit(
@@ -178,14 +178,14 @@ impl Screen for SecurityScreen {
                 f.severity.colour(),
                 bg,
             );
-            g.text_fit(inner.x + 13, y, 10, &f.id, theme::DIM, bg);
+            g.text_fit(inner.x + 13, y, 10, &f.id, theme::dim(), bg);
             let mark = if f.acknowledged { "seen " } else { "" };
             g.text_fit(
                 inner.x + 24,
                 y,
                 inner.w.saturating_sub(26),
                 &format!("{mark}{}", f.title),
-                theme::TEXT,
+                theme::text(),
                 bg,
             );
         }
@@ -195,8 +195,8 @@ impl Screen for SecurityScreen {
                 inner.y + 1,
                 inner.w - 4,
                 &self.message,
-                theme::WARN,
-                theme::BG,
+                theme::warn(),
+                theme::bg(),
             );
         }
         if let Some(f) = self.selected() {
@@ -205,8 +205,8 @@ impl Screen for SecurityScreen {
                 g.boxed(
                     Rect::new(inner.x, dy, inner.w, inner.y + inner.h - dy),
                     Some("What was seen"),
-                    theme::DIM,
-                    theme::BG,
+                    theme::dim(),
+                    theme::bg(),
                 );
                 let limit = inner.y + inner.h - 1;
                 for (i, part) in wrap(&f.detail, inner.w.saturating_sub(4))
@@ -216,7 +216,7 @@ impl Screen for SecurityScreen {
                     if dy + 1 + i >= limit {
                         break;
                     }
-                    g.text(inner.x + 2, dy + 1 + i, &part, theme::TEXT, theme::BG);
+                    g.text(inner.x + 2, dy + 1 + i, &part, theme::text(), theme::bg());
                 }
             }
         }

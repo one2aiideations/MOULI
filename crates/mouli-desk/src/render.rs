@@ -16,7 +16,7 @@ use mouli_screen::typeface::{ui, ui_medium, ui_small};
 /// The picture shown while the system starts: the name large in the middle of the wallpaper, a
 /// line of text under it, and a thin bar showing `progress` (0 to 100) of the way through.
 pub fn splash(width: usize, height: usize, line: &str, progress: u32) -> Canvas {
-    let mut c = canvas(width, height, WALLPAPER);
+    let mut c = canvas(width, height, wallpaper());
     let (w, h) = (width as i32, height as i32);
     // The name, drawn small and enlarged so it stays sharp at any size.
     let face = ui_medium();
@@ -24,9 +24,9 @@ pub fn splash(width: usize, height: usize, line: &str, progress: u32) -> Canvas 
     let mut small = canvas(
         (text_width(face, word) + 2) as usize,
         face.line_height as usize + 2,
-        WALLPAPER,
+        wallpaper(),
     );
-    text(&mut small, face, 1, 1, word, ON_SURFACE);
+    text(&mut small, face, 1, 1, word, on_surface());
     let k = (width / small.width.max(1) / 4).clamp(1, 8);
     let big = small.scaled(k);
     let (bw, bh) = (big.width as i32, big.height as i32);
@@ -40,7 +40,7 @@ pub fn splash(width: usize, height: usize, line: &str, progress: u32) -> Canvas 
         (w - lw) / 2,
         y + bh + 20,
         line,
-        ON_SURFACE_DIM,
+        on_surface_dim(),
     );
     // The bar.
     let bar_w = (w / 3).max(120);
@@ -50,15 +50,18 @@ pub fn splash(width: usize, height: usize, line: &str, progress: u32) -> Canvas 
         bar_w,
         4,
     );
-    fill(&mut c, bar, OUTLINE);
+    fill(&mut c, bar, track());
+    if classic() {
+        outline(&mut c, bar, edge());
+    }
     let done = (i64::from(bar_w) * i64::from(progress.min(100)) / 100) as i32;
-    fill(&mut c, Rect::new(bar.x, bar.y, done, 4), PRIMARY_FILL);
+    fill(&mut c, Rect::new(bar.x, bar.y, done, 4), primary_fill());
     c
 }
 
 /// A filled primary button with a centred label.
 fn button(c: &mut Canvas, r: Rect, label: &str) {
-    fill(c, r, PRIMARY_FILL);
+    fill(c, r, primary_fill());
     let face = ui_medium();
     let w = text_width(face, label);
     text(
@@ -67,24 +70,36 @@ fn button(c: &mut Canvas, r: Rect, label: &str) {
         r.x + (r.w - w) / 2,
         r.y + (r.h - face.line_height) / 2,
         label,
-        ON_PRIMARY,
+        on_primary(),
     );
 }
 
 fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
     let o = w.outer();
     shadow(c, o);
-    fill(c, o, SURFACE);
-    outline(c, o, if active { OUTLINE_ACTIVE } else { OUTLINE });
+    fill(c, o, surface());
+    outline(c, o, if active { edge_active() } else { edge() });
+    if classic() {
+        // A second line just outside makes the 2-pixel border without moving the contents.
+        outline(
+            c,
+            Rect::new(o.x - 1, o.y - 1, o.w + 2, o.h + 2),
+            edge_active(),
+        );
+    }
 
     // Title bar: raised when it is the front window.
     let t = w.title_bar();
-    fill(c, t, if active { SURFACE_HIGH } else { SURFACE });
-    hline(c, t.x, t.bottom(), t.w, OUTLINE);
+    fill(c, t, if active { title_active() } else { surface() });
+    hline(c, t.x, t.bottom(), t.w, edge());
     let face = ui_medium();
     let title = w.tab.label();
     let tw = text_width(face, title);
-    let colour = if active { ON_SURFACE } else { ON_SURFACE_DIM };
+    let colour = if active {
+        on_title_active()
+    } else {
+        on_surface_dim()
+    };
     text(
         c,
         face,
@@ -101,22 +116,22 @@ fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
             c,
             (b.x + m, b.y + m),
             (b.right() - m - 1, b.bottom() - m - 1),
-            ON_SURFACE,
+            on_title_active(),
         );
         line(
             c,
             (b.right() - m - 1, b.y + m),
             (b.x + m, b.bottom() - m - 1),
-            ON_SURFACE,
+            on_title_active(),
         );
         let z = w.zoom_box();
         if w.zoomed {
-            outline(c, Rect::new(z.x + 3, z.y + 5, 8, 8), ON_SURFACE);
-            hline(c, z.x + 6, z.y + 3, 7, ON_SURFACE);
-            vline(c, z.x + 12, z.y + 3, 7, ON_SURFACE);
+            outline(c, Rect::new(z.x + 3, z.y + 5, 8, 8), on_title_active());
+            hline(c, z.x + 6, z.y + 3, 7, on_title_active());
+            vline(c, z.x + 12, z.y + 3, 7, on_title_active());
         } else {
-            outline(c, Rect::new(z.x + 3, z.y + 3, 10, 10), ON_SURFACE);
-            hline(c, z.x + 3, z.y + 4, 10, ON_SURFACE);
+            outline(c, Rect::new(z.x + 3, z.y + 3, 10, 10), on_title_active());
+            hline(c, z.x + 3, z.y + 4, 10, on_title_active());
         }
     }
 
@@ -148,8 +163,8 @@ fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
 
     // The strip under it: key hints, and the grow handle.
     let s = w.status_strip();
-    fill(c, s, SURFACE);
-    hline(c, s.x, s.y, s.w, OUTLINE);
+    fill(c, s, surface());
+    hline(c, s.x, s.y, s.w, edge());
     let small = ui_small();
     let hints = shell.screen(w.tab).hints();
     let room = s.w - STATUS_H - 16;
@@ -166,7 +181,7 @@ fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
         s.x + 12,
         s.y + (STATUS_H - small.line_height) / 2,
         &shown,
-        ON_SURFACE_DIM,
+        on_surface_dim(),
     );
     let g = w.grow_box();
     for i in 0..3 {
@@ -175,7 +190,7 @@ fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
             c,
             (g.right() - 3, g.bottom() - off),
             (g.right() - off, g.bottom() - 3),
-            ON_SURFACE_DIM,
+            on_surface_dim(),
         );
     }
 }
@@ -183,8 +198,8 @@ fn draw_window(c: &mut Canvas, w: &Window, active: bool, shell: &Shell) {
 fn draw_alert(c: &mut Canvas, d: &Desktop, alert: &Alert) {
     let (r, buttons) = d.alert_layout(alert);
     shadow(c, r);
-    fill(c, r, SURFACE_HIGH);
-    outline(c, r, OUTLINE_ACTIVE);
+    fill(c, r, surface_high());
+    outline(c, r, edge_active());
     let (head, body) = (ui_medium(), ui());
     for (i, line) in alert.lines.iter().enumerate() {
         let face = if i == 0 && alert.lines.len() > 1 {
@@ -193,9 +208,9 @@ fn draw_alert(c: &mut Canvas, d: &Desktop, alert: &Alert) {
             body
         };
         let colour = if i == 0 && alert.lines.len() > 1 {
-            PRIMARY
+            primary()
         } else {
-            ON_SURFACE
+            on_surface()
         };
         text(c, face, r.x + 28, r.y + 24 + i as i32 * 22, line, colour);
     }
@@ -228,7 +243,7 @@ fn draw_icons(c: &mut Canvas, d: &Desktop) {
         let selected = d.selected_icon == Some(i);
         let ix = r.x + (r.w - 32) / 2;
         if selected {
-            fill_alpha(c, Rect::new(ix - 5, r.y - 5, 42, 42), PRIMARY, 60);
+            fill_alpha(c, Rect::new(ix - 5, r.y - 5, 42, 42), primary(), 60);
         }
         sprite(c, ix, r.y, art, &ICON_PALETTE, 2);
         let lw = text_width(face, spot.label);
@@ -238,12 +253,12 @@ fn draw_icons(c: &mut Canvas, d: &Desktop) {
             fill(
                 c,
                 Rect::new(lx - 5, ly - 1, lw + 10, face.line_height + 2),
-                PRIMARY_FILL,
+                primary_fill(),
             );
-            text(c, face, lx, ly, spot.label, ON_PRIMARY);
+            text(c, face, lx, ly, spot.label, on_primary());
         } else {
             text(c, face, lx + 1, ly + 1, spot.label, BLACK);
-            text(c, face, lx, ly, spot.label, ON_SURFACE);
+            text(c, face, lx, ly, spot.label, on_surface());
         }
     }
 }
@@ -252,7 +267,7 @@ impl Desktop {
     /// Draws the whole desktop: the wallpaper, icons, windows, menu bar, any open menu or dialog,
     /// and the pointer.
     pub fn render(&self, shell: &Shell) -> Canvas {
-        let mut c = canvas(self.width as usize, self.height as usize, WALLPAPER);
+        let mut c = canvas(self.width as usize, self.height as usize, wallpaper());
         draw_icons(&mut c, self);
         let front = self.wm.top().map(|win| win.id);
         for win in &self.wm.windows {
@@ -277,21 +292,30 @@ mod splash_tests {
 
     #[test]
     fn the_splash_fills_the_screen_shows_the_name_and_the_progress() {
-        let c = splash(800, 600, "Starting", 50);
-        assert_eq!((c.width, c.height), (800, 600));
-        let at = |pct, colour| {
-            let c = splash(800, 600, "Starting", pct);
-            c.pixels.iter().filter(|&&p| p == colour).count()
-        };
-        assert!(at(50, ON_SURFACE) > 100, "the name is drawn");
-        assert_eq!(at(0, PRIMARY_FILL), 0);
-        assert!(at(50, PRIMARY_FILL) > 0 && at(100, PRIMARY_FILL) > at(50, PRIMARY_FILL));
-        assert_eq!(
-            at(500, PRIMARY_FILL),
-            at(100, PRIMARY_FILL),
-            "progress is capped"
-        );
-        // A tiny screen does not panic.
-        let _ = splash(10, 10, "x", 10);
+        use mouli_screen::grid::theme::{set_mode_here, Mode};
+        for mode in [Mode::Classic, Mode::Dark] {
+            set_mode_here(Some(mode));
+            let c = splash(800, 600, "Starting", 50);
+            assert_eq!((c.width, c.height), (800, 600));
+            let at = |pct, colour| {
+                let c = splash(800, 600, "Starting", pct);
+                c.pixels.iter().filter(|&&p| p == colour).count()
+            };
+            assert!(at(50, on_surface()) > 100, "{mode:?}: the name is drawn");
+            // The bar's fill grows with the progress, and is capped at 100.
+            assert!(
+                at(50, primary_fill()) > at(0, primary_fill())
+                    && at(100, primary_fill()) > at(50, primary_fill()),
+                "{mode:?}"
+            );
+            assert_eq!(
+                at(500, primary_fill()),
+                at(100, primary_fill()),
+                "{mode:?}: progress is capped"
+            );
+            // A tiny screen does not panic.
+            let _ = splash(10, 10, "x", 10);
+        }
+        set_mode_here(None);
     }
 }

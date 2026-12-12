@@ -48,9 +48,13 @@ pub fn fill_alpha(c: &mut Canvas, r: Rect, colour: u32, alpha: u8) {
     }
 }
 
-/// A soft elevation shadow under `r`, as Material Design draws it: a few dark layers that grow
-/// outward and fade, shifted down.
+/// The shadow under `r`. Dark: soft Material elevation, a few dark layers that grow outward and
+/// fade, shifted down. Classic: a hard black block offset 4 pixels down and right.
 pub fn shadow(c: &mut Canvas, r: Rect) {
+    if crate::theme::classic() {
+        fill(c, Rect::new(r.x + 4, r.y + 4, r.w, r.h), 0);
+        return;
+    }
     for (grow, down, alpha) in [(10, 8, 14u8), (6, 5, 22), (3, 3, 30), (1, 1, 40)] {
         fill_alpha(
             c,
