@@ -83,9 +83,9 @@ pub fn analyse_gguf(file: &[u8]) -> Result<Vec<LayerAnalysis>, SliceError> {
         .architecture()
         .map_err(|e| unreadable("architecture", &e))?
         .to_string();
-    if arch != "llama" && arch != "qwen2" {
+    if !matches!(arch.as_str(), "llama" | "qwen2" | "gemma4") {
         return Err(SliceError::BadParameter(
-            "architecture must be llama or qwen2",
+            "architecture must be llama, qwen2 or gemma4",
         ));
     }
     let get = |suffix: &str| -> Result<usize, SliceError> {

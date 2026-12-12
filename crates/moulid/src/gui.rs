@@ -1624,6 +1624,8 @@ where
         }
     };
     let mut steps = 0usize;
+    // Answers started before a lock that have not finished; what they send is dropped.
+    let mut stale_replies = 0u32;
     if let Some(w) = graph.warning.take() {
         device.shell.chat.push(Role::Notice, &w);
     }
@@ -1686,15 +1688,19 @@ where
                 Ok(first) => batch.push(first),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if idle.due(Instant::now()) {
-                        if device.has_accounts() && !device.is_locked() {
-                            // Blanking also locks: the next person has to sign in, and does not
-                            // see the last person's windows or conversation.
-                            device.record_event("lock", "-", "idle");
-                            device.lock();
+                        // Blanking also locks: the next person has to sign in, and does not
+                        // see the last person's windows or conversation.
+                        let was_busy = device.shell.chat.busy;
+                        if lock_for_idle(&mut device, &mut desktop) {
                             history = fresh(&system_text);
                             steps = 0;
                             graph.new_conversation(unix_now());
-                            desktop.cover(&mut device.shell);
+                            if was_busy {
+                                // The answer still being written belongs to the last person: stop
+                                // it and drop whatever it still sends.
+                                cancel.store(true, Ordering::SeqCst);
+                                stale_replies += 1;
+                            }
                         }
                         let (bw, bh) = display.size();
                         display.present(&Canvas {
@@ -1727,6 +1733,14 @@ where
                 // Locked: the pointer does nothing, and keys go only to the sign-in conversation
                 // (no other window, menu, screenshot or setting can be reached).
                 Ev::Mouse(_) if device.is_locked() => Action::None,
+                Ev::Piece(_) if device.is_locked() || stale_replies > 0 => Action::None,
+                Ev::Reply(_) if device.is_locked() || stale_replies > 0 => {
+                    // An answer for someone who has since been locked out: never shown.
+                    stale_replies = stale_replies.saturating_sub(1);
+                    cancel.store(false, Ordering::SeqCst);
+                    speed.finish();
+                    Action::None
+                }
                 Ev::Key(k) if device.is_locked() => {
                     match device.on_key(k) {
                         Outcome::Quit => return Ok(End::Quit),
@@ -2105,6 +2119,20 @@ where
             display.present(&shape(desktop.render(&device.shell), view))?;
         }
     }
+}
+
+/// Locks the device because the screen went idle, when there are accounts to sign in with.
+/// Returns whether it locked: the lock is written to the audit log, the conversation is cleared and
+/// the desktop is left showing only the sign-in window.
+fn lock_for_idle(device: &mut Device<NoRoute>, desktop: &mut Desktop) -> bool {
+    if !device.has_accounts() || device.is_locked() {
+        return false;
+    }
+    device.record_event("lock", "-", "idle");
+    device.lock();
+    device.shell.chat.busy = false;
+    desktop.cover(&mut device.shell);
+    true
 }
 
 /// Fills the Storage window from the data disk (or shows that there is none).
@@ -3594,6 +3622,10 @@ mod tests {
 
     /// Runs the desktop on `device`, feeds it `keys`, and returns the fingerprints of the pictures.
     fn pictures_after(device: Device<NoRoute>, keys: Vec<Key>) -> Vec<u64> {
+        pictures_after_events(device, keys.into_iter().map(Ev::Key).collect())
+    }
+
+    fn pictures_after_events(device: Device<NoRoute>, events: Vec<Ev>) -> Vec<u64> {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (tx, rx) = channel();
         let session = Session::new(Prints(seen.clone()), tx.clone(), rx, device);
@@ -3607,8 +3639,8 @@ mod tests {
                 }
             };
             wait_for(1);
-            for (i, k) in keys.into_iter().enumerate() {
-                t2.send(Ev::Key(k)).unwrap();
+            for (i, ev) in events.into_iter().enumerate() {
+                t2.send(ev).unwrap();
                 wait_for(i + 2);
             }
             t2.send(Ev::Terminate).unwrap();
@@ -3657,6 +3689,82 @@ mod tests {
             plain(vec![Key::Esc, Key::Ctrl('b'), Key::Ctrl('o'), Key::F(3)]),
             plain(vec![Key::Esc, Key::Esc, Key::Esc, Key::Esc])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A data dir with one owner account (passphrase `PASS`), as `/passwd` sets it up.
+    fn dir_with_owner(tag: &str) -> std::path::PathBuf {
+        let dir = tmp(tag);
+        let mut d = build_device(Some(&dir)).unwrap();
+        d.on_key(Key::F(1));
+        for line in ["/passwd", "correct horse battery"] {
+            for c in line.chars() {
+                d.on_key(Key::Char(c));
+            }
+            d.on_key(Key::Enter);
+        }
+        assert!(d.has_accounts());
+        dir
+    }
+
+    #[test]
+    fn an_answer_arriving_for_a_locked_device_is_never_shown() {
+        let dir = dir_with_owner("stale");
+        let last = |events: Vec<Ev>| {
+            *pictures_after_events(build_device(Some(&dir)).unwrap(), events)
+                .last()
+                .unwrap()
+        };
+        let harmless = last(vec![
+            Ev::Key(Key::Esc),
+            Ev::Key(Key::Esc),
+            Ev::Key(Key::Esc),
+        ]);
+        let with_answer = last(vec![
+            Ev::Key(Key::Esc),
+            Ev::Piece("the secret plan".into()),
+            Ev::Reply(Ok("the secret plan".into())),
+        ]);
+        assert_eq!(with_answer, harmless, "a locked screen showed an answer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn going_idle_locks_only_when_there_are_accounts_and_clears_the_screen() {
+        // No accounts: nothing to lock against.
+        let mut open = build_device(None).unwrap();
+        let mut desk = Desktop::new(800, 600);
+        desk.open(&mut open.shell, Tab::Browser);
+        assert!(!lock_for_idle(&mut open, &mut desk));
+        assert!(!open.is_locked());
+        assert_eq!(desk.wm.windows.len(), 1);
+        // With accounts, once signed in.
+        let dir = dir_with_owner("idlelock");
+        let mut d = build_device(Some(&dir)).unwrap();
+        assert!(d.is_locked());
+        for line in ["/signin owner", "correct horse battery"] {
+            for c in line.chars() {
+                d.on_key(Key::Char(c));
+            }
+            d.on_key(Key::Enter);
+        }
+        assert!(!d.is_locked());
+        let mut desk = Desktop::new(800, 600);
+        desk.open(&mut d.shell, Tab::Settings);
+        desk.open(&mut d.shell, Tab::Browser);
+        d.shell.chat.busy = true;
+        assert!(lock_for_idle(&mut d, &mut desk));
+        assert!(d.is_locked() && !d.shell.chat.busy);
+        assert_eq!(desk.wm.windows.len(), 1);
+        assert_eq!(desk.wm.windows[0].tab, Tab::Chat);
+        assert!(d
+            .shell
+            .audit
+            .rows
+            .iter()
+            .any(|r| r.action == "lock" && r.outcome == "idle"));
+        // Already locked: nothing more happens.
+        assert!(!lock_for_idle(&mut d, &mut desk));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

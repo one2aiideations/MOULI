@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 sha2 = "0.10"
 mouli-llm = { path = "../mouli-llm" }
+mouli-systems = { path = "../mouli-systems" }
+
+[dev-dependencies]
+mouli-slice = { path = "../mouli-slice" }

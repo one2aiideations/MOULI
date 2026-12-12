@@ -17,7 +17,14 @@ fn main() {
     let num = |i: usize, d: usize| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (np, ng, reps) = (num(2, 64), num(3, 16), num(4, 2));
     let t = Instant::now();
-    let model = Model::open(path).expect("open model");
+    // MOULI_STREAM_MB=n reads weights on demand with an n MB budget instead of mapping the file.
+    let model = match std::env::var("MOULI_STREAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(mb) => Model::open_streamed(path, mb << 20).expect("open model"),
+        None => Model::open(path).expect("open model"),
+    };
     println!(
         "opened in {:.2}s: {:?}",
         t.elapsed().as_secs_f64(),
@@ -32,7 +39,16 @@ fn main() {
     for _ in 0..reps {
         let mut s = Session::new(&model, np + ng + 1).expect("session");
         let t = Instant::now();
-        let mut logits = s.prefill(&prompt).expect("prefill").to_vec();
+        // MOULI_STEPWISE=1 feeds the prompt one token at a time (to compare with batching).
+        let mut logits = if std::env::var_os("MOULI_STEPWISE").is_some() {
+            let mut l = Vec::new();
+            for &tok in &prompt {
+                l = s.forward(tok).expect("forward").to_vec();
+            }
+            l
+        } else {
+            s.prefill(&prompt).expect("prefill").to_vec()
+        };
         pp.push(np as f64 / t.elapsed().as_secs_f64());
         let t = Instant::now();
         let mut out = Vec::new();

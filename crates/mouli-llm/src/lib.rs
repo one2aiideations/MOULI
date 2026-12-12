@@ -2369,17 +2369,21 @@ pub mod gguf {
                 }
 
                 let data_start = align_up(out.len() as u64, alignment)?;
+                // Reserve the whole file up front and free each tensor as soon as it is copied,
+                // so the peak is about one copy of the model, not two.
+                out.reserve(usize::try_from(data_start.saturating_add(cursor)).unwrap_or(0));
                 pad_to(
                     &mut out,
                     usize::try_from(data_start).map_err(|_| GgufError::Overflow)?,
                 );
-                for (t, offset) in self.tensors.iter().zip(offsets) {
+                for (t, offset) in self.tensors.into_iter().zip(offsets) {
                     let at = data_start.checked_add(offset).ok_or(GgufError::Overflow)?;
                     pad_to(
                         &mut out,
                         usize::try_from(at).map_err(|_| GgufError::Overflow)?,
                     );
                     out.extend_from_slice(&t.data);
+                    drop(t);
                 }
                 Ok(out)
             }
@@ -3619,8 +3623,10 @@ pub mod quant {
         } else {
             1
         };
+        let acts = int8::supports(ty, cols).then(|| int8::quantize_pair(x));
+        let acts = acts.as_ref();
         if threads <= 1 {
-            return matvec_rows(ty, bytes, row_bytes, cols, x, out);
+            return matvec_rows(ty, bytes, row_bytes, cols, x, acts, out);
         }
         // Each thread takes a run of whole rows; the result does not depend on how rows are split.
         let per = rows.div_ceil(threads);
@@ -3631,7 +3637,7 @@ pub mod quant {
                 .enumerate()
                 .map(|(i, o)| {
                     let part = &bytes[i * per * row_bytes..(i * per + o.len()) * row_bytes];
-                    s.spawn(move || matvec_rows(ty, part, row_bytes, cols, x, o))
+                    s.spawn(move || matvec_rows(ty, part, row_bytes, cols, x, acts, o))
                 })
                 .collect();
             for h in handles {
@@ -3682,9 +3688,22 @@ pub mod quant {
             1
         };
         let per = rows.div_ceil(threads);
+        let acts: Option<Vec<int8::Pair>> = int8::supports(ty, cols)
+            .then(|| xs.chunks_exact(cols).map(int8::quantize_pair).collect());
+        let acts = acts.as_deref();
         let part = |start: usize, end: usize| -> Result<Vec<f32>, QuantError> {
             let mut tmp = vec![0.0f32; cols];
             let mut local = vec![0.0f32; (end - start) * t];
+            if let Some(a) = acts {
+                int8::rows_dots(
+                    ty,
+                    &bytes[start * row_bytes..end * row_bytes],
+                    row_bytes,
+                    a,
+                    &mut local,
+                );
+                return Ok(local);
+            }
             for r in start..end {
                 dequantize(ty, &bytes[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
                 for ti in 0..t {
@@ -3818,8 +3837,20 @@ pub mod quant {
         row_bytes: usize,
         cols: usize,
         x: &[f32],
+        acts: Option<&int8::Pair>,
         out: &mut [f32],
     ) -> Result<(), QuantError> {
+        if let Some(a) = acts {
+            for (r, o) in out.iter_mut().enumerate() {
+                int8::row_dots(
+                    ty,
+                    &bytes[r * row_bytes..(r + 1) * row_bytes],
+                    std::slice::from_ref(a),
+                    std::slice::from_mut(o),
+                );
+            }
+            return Ok(());
+        }
         // The common formats are multiplied straight from their packed form; the rest are
         // expanded one row at a time.
         let fused: Option<RowDot> = match ty {
@@ -4000,6 +4031,882 @@ pub mod quant {
         }
     }
 
+    /// Integer dot products for the K-quant formats: the input vector is rounded to 8-bit
+    /// integers once per call (one scale per 256 values), each weight row is unpacked to small
+    /// integers a block at a time, and the multiply-adds run in integer arithmetic, which the
+    /// compiler turns into wide SIMD. The rounding of the input costs about a hundredth of a
+    /// percent of the result; it buys several times the speed.
+    mod int8 {
+        use super::kquant::scale_min;
+        use crate::quant::float::f16_to_f32;
+
+        /// Values per block.
+        pub(super) const BLOCK: usize = 256;
+
+        /// An input vector rounded to 8 bits.
+        pub(super) struct Acts {
+            /// Scale of each 256-block (value = scale * q).
+            d: Vec<f32>,
+            q: Vec<i8>,
+            /// Sum of `q` over each run of 16.
+            sums: Vec<i32>,
+            /// Sum of `q` over each run of 32.
+            s32: Vec<i32>,
+        }
+
+        pub(super) fn quantize(x: &[f32]) -> Acts {
+            let blocks = x.len() / BLOCK;
+            let mut a = Acts {
+                d: Vec::with_capacity(blocks),
+                q: vec![0; x.len()],
+                sums: vec![0; x.len() / 16],
+                s32: Vec::new(),
+            };
+            for (b, xb) in x.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let amax = xb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                if amax == 0.0 || !amax.is_finite() {
+                    a.d.push(0.0);
+                    continue;
+                }
+                let inv = 127.0 / amax;
+                a.d.push(amax / 127.0);
+                for (o, v) in a.q[b * BLOCK..(b + 1) * BLOCK].iter_mut().zip(xb) {
+                    *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+                for g in 0..16 {
+                    a.sums[b * 16 + g] = a.q[b * BLOCK + g * 16..b * BLOCK + g * 16 + 16]
+                        .iter()
+                        .map(|v| i32::from(*v))
+                        .sum();
+                }
+            }
+            a.s32 = a
+                .sums
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| p[0] + p[1])
+                .collect();
+            a
+        }
+
+        /// Whether to round the input once (faster, a little less exact) instead of twice:
+        /// set `MOULI_FAST=1`. One 8-bit pass moved the likelihood of a token by about 0.03 in
+        /// a real-model check against llama.cpp; two passes match the float result.
+        fn fast() -> bool {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var_os("MOULI_FAST").is_some())
+        }
+
+        /// One input vector as one or two 8-bit passes (see [`quantize_pair`]).
+        pub(super) struct Pair(Acts, Option<Acts>);
+
+        /// The input rounded twice: the second 8-bit pass rounds what the first left over, so
+        /// the pair stands for the input to about 16 bits. Both passes are summed by the caller.
+        pub(super) fn quantize_pair(x: &[f32]) -> Pair {
+            let first = quantize(x);
+            if fast() {
+                return Pair(first, None);
+            }
+            let rest: Vec<f32> = x
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v - first.d[i / BLOCK] * f32::from(first.q[i]))
+                .collect();
+            Pair(first, Some(quantize(&rest)))
+        }
+
+        /// One unpacked block: small integer weights, a scale and a minimum per run of 16.
+        struct Block {
+            w: [i8; BLOCK],
+            sc: [i32; 16],
+            mn: [i32; 16],
+            d: f32,
+            dmin: f32,
+        }
+
+        impl Block {
+            fn new() -> Block {
+                Block {
+                    w: [0; BLOCK],
+                    sc: [0; 16],
+                    mn: [0; 16],
+                    d: 0.0,
+                    dmin: 0.0,
+                }
+            }
+
+            fn q4_k(&mut self, b: &[u8; 144]) {
+                self.d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                self.dmin = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                for c in 0..4 {
+                    let q = &b[16 + c * 32..48 + c * 32];
+                    for l in 0..32 {
+                        self.w[c * 64 + l] = (q[l] & 0xf) as i8;
+                        self.w[c * 64 + 32 + l] = (q[l] >> 4) as i8;
+                    }
+                    for k in 0..2 {
+                        let (sc, m) = scale_min(2 * c + k, &b[4..16]);
+                        for g in 0..2 {
+                            self.sc[4 * c + 2 * k + g] = i32::from(sc);
+                            self.mn[4 * c + 2 * k + g] = i32::from(m);
+                        }
+                    }
+                }
+            }
+
+            fn q6_k(&mut self, b: &[u8; 210]) {
+                self.d = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
+                self.dmin = 0.0;
+                self.mn = [0; 16];
+                for half in 0..2 {
+                    let ql = &b[half * 64..half * 64 + 64];
+                    let qh = &b[128 + half * 32..128 + half * 32 + 32];
+                    let o = half * 128;
+                    for l in 0..32 {
+                        let hb = qh[l];
+                        self.w[o + l] = (((ql[l] & 0xf) | ((hb & 3) << 4)) as i8) - 32;
+                        self.w[o + 32 + l] =
+                            (((ql[l + 32] & 0xf) | (((hb >> 2) & 3) << 4)) as i8) - 32;
+                        self.w[o + 64 + l] = (((ql[l] >> 4) | (((hb >> 4) & 3) << 4)) as i8) - 32;
+                        self.w[o + 96 + l] =
+                            (((ql[l + 32] >> 4) | (((hb >> 6) & 3) << 4)) as i8) - 32;
+                    }
+                    for g in 0..8 {
+                        self.sc[half * 8 + g] = i32::from(b[192 + half * 8 + g] as i8);
+                    }
+                }
+            }
+
+            /// The integer parts of this block's dot product with a block of rounded input:
+            /// the scaled sum of products, and the scaled sum of the input (for the minimums).
+            fn ints(&self, q: &[i8], sums: &[i32]) -> (i32, i32) {
+                let (mut isum, mut msum) = (0i32, 0i32);
+                for g in 0..16 {
+                    let (w, x) = (&self.w[g * 16..g * 16 + 16], &q[g * 16..g * 16 + 16]);
+                    let mut s = 0i32;
+                    for l in 0..16 {
+                        s += i32::from(i16::from(w[l]) * i16::from(x[l]));
+                    }
+                    isum += self.sc[g] * s;
+                    msum += self.mn[g] * sums[g];
+                }
+                (isum, msum)
+            }
+
+            /// This block's dot product with block `bi` of `a`.
+            fn dot(&self, a: &Acts, bi: usize) -> f32 {
+                let (isum, msum) = self.ints(
+                    &a.q[bi * BLOCK..(bi + 1) * BLOCK],
+                    &a.sums[bi * 16..bi * 16 + 16],
+                );
+                a.d[bi] * (self.d * isum as f32 - self.dmin * msum as f32)
+            }
+        }
+
+        /// Whether the integer path handles this format at this width.
+        pub(super) fn supports(ty: super::GgmlType, cols: usize) -> bool {
+            matches!(ty, super::GgmlType::Q4_K | super::GgmlType::Q6_K)
+                && cols.is_multiple_of(BLOCK)
+        }
+
+        /// The dot products of one packed row with every vector in `acts`, written to `out`.
+        pub(super) fn row_dots(ty: super::GgmlType, row: &[u8], acts: &[Pair], out: &mut [f32]) {
+            const PER: usize = 16;
+            for (group, outs) in acts.chunks(PER).zip(out.chunks_mut(PER)) {
+                let flat: Vec<&Acts> = group
+                    .iter()
+                    .flat_map(|p| std::iter::once(&p.0).chain(p.1.as_ref()))
+                    .collect();
+                let mut tmp = [0.0f32; 2 * PER];
+                row_dots_flat(ty, row, &flat, &mut tmp[..flat.len()]);
+                let mut at = 0;
+                for (p, o) in group.iter().zip(outs.iter_mut()) {
+                    *o = tmp[at] + if p.1.is_some() { tmp[at + 1] } else { 0.0 };
+                    at += 1 + usize::from(p.1.is_some());
+                }
+            }
+        }
+
+        /// The dot products of every row in `bytes` (each `row_bytes` long) with every vector
+        /// in `acts`: `out[r * acts.len() + k]`. Several rows share each pass over the inputs, so
+        /// the inputs stay in the CPU's fastest cache.
+        pub(super) fn rows_dots(
+            ty: super::GgmlType,
+            bytes: &[u8],
+            row_bytes: usize,
+            acts: &[Pair],
+            out: &mut [f32],
+        ) {
+            let t = acts.len();
+            let nrows = bytes.len() / row_bytes.max(1);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let flat: Vec<&Acts> = acts
+                    .iter()
+                    .flat_map(|p| std::iter::once(&p.0).chain(p.1.as_ref()))
+                    .collect();
+                let nf = flat.len();
+                let mut tmp = vec![0.0f32; nrows * nf];
+                if simd::rows(
+                    ty == super::GgmlType::Q4_K,
+                    bytes,
+                    row_bytes,
+                    nrows,
+                    &flat,
+                    &mut tmp,
+                ) {
+                    for r in 0..nrows {
+                        let mut at = r * nf;
+                        for (p, o) in acts.iter().zip(&mut out[r * t..(r + 1) * t]) {
+                            *o = tmp[at] + if p.1.is_some() { tmp[at + 1] } else { 0.0 };
+                            at += 1 + usize::from(p.1.is_some());
+                        }
+                    }
+                    return;
+                }
+            }
+            for r in 0..nrows {
+                row_dots(
+                    ty,
+                    &bytes[r * row_bytes..(r + 1) * row_bytes],
+                    acts,
+                    &mut out[r * t..(r + 1) * t],
+                );
+            }
+        }
+
+        fn row_dots_flat(ty: super::GgmlType, row: &[u8], acts: &[&Acts], out: &mut [f32]) {
+            out.iter_mut().for_each(|o| *o = 0.0);
+            let q4 = ty == super::GgmlType::Q4_K;
+            let size = if q4 { 144 } else { 210 };
+            #[cfg(target_arch = "x86_64")]
+            if simd::row(q4, row, acts, out) {
+                return;
+            }
+            let mut blk = Block::new();
+            for (bi, raw) in row.chunks_exact(size).enumerate() {
+                if let Ok(b) = <&[u8; 144]>::try_from(raw) {
+                    blk.q4_k(b);
+                } else if let Ok(b) = <&[u8; 210]>::try_from(raw) {
+                    blk.q6_k(b);
+                }
+                for (o, a) in out.iter_mut().zip(acts) {
+                    *o += blk.dot(a, bi);
+                }
+            }
+        }
+
+        fn h(b: &[u8], at: usize) -> f32 {
+            f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+        }
+
+        /// AVX2 versions of the block dot products. This is the only unsafe code in the
+        /// kernels: it is entered only after the CPU is checked for AVX2, and every pointer
+        /// comes from a fixed-size array, so each load stays inside the block it reads.
+        /// The per-block integers equal the portable code's exactly (tested).
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unsafe_code)]
+        mod simd {
+            use super::super::kquant::scale_min;
+            use super::{h, Acts, BLOCK};
+            use std::arch::x86_64::{
+                __m128, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
+                _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps,
+                _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mul_ps,
+                _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi16, _mm256_set1_epi8,
+                _mm256_set1_ps, _mm256_set_m128i, _mm256_setzero_ps, _mm256_setzero_si256,
+                _mm256_slli_epi16, _mm256_srli_epi16, _mm256_sub_ps, _mm_add_ps, _mm_cvtss_f32,
+                _mm_movehl_ps, _mm_set1_epi16, _mm_shuffle_ps,
+            };
+
+            pub(super) fn available() -> bool {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+
+            /// The dot products of one packed row with every vector in `acts`.
+            /// Returns false (and writes nothing) if this CPU or row cannot use it.
+            pub(super) fn row(q4: bool, raw: &[u8], acts: &[&Acts], out: &mut [f32]) -> bool {
+                let size = if q4 { 144 } else { 210 };
+                let nb = raw.len() / size;
+                if nb == 0 || !available() {
+                    return false;
+                }
+                // SAFETY: AVX2 was just confirmed; the pointers below stay inside `raw` and
+                // the blocks of each input vector.
+                unsafe {
+                    if q4 {
+                        row_q4_k(raw, acts, out);
+                    } else {
+                        row_q6_k(raw, acts, out);
+                    }
+                }
+                true
+            }
+
+            /// Rows handled together, so each pass over the inputs serves all of them.
+            const ROWS: usize = 4;
+
+            /// Like [`row`] for `nrows` consecutive rows: `out[r * acts.len() + k]`.
+            pub(super) fn rows(
+                q4: bool,
+                raw: &[u8],
+                row_bytes: usize,
+                nrows: usize,
+                acts: &[&Acts],
+                out: &mut [f32],
+            ) -> bool {
+                let size = if q4 { 144 } else { 210 };
+                if row_bytes < size || !available() || raw.len() < nrows * row_bytes {
+                    return false;
+                }
+                // SAFETY: AVX2 was just confirmed; the pointers stay inside `raw` and the
+                // blocks of each input vector.
+                unsafe {
+                    if q4 {
+                        rows_q4_k(raw, row_bytes, nrows, acts, out);
+                    } else {
+                        rows_q6_k(raw, row_bytes, nrows, acts, out);
+                    }
+                }
+                true
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn rows_q4_k(
+                raw: &[u8],
+                row_bytes: usize,
+                nrows: usize,
+                acts: &[&Acts],
+                out: &mut [f32],
+            ) {
+                let na = acts.len();
+                let nb = row_bytes / 144;
+                for rb in (0..nrows).step_by(ROWS) {
+                    let rn = ROWS.min(nrows - rb);
+                    for (gi, group) in acts.chunks(GROUP).enumerate() {
+                        let mut facc = [[_mm256_setzero_ps(); GROUP]; ROWS];
+                        let mut mvec = [[_mm256_setzero_ps(); GROUP]; ROWS];
+                        for bi in 0..nb {
+                            for r in 0..rn {
+                                let at = (rb + r) * row_bytes + bi * 144;
+                                let Ok(b) = <&[u8; 144]>::try_from(&raw[at..at + 144]) else {
+                                    continue;
+                                };
+                                let (sc, mn) = q4_scales(b);
+                                let (d, dmin) = (h(b, 0), h(b, 2));
+                                let w = q4_k_unpack(b);
+                                let scv: [__m256i; 8] =
+                                    std::array::from_fn(|j| _mm256_set1_epi16(sc[j]));
+                                let mnv = _mm256_loadu_si256(mn.as_ptr().cast());
+                                for (k, a) in group.iter().enumerate() {
+                                    let Ok(q) = <&[i8; BLOCK]>::try_from(
+                                        &a.q[bi * BLOCK..(bi + 1) * BLOCK],
+                                    ) else {
+                                        continue;
+                                    };
+                                    let lanes = q4_k_lanes_with(&w, q, &scv);
+                                    facc[r][k] = _mm256_add_ps(
+                                        facc[r][k],
+                                        _mm256_mul_ps(
+                                            _mm256_cvtepi32_ps(lanes),
+                                            _mm256_set1_ps(a.d[bi] * d),
+                                        ),
+                                    );
+                                    let Ok(s32) = <&[i32; 8]>::try_from(&a.s32[bi * 8..bi * 8 + 8])
+                                    else {
+                                        continue;
+                                    };
+                                    let ms = _mm256_cvtepi32_ps(_mm256_mullo_epi32(
+                                        mnv,
+                                        _mm256_loadu_si256(s32.as_ptr().cast()),
+                                    ));
+                                    mvec[r][k] = _mm256_add_ps(
+                                        mvec[r][k],
+                                        _mm256_mul_ps(ms, _mm256_set1_ps(a.d[bi] * dmin)),
+                                    );
+                                }
+                            }
+                        }
+                        for r in 0..rn {
+                            for k in 0..group.len() {
+                                out[(rb + r) * na + gi * GROUP + k] =
+                                    hsum_f(_mm256_sub_ps(facc[r][k], mvec[r][k]));
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// A Q6_K block's weights as eight 32-byte vectors of 6-bit values (before the -32
+            /// offset), with each vector's scale pair, and the sixteen scales as integers.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q6_k_unpack(b: &[u8; 210]) -> ([__m256i; 8], [__m256i; 8], [__m256i; 2]) {
+                let m4 = _mm256_set1_epi8(0x0f);
+                let m30 = _mm256_set1_epi8(0x30);
+                let mut w = [_mm256_setzero_si256(); 8];
+                let mut scv = [_mm256_setzero_si256(); 8];
+                for half in 0..2 {
+                    let ql0 = _mm256_loadu_si256(b.as_ptr().add(half * 64).cast());
+                    let ql1 = _mm256_loadu_si256(b.as_ptr().add(half * 64 + 32).cast());
+                    let qh = _mm256_loadu_si256(b.as_ptr().add(128 + half * 32).cast());
+                    let v = [
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql0, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<4>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql1, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<2>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
+                            _mm256_and_si256(qh, m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
+                            _mm256_and_si256(_mm256_srli_epi16::<2>(qh), m30),
+                        ),
+                    ];
+                    for (k, vv) in v.into_iter().enumerate() {
+                        let g = half * 8 + 2 * k;
+                        let (sa, sb) = (i16::from(b[192 + g] as i8), i16::from(b[193 + g] as i8));
+                        w[half * 4 + k] = vv;
+                        scv[half * 4 + k] =
+                            _mm256_set_m128i(_mm_set1_epi16(sb), _mm_set1_epi16(sa));
+                    }
+                }
+                let sc: [i32; 16] = std::array::from_fn(|g| i32::from(b[192 + g] as i8));
+                (
+                    w,
+                    scv,
+                    [
+                        _mm256_loadu_si256(sc.as_ptr().cast()),
+                        _mm256_loadu_si256(sc.as_ptr().add(8).cast()),
+                    ],
+                )
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn rows_q6_k(
+                raw: &[u8],
+                row_bytes: usize,
+                nrows: usize,
+                acts: &[&Acts],
+                out: &mut [f32],
+            ) {
+                let na = acts.len();
+                let nb = row_bytes / 210;
+                for rb in (0..nrows).step_by(ROWS) {
+                    let rn = ROWS.min(nrows - rb);
+                    for (gi, group) in acts.chunks(GROUP).enumerate() {
+                        let mut facc = [[_mm256_setzero_ps(); GROUP]; ROWS];
+                        let mut cvec = [[_mm256_setzero_ps(); GROUP]; ROWS];
+                        for bi in 0..nb {
+                            for r in 0..rn {
+                                let at = (rb + r) * row_bytes + bi * 210;
+                                let Ok(b) = <&[u8; 210]>::try_from(&raw[at..at + 210]) else {
+                                    continue;
+                                };
+                                let d = h(b, 208);
+                                let (w, scv, sc32) = q6_k_unpack(b);
+                                for (k, a) in group.iter().enumerate() {
+                                    let Ok(q) = <&[i8; BLOCK]>::try_from(
+                                        &a.q[bi * BLOCK..(bi + 1) * BLOCK],
+                                    ) else {
+                                        continue;
+                                    };
+                                    let mut acc = _mm256_setzero_si256();
+                                    for j in 0..8 {
+                                        let x = _mm256_loadu_si256(q.as_ptr().add(j * 32).cast());
+                                        acc = _mm256_add_epi32(
+                                            acc,
+                                            _mm256_madd_epi16(
+                                                _mm256_maddubs_epi16(w[j], x),
+                                                scv[j],
+                                            ),
+                                        );
+                                    }
+                                    let sums = &a.sums[bi * 16..bi * 16 + 16];
+                                    let corr = _mm256_add_epi32(
+                                        _mm256_mullo_epi32(
+                                            sc32[0],
+                                            _mm256_loadu_si256(sums.as_ptr().cast()),
+                                        ),
+                                        _mm256_mullo_epi32(
+                                            sc32[1],
+                                            _mm256_loadu_si256(sums.as_ptr().add(8).cast()),
+                                        ),
+                                    );
+                                    let s = _mm256_set1_ps(a.d[bi] * d);
+                                    facc[r][k] = _mm256_add_ps(
+                                        facc[r][k],
+                                        _mm256_mul_ps(_mm256_cvtepi32_ps(acc), s),
+                                    );
+                                    // The -32 offset: 32 times the scaled sum of the input.
+                                    cvec[r][k] = _mm256_add_ps(
+                                        cvec[r][k],
+                                        _mm256_mul_ps(_mm256_cvtepi32_ps(corr), s),
+                                    );
+                                }
+                            }
+                        }
+                        for r in 0..rn {
+                            for k in 0..group.len() {
+                                let c = _mm256_mul_ps(cvec[r][k], _mm256_set1_ps(32.0));
+                                out[(rb + r) * na + gi * GROUP + k] =
+                                    hsum_f(_mm256_sub_ps(facc[r][k], c));
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            #[target_feature(enable = "avx2")]
+            unsafe fn hsum_i(v: __m256i) -> i32 {
+                use std::arch::x86_64::{
+                    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm_add_epi32,
+                    _mm_cvtsi128_si32, _mm_shuffle_epi32,
+                };
+                let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+                let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+                _mm_cvtsi128_si32(s)
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn hsum_f(v: std::arch::x86_64::__m256) -> f32 {
+                let s: __m128 =
+                    _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+                let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                let s = _mm_add_ps(s, _mm_shuffle_ps::<0b01>(s, s));
+                _mm_cvtss_f32(s)
+            }
+
+            /// A Q4_K block's weights as eight 32-byte vectors of 4-bit values (low then high
+            /// nibble of each 32-byte run), unpacked once and reused for every input vector.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q4_k_unpack(b: &[u8; 144]) -> [__m256i; 8] {
+                let m4 = _mm256_set1_epi8(0x0f);
+                let mut w = [_mm256_setzero_si256(); 8];
+                for c in 0..4 {
+                    let v = _mm256_loadu_si256(b.as_ptr().add(16 + c * 32).cast());
+                    w[2 * c] = _mm256_and_si256(v, m4);
+                    w[2 * c + 1] = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                }
+                w
+            }
+
+            /// Integer sum of `scale * q * x` over a Q4_K block, as eight lanes still to be added.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q4_k_lanes_with(
+                w: &[__m256i; 8],
+                q: &[i8; 256],
+                scv: &[__m256i; 8],
+            ) -> __m256i {
+                let mut acc = _mm256_setzero_si256();
+                for j in 0..8 {
+                    let x = _mm256_loadu_si256(q.as_ptr().add(j * 32).cast());
+                    acc = _mm256_add_epi32(
+                        acc,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(w[j], x), scv[j]),
+                    );
+                }
+                acc
+            }
+
+            #[cfg(test)]
+            #[target_feature(enable = "avx2")]
+            unsafe fn q4_k_lanes(b: &[u8; 144], q: &[i8; 256], sc: &[i16; 8]) -> __m256i {
+                let w = q4_k_unpack(b);
+                let scv: [__m256i; 8] = std::array::from_fn(|j| _mm256_set1_epi16(sc[j]));
+                q4_k_lanes_with(&w, q, &scv)
+            }
+
+            /// Q4_K scales and minimums of block `b`, per 32-value run.
+            fn q4_scales(b: &[u8; 144]) -> ([i16; 8], [i32; 8]) {
+                let mut sc = [0i16; 8];
+                let mut mn = [0i32; 8];
+                for j in 0..8 {
+                    let (s, m) = scale_min(j, &b[4..16]);
+                    sc[j] = i16::from(s);
+                    mn[j] = i32::from(m);
+                }
+                (sc, mn)
+            }
+
+            /// Inputs handled together, so a block's scales are decoded once for all of them.
+            const GROUP: usize = 8;
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn row_q4_k(raw: &[u8], acts: &[&Acts], out: &mut [f32]) {
+                for (group, outs) in acts.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+                    let mut facc = [_mm256_setzero_ps(); GROUP];
+                    let mut mtot = [0.0f32; GROUP];
+                    for (bi, b) in raw.as_chunks::<144>().0.iter().enumerate() {
+                        let (sc, mn) = q4_scales(b);
+                        let (d, dmin) = (h(b, 0), h(b, 2));
+                        let w = q4_k_unpack(b);
+                        let scv: [__m256i; 8] = std::array::from_fn(|j| _mm256_set1_epi16(sc[j]));
+                        for (k, a) in group.iter().enumerate() {
+                            let Ok(q) =
+                                <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK])
+                            else {
+                                continue;
+                            };
+                            let lanes = q4_k_lanes_with(&w, q, &scv);
+                            facc[k] = _mm256_add_ps(
+                                facc[k],
+                                _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(lanes),
+                                    _mm256_set1_ps(a.d[bi] * d),
+                                ),
+                            );
+                            let sums = &a.sums[bi * 16..bi * 16 + 16];
+                            let mut msum = 0i32;
+                            for j in 0..8 {
+                                msum += mn[j] * (sums[2 * j] + sums[2 * j + 1]);
+                            }
+                            mtot[k] += a.d[bi] * dmin * msum as f32;
+                        }
+                    }
+                    for (k, o) in outs.iter_mut().enumerate() {
+                        *o = hsum_f(facc[k]) - mtot[k];
+                    }
+                }
+            }
+
+            /// Integer sum of `q * x` (with scales) over a Q6_K block, before the -32 offset
+            /// is removed, as eight lanes; and the integer amount to take off.
+            #[target_feature(enable = "avx2")]
+            unsafe fn q6_k_lanes(b: &[u8; 210], q: &[i8; 256], sums: &[i32]) -> (__m256i, i32) {
+                let m4 = _mm256_set1_epi8(0x0f);
+                let m30 = _mm256_set1_epi8(0x30);
+                let mut acc = _mm256_setzero_si256();
+                let mut corr = 0i32;
+                for half in 0..2 {
+                    let ql0 = _mm256_loadu_si256(b.as_ptr().add(half * 64).cast());
+                    let ql1 = _mm256_loadu_si256(b.as_ptr().add(half * 64 + 32).cast());
+                    let qh = _mm256_loadu_si256(b.as_ptr().add(128 + half * 32).cast());
+                    let v = [
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql0, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<4>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(ql1, m4),
+                            _mm256_and_si256(_mm256_slli_epi16::<2>(qh), m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
+                            _mm256_and_si256(qh, m30),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
+                            _mm256_and_si256(_mm256_srli_epi16::<2>(qh), m30),
+                        ),
+                    ];
+                    for (k, w) in v.into_iter().enumerate() {
+                        let g = half * 8 + 2 * k;
+                        let x = _mm256_loadu_si256(q.as_ptr().add(half * 128 + k * 32).cast());
+                        let (sa, sb) = (i32::from(b[192 + g] as i8), i32::from(b[193 + g] as i8));
+                        let scales =
+                            _mm256_set_m128i(_mm_set1_epi16(sb as i16), _mm_set1_epi16(sa as i16));
+                        acc = _mm256_add_epi32(
+                            acc,
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), scales),
+                        );
+                        corr += 32 * (sa * sums[g] + sb * sums[g + 1]);
+                    }
+                }
+                (acc, corr)
+            }
+
+            #[target_feature(enable = "avx2")]
+            unsafe fn row_q6_k(raw: &[u8], acts: &[&Acts], out: &mut [f32]) {
+                for (o, a) in out.iter_mut().zip(acts) {
+                    let mut facc = _mm256_setzero_ps();
+                    let mut ctot = 0.0f32;
+                    for (bi, b) in raw.as_chunks::<210>().0.iter().enumerate() {
+                        let Ok(q) = <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK])
+                        else {
+                            continue;
+                        };
+                        let (lanes, corr) = q6_k_lanes(b, q, &a.sums[bi * 16..bi * 16 + 16]);
+                        let s = a.d[bi] * h(b, 208);
+                        facc = _mm256_add_ps(
+                            facc,
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(lanes), _mm256_set1_ps(s)),
+                        );
+                        ctot += s * corr as f32;
+                    }
+                    *o = hsum_f(facc) - ctot;
+                }
+            }
+
+            /// `(sum of scale * q * x, sum of min * x)` for one Q4_K block (for the tests).
+            #[cfg(test)]
+            pub(super) fn q4_k(b: &[u8; 144], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                let (sc, mn) = q4_scales(b);
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                let isum = unsafe { hsum_i(q4_k_lanes(b, q, &sc)) };
+                let msum = (0..8)
+                    .map(|j| mn[j] * (sums[2 * j] + sums[2 * j + 1]))
+                    .sum();
+                (isum, msum)
+            }
+
+            /// `(sum of scale * (q - 32) * x, 0)` for one Q6_K block (for the tests).
+            #[cfg(test)]
+            pub(super) fn q6_k(b: &[u8; 210], q: &[i8; 256], sums: &[i32; 16]) -> (i32, i32) {
+                assert!(available());
+                // SAFETY: AVX2 was just confirmed; all pointers are inside `b` and `q`.
+                let (lanes, corr) =
+                    unsafe { (hsum_i(q6_k_lanes(b, q, sums).0), q6_k_lanes(b, q, sums).1) };
+                (lanes - corr, 0)
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::super::Block;
+                use super::*;
+
+                fn rand(state: &mut u32) -> u8 {
+                    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (*state >> 24) as u8
+                }
+
+                #[test]
+                fn avx2_rows_agree_with_the_portable_rows() {
+                    if !available() {
+                        return;
+                    }
+                    let mut st = 99u32;
+                    for q4 in [true, false] {
+                        let size = if q4 { 144 } else { 210 };
+                        for (nb, t) in [(1usize, 1usize), (3, 1), (6, 3), (6, 8), (5, 9), (6, 17)] {
+                            let mut raw: Vec<u8> = (0..nb * size).map(|_| rand(&mut st)).collect();
+                            for blk in 0..nb {
+                                // small, sane f16 scales
+                                let at = if q4 { blk * size } else { blk * size + 208 };
+                                raw[at] = 0x00;
+                                raw[at + 1] = 0x2c;
+                                if q4 {
+                                    raw[at + 2] = 0x00;
+                                    raw[at + 3] = 0x28;
+                                }
+                            }
+                            let acts: Vec<Acts> = (0..t)
+                                .map(|_| {
+                                    let x: Vec<f32> = (0..nb * 256)
+                                        .map(|_| f32::from(rand(&mut st)) / 128.0 - 1.0)
+                                        .collect();
+                                    super::super::quantize(&x)
+                                })
+                                .collect();
+                            let mut fast = vec![0.0f32; t];
+                            let refs: Vec<&Acts> = acts.iter().collect();
+                            assert!(row(q4, &raw, &refs, &mut fast));
+                            let mut blk = Block::new();
+                            for (k, a) in acts.iter().enumerate() {
+                                let mut want = 0.0f32;
+                                let mut mag = 0.0f32;
+                                for (bi, r) in raw.chunks_exact(size).enumerate() {
+                                    if q4 {
+                                        blk.q4_k(<&[u8; 144]>::try_from(r).unwrap());
+                                    } else {
+                                        blk.q6_k(<&[u8; 210]>::try_from(r).unwrap());
+                                    }
+                                    want += blk.dot(a, bi);
+                                    mag += blk.dot(a, bi).abs();
+                                }
+                                assert!(
+                                    (fast[k] - want).abs() <= 2e-6 * mag.max(1.0),
+                                    "q4={q4} nb={nb} t={t} k={k}: {} vs {want}",
+                                    fast[k]
+                                );
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn several_rows_together_equal_one_row_at_a_time() {
+                    if !available() {
+                        return;
+                    }
+                    let mut st = 5u32;
+                    for q4 in [true, false] {
+                        let size = if q4 { 144 } else { 210 };
+                        for (nrows, nb, t) in [(1usize, 2usize, 3usize), (5, 3, 9), (9, 2, 17)] {
+                            let mut raw: Vec<u8> =
+                                (0..nrows * nb * size).map(|_| rand(&mut st)).collect();
+                            for blk in 0..nrows * nb {
+                                let at = if q4 { blk * size } else { blk * size + 208 };
+                                raw[at] = 0x00;
+                                raw[at + 1] = 0x2c;
+                                if q4 {
+                                    raw[at + 2] = 0x00;
+                                    raw[at + 3] = 0x28;
+                                }
+                            }
+                            let acts: Vec<Acts> = (0..t)
+                                .map(|_| {
+                                    let x: Vec<f32> = (0..nb * 256)
+                                        .map(|_| f32::from(rand(&mut st)) / 128.0 - 1.0)
+                                        .collect();
+                                    super::super::quantize(&x)
+                                })
+                                .collect();
+                            let refs: Vec<&Acts> = acts.iter().collect();
+                            let mut got = vec![0.0f32; nrows * t];
+                            assert!(rows(q4, &raw, nb * size, nrows, &refs, &mut got));
+                            for r in 0..nrows {
+                                let mut want = vec![0.0f32; t];
+                                assert!(row(
+                                    q4,
+                                    &raw[r * nb * size..(r + 1) * nb * size],
+                                    &refs,
+                                    &mut want
+                                ));
+                                for k in 0..t {
+                                    let (a, b) = (got[r * t + k], want[k]);
+                                    assert!(
+                                        (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                                        "q4={q4} r={r} k={k}: {a} vs {b}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn avx2_blocks_equal_the_portable_integers() {
+                    if !available() {
+                        return;
+                    }
+                    let mut st = 7u32;
+                    for _ in 0..200 {
+                        let q: [i8; 256] = std::array::from_fn(|_| rand(&mut st) as i8);
+                        let sums: [i32; 16] = std::array::from_fn(|g| {
+                            q[g * 16..g * 16 + 16].iter().map(|v| i32::from(*v)).sum()
+                        });
+                        let b4: [u8; 144] = std::array::from_fn(|_| rand(&mut st));
+                        let mut blk = Block::new();
+                        blk.q4_k(&b4);
+                        assert_eq!(q4_k(&b4, &q, &sums), blk.ints(&q, &sums));
+                        let b6: [u8; 210] = std::array::from_fn(|_| rand(&mut st));
+                        blk.q6_k(&b6);
+                        assert_eq!(q6_k(&b6, &q, &sums), blk.ints(&q, &sums));
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -4048,7 +4955,18 @@ pub mod quant {
                     .zip(&x)
                     .map(|(a, b)| f64::from(*a) * f64::from(*b))
                     .sum();
-                let tol = 1e-3 * reference.abs().max(1.0);
+                // The K-quant formats round the input to 8 bits, so their error is measured
+                // against the size of the terms, not of their (cancelling) sum.
+                let scale: f64 = tmp
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| (f64::from(*a) * f64::from(*b)).abs())
+                    .sum();
+                let tol = if matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+                    4e-3 * scale
+                } else {
+                    1e-3 * reference.abs().max(1.0)
+                };
                 assert!(
                     (f64::from(out[0]) - reference).abs() < tol,
                     "{ty:?}: fused {} vs {reference}",
@@ -4068,7 +4986,17 @@ pub mod quant {
             let mut a = vec![0.0f32; rows];
             matvec(GgmlType::Q4_K, &bytes, rows, cols, &x, &mut a).unwrap();
             let mut b = vec![0.0f32; rows];
-            matvec_rows(GgmlType::Q4_K, &bytes, 2 * 144, cols, &x, &mut b).unwrap();
+            let acts = int8::quantize_pair(&x);
+            matvec_rows(
+                GgmlType::Q4_K,
+                &bytes,
+                2 * 144,
+                cols,
+                &x,
+                Some(&acts),
+                &mut b,
+            )
+            .unwrap();
             assert!(
                 a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
                 "rows are independent, so splitting them cannot change a result"
@@ -4756,7 +5684,7 @@ pub mod tokenizer {
     //!   (`tokenizer.ggml.pre`, e.g. llama-3 or qwen2 families) will split some inputs differently,
     //!   so token ids can differ from the reference tokenizer for those models. The key is exposed
     //!   as [`Tokenizer::pre_tokenizer_name`] so callers can detect that case.
-    //! * Unicode classes use Rust's `char::is_alphabetic` / `is_numeric`, not full `\p{L}` / `\p{N}`.
+    //! * Letters are `is_alphabetic` minus combining marks (own table, Unicode 16) and letter-numbers, which is `\p{L}`; numbers use `is_numeric`.
     //! * No comparison against a reference tokenizer on real models has been done yet.
 
     mod api {
@@ -4858,7 +5786,14 @@ pub mod tokenizer {
 
         enum Algo {
             Spm,
-            Bpe { ranks: HashMap<String, usize> },
+            Bpe {
+                ranks: HashMap<String, usize>,
+            },
+            /// Gemma 4: BPE merges over raw UTF-8 with spaces written `▁`, split only at newlines,
+            /// and `<0xXX>` byte tokens for characters outside the vocabulary.
+            SpmBpe {
+                ranks: HashMap<String, usize>,
+            },
         }
 
         /// A ready-to-use tokenizer.
@@ -4996,7 +5931,7 @@ pub mod tokenizer {
 
                 let algo = match cfg.model.as_str() {
                     "llama" | "spm" => Algo::Spm,
-                    "gpt2" | "bpe" => {
+                    "gpt2" | "bpe" | "gemma4" => {
                         let mut ranks = HashMap::with_capacity(cfg.merges.len());
                         for (rank, m) in cfg.merges.iter().enumerate() {
                             if !m.contains(' ') {
@@ -5007,7 +5942,11 @@ pub mod tokenizer {
                             // Keyed by the merge line itself ("left right"); first occurrence wins.
                             ranks.entry(m.clone()).or_insert(rank);
                         }
-                        Algo::Bpe { ranks }
+                        if cfg.model == "gemma4" {
+                            Algo::SpmBpe { ranks }
+                        } else {
+                            Algo::Bpe { ranks }
+                        }
                     }
                     other => return Err(TokenizerError::UnsupportedModel(other.to_string())),
                 };
@@ -5101,6 +6040,9 @@ pub mod tokenizer {
                                 spm::encode(self, piece, first && self.add_space_prefix, &mut out)
                             }
                             Algo::Bpe { ranks } => bpe::encode(self, ranks, piece, &mut out),
+                            Algo::SpmBpe { ranks } => {
+                                bpe::encode_spm(self, ranks, piece, &mut out);
+                            }
                         }
                     }
                     first = false;
@@ -5158,6 +6100,7 @@ pub mod tokenizer {
                 match &self.algo {
                     Algo::Spm => spm::decode(self, ids),
                     Algo::Bpe { .. } => bpe::decode(self, ids),
+                    Algo::SpmBpe { .. } => spm::decode(self, ids),
                 }
             }
 
@@ -5364,8 +6307,8 @@ pub mod tokenizer {
                 }
                 let c2 = chars[j].1;
                 let mut k = j;
-                if c2.is_alphabetic() {
-                    while k < n && chars[k].1.is_alphabetic() {
+                if is_letter(c2) {
+                    while k < n && is_letter(chars[k].1) {
                         k += 1;
                     }
                 } else if c2.is_numeric() {
@@ -5375,7 +6318,7 @@ pub mod tokenizer {
                 } else if !c2.is_whitespace() {
                     while k < n
                         && !chars[k].1.is_whitespace()
-                        && !chars[k].1.is_alphabetic()
+                        && !is_letter(chars[k].1)
                         && !chars[k].1.is_numeric()
                     {
                         k += 1;
@@ -5393,6 +6336,213 @@ pub mod tokenizer {
                 i = k;
             }
             out
+        }
+
+        /// Which word-splitting pattern a BPE vocabulary was trained with (`tokenizer.ggml.pre`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Split {
+            /// The GPT-2 pattern (also the fallback for unknown names).
+            Gpt2,
+            /// Qwen2 and Qwen3: `[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|...`.
+            Modern { max_digits: usize },
+        }
+
+        impl Split {
+            pub(crate) fn for_name(name: Option<&str>) -> Split {
+                match name {
+                    Some("qwen2") | Some("qwen35") | Some("stablelm2") => {
+                        Split::Modern { max_digits: 1 }
+                    }
+                    Some("llama-bpe") | Some("llama3") | Some("smaug-bpe") | Some("dbrx") => {
+                        Split::Modern { max_digits: 3 }
+                    }
+                    _ => Split::Gpt2,
+                }
+            }
+        }
+
+        /// Split text the way the model's regular expression does (hand-written, no regex engine):
+        /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,D}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+        /// with `D` = `max_digits` (1 for Qwen, 3 for Llama 3). Each alternative is tried in order.
+        pub(crate) fn pre_tokenize_modern(text: &str, max_digits: usize) -> Vec<&str> {
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            let n = chars.len();
+            let end_of = |i: usize| if i < n { chars[i].0 } else { text.len() };
+            let is_nl = |c: char| c == '\r' || c == '\n';
+            let other = |c: char| !c.is_whitespace() && !is_letter(c) && !c.is_numeric();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let c = chars[i].1;
+                let mut k = i;
+                // 1. contractions, any case
+                if c == '\'' && i + 1 < n {
+                    let l = |d: usize| {
+                        chars
+                            .get(i + d)
+                            .map(|(_, c)| c.to_ascii_lowercase())
+                            .unwrap_or('\0')
+                    };
+                    if matches!((l(1), l(2)), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                        k = i + 3;
+                    } else if matches!(l(1), 's' | 't' | 'm' | 'd') {
+                        k = i + 2;
+                    }
+                }
+                // 2. one optional non-letter, then letters
+                if k == i {
+                    let first_letter = if is_letter(c) {
+                        Some(i)
+                    } else if !is_nl(c) && !c.is_numeric() && i + 1 < n && is_letter(chars[i + 1].1)
+                    {
+                        Some(i + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(f) = first_letter {
+                        k = f;
+                        while k < n && is_letter(chars[k].1) {
+                            k += 1;
+                        }
+                    }
+                }
+                // 3. digits
+                if k == i && c.is_numeric() {
+                    k = i;
+                    while k < n && k - i < max_digits && chars[k].1.is_numeric() {
+                        k += 1;
+                    }
+                }
+                // 4. optional space, then other characters, then newlines
+                if k == i {
+                    let j = if c == ' ' { i + 1 } else { i };
+                    if j < n && other(chars[j].1) {
+                        k = j;
+                        while k < n && other(chars[k].1) {
+                            k += 1;
+                        }
+                        while k < n && is_nl(chars[k].1) {
+                            k += 1;
+                        }
+                    }
+                }
+                if k == i && c.is_whitespace() {
+                    let mut e = i;
+                    while e < n && chars[e].1.is_whitespace() {
+                        e += 1;
+                    }
+                    if let Some(last) = (i..e).rev().find(|&x| is_nl(chars[x].1)) {
+                        // 5. whitespace up to the last newline
+                        k = last + 1;
+                    } else if e < n && e - i >= 2 {
+                        // 6. whitespace, leaving the last one for the next word
+                        k = e - 1;
+                    } else {
+                        // 7. all of the whitespace
+                        k = e;
+                    }
+                }
+                if k == i {
+                    k = i + 1;
+                }
+                out.push(&text[chars[i].0..end_of(k)]);
+                i = k;
+            }
+            out
+        }
+
+        /// Unicode general categories Mn, Mc and Me (Unicode 16): combining marks, which
+        /// `\p{L}` excludes. Rust's `is_alphabetic` counts many of them (Indic vowel signs), so
+        /// the pre-tokenizer cannot use it for `\p{L}`.
+        #[rustfmt::skip]
+        const MARKS: &[(u32, u32)] = &[
+            (0x300, 0x36F), (0x483, 0x489), (0x591, 0x5BD), (0x5BF, 0x5BF), (0x5C1, 0x5C2), (0x5C4, 0x5C5),
+            (0x5C7, 0x5C7), (0x610, 0x61A), (0x64B, 0x65F), (0x670, 0x670), (0x6D6, 0x6DC), (0x6DF, 0x6E4),
+            (0x6E7, 0x6E8), (0x6EA, 0x6ED), (0x711, 0x711), (0x730, 0x74A), (0x7A6, 0x7B0), (0x7EB, 0x7F3),
+            (0x7FD, 0x7FD), (0x816, 0x819), (0x81B, 0x823), (0x825, 0x827), (0x829, 0x82D), (0x859, 0x85B),
+            (0x897, 0x89F), (0x8CA, 0x8E1), (0x8E3, 0x903), (0x93A, 0x93C), (0x93E, 0x94F), (0x951, 0x957),
+            (0x962, 0x963), (0x981, 0x983), (0x9BC, 0x9BC), (0x9BE, 0x9C4), (0x9C7, 0x9C8), (0x9CB, 0x9CD),
+            (0x9D7, 0x9D7), (0x9E2, 0x9E3), (0x9FE, 0x9FE), (0xA01, 0xA03), (0xA3C, 0xA3C), (0xA3E, 0xA42),
+            (0xA47, 0xA48), (0xA4B, 0xA4D), (0xA51, 0xA51), (0xA70, 0xA71), (0xA75, 0xA75), (0xA81, 0xA83),
+            (0xABC, 0xABC), (0xABE, 0xAC5), (0xAC7, 0xAC9), (0xACB, 0xACD), (0xAE2, 0xAE3), (0xAFA, 0xAFF),
+            (0xB01, 0xB03), (0xB3C, 0xB3C), (0xB3E, 0xB44), (0xB47, 0xB48), (0xB4B, 0xB4D), (0xB55, 0xB57),
+            (0xB62, 0xB63), (0xB82, 0xB82), (0xBBE, 0xBC2), (0xBC6, 0xBC8), (0xBCA, 0xBCD), (0xBD7, 0xBD7),
+            (0xC00, 0xC04), (0xC3C, 0xC3C), (0xC3E, 0xC44), (0xC46, 0xC48), (0xC4A, 0xC4D), (0xC55, 0xC56),
+            (0xC62, 0xC63), (0xC81, 0xC83), (0xCBC, 0xCBC), (0xCBE, 0xCC4), (0xCC6, 0xCC8), (0xCCA, 0xCCD),
+            (0xCD5, 0xCD6), (0xCE2, 0xCE3), (0xCF3, 0xCF3), (0xD00, 0xD03), (0xD3B, 0xD3C), (0xD3E, 0xD44),
+            (0xD46, 0xD48), (0xD4A, 0xD4D), (0xD57, 0xD57), (0xD62, 0xD63), (0xD81, 0xD83), (0xDCA, 0xDCA),
+            (0xDCF, 0xDD4), (0xDD6, 0xDD6), (0xDD8, 0xDDF), (0xDF2, 0xDF3), (0xE31, 0xE31), (0xE34, 0xE3A),
+            (0xE47, 0xE4E), (0xEB1, 0xEB1), (0xEB4, 0xEBC), (0xEC8, 0xECE), (0xF18, 0xF19), (0xF35, 0xF35),
+            (0xF37, 0xF37), (0xF39, 0xF39), (0xF3E, 0xF3F), (0xF71, 0xF84), (0xF86, 0xF87), (0xF8D, 0xF97),
+            (0xF99, 0xFBC), (0xFC6, 0xFC6), (0x102B, 0x103E), (0x1056, 0x1059), (0x105E, 0x1060),
+            (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074), (0x1082, 0x108D), (0x108F, 0x108F),
+            (0x109A, 0x109D), (0x135D, 0x135F), (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753),
+            (0x1772, 0x1773), (0x17B4, 0x17D3), (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F),
+            (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B), (0x1A17, 0x1A1B),
+            (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F), (0x1AB0, 0x1ACE), (0x1B00, 0x1B04),
+            (0x1B34, 0x1B44), (0x1B6B, 0x1B73), (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3),
+            (0x1C24, 0x1C37), (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4),
+            (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF), (0x20D0, 0x20F0), (0x2CEF, 0x2CF1), (0x2D7F, 0x2D7F),
+            (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A), (0xA66F, 0xA672), (0xA674, 0xA67D),
+            (0xA69E, 0xA69F), (0xA6F0, 0xA6F1), (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B),
+            (0xA823, 0xA827), (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+            (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983), (0xA9B3, 0xA9C0),
+            (0xA9E5, 0xA9E5), (0xAA29, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D),
+            (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4), (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1),
+            (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF6), (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E),
+            (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0), (0x10376, 0x1037A),
+            (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F), (0x10A38, 0x10A3A),
+            (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27), (0x10D69, 0x10D6D),
+            (0x10EAB, 0x10EAC), (0x10EFC, 0x10EFF), (0x10F46, 0x10F50), (0x10F82, 0x10F85),
+            (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070), (0x11073, 0x11074),
+            (0x1107F, 0x11082), (0x110B0, 0x110BA), (0x110C2, 0x110C2), (0x11100, 0x11102),
+            (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173), (0x11180, 0x11182),
+            (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF), (0x1122C, 0x11237),
+            (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA), (0x11300, 0x11303),
+            (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D),
+            (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C), (0x11370, 0x11374),
+            (0x113B8, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5), (0x113C7, 0x113CA),
+            (0x113CC, 0x113D0), (0x113D2, 0x113D2), (0x113E1, 0x113E2), (0x11435, 0x11446),
+            (0x1145E, 0x1145E), (0x114B0, 0x114C3), (0x115AF, 0x115B5), (0x115B8, 0x115C0),
+            (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7), (0x1171D, 0x1172B),
+            (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938), (0x1193B, 0x1193E),
+            (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7), (0x119DA, 0x119E0),
+            (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39), (0x11A3B, 0x11A3E),
+            (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99), (0x11C2F, 0x11C36),
+            (0x11C38, 0x11C3F), (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6), (0x11D31, 0x11D36),
+            (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45), (0x11D47, 0x11D47),
+            (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97), (0x11EF3, 0x11EF6),
+            (0x11F00, 0x11F01), (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F42),
+            (0x11F5A, 0x11F5A), (0x13440, 0x13440), (0x13447, 0x13455), (0x1611E, 0x1612F),
+            (0x16AF0, 0x16AF4), (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87),
+            (0x16F8F, 0x16F92), (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1), (0x1BC9D, 0x1BC9E),
+            (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46), (0x1D165, 0x1D169), (0x1D16D, 0x1D172),
+            (0x1D17B, 0x1D182), (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244),
+            (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84),
+            (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018),
+            (0x1E01B, 0x1E021), (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F),
+            (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE), (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF),
+            (0x1E5EE, 0x1E5EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+        ];
+
+        fn is_mark(c: char) -> bool {
+            let u = c as u32;
+            MARKS
+                .binary_search_by(|&(lo, hi)| {
+                    if u < lo {
+                        std::cmp::Ordering::Greater
+                    } else if u > hi {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+        }
+
+        /// `\p{L}`: alphabetic, but not a combining mark and not a letter-number (`\p{Nl}`).
+        fn is_letter(c: char) -> bool {
+            c.is_alphabetic() && !c.is_numeric() && !is_mark(c)
         }
 
         struct Sym {
@@ -5428,6 +6578,7 @@ pub mod tokenizer {
             t: &Tokenizer,
             ranks: &HashMap<String, usize>,
             word: &str,
+            byte_fallback: bool,
             out: &mut Vec<u32>,
         ) {
             let mut syms: Vec<Sym> = Vec::new();
@@ -5499,7 +6650,15 @@ pub mod tokenizer {
                         // Fall back to single mapped characters, then to the unknown token.
                         for (ci, ch) in piece.char_indices() {
                             let s = &piece[ci..ci + ch.len_utf8()];
-                            if let Some(id) = t.lookup(s).or_else(|| t.unknown_id()) {
+                            if let Some(id) = t.lookup(s) {
+                                out.push(id);
+                            } else if byte_fallback {
+                                for b in s.bytes() {
+                                    if let Some(id) = t.byte_id(b).or_else(|| t.unknown_id()) {
+                                        out.push(id);
+                                    }
+                                }
+                            } else if let Some(id) = t.unknown_id() {
                                 out.push(id);
                             }
                         }
@@ -5517,9 +6676,37 @@ pub mod tokenizer {
             out: &mut Vec<u32>,
         ) {
             let (table, _) = byte_table();
-            for word in pre_tokenize(text) {
+            let words = match Split::for_name(t.pre_tokenizer_name()) {
+                Split::Gpt2 => pre_tokenize(text),
+                Split::Modern { max_digits } => pre_tokenize_modern(text, max_digits),
+            };
+            for word in words {
                 let mapped: String = word.bytes().map(|b| table[usize::from(b)]).collect();
-                merge_word(t, ranks, &mapped, out);
+                merge_word(t, ranks, &mapped, false, out);
+            }
+        }
+
+        /// Encode one text segment the Gemma 4 way: spaces become `▁`, the text is cut at newline
+        /// runs (a run that is a token of its own stays whole), and each piece is merged by rank.
+        pub(crate) fn encode_spm(
+            t: &Tokenizer,
+            ranks: &HashMap<String, usize>,
+            text: &str,
+            out: &mut Vec<u32>,
+        ) {
+            let text = text.replace(' ', "\u{2581}");
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let newline = rest.starts_with('\n');
+                let end = rest
+                    .find(|c: char| (c == '\n') != newline)
+                    .unwrap_or(rest.len());
+                let (run, tail) = rest.split_at(end);
+                match t.lookup(run) {
+                    Some(id) if newline => out.push(id),
+                    _ => merge_word(t, ranks, run, true, out),
+                }
+                rest = tail;
             }
         }
 
@@ -5589,6 +6776,58 @@ pub mod tokenizer {
                 assert_eq!(pre_tokenize("'"), ["'"]);
                 assert_eq!(pre_tokenize("'x"), ["'", "x"]);
                 assert!(pre_tokenize("").is_empty());
+            }
+
+            #[test]
+            fn modern_pattern_splits_like_qwen2_and_llama3() {
+                let q = |t| pre_tokenize_modern(t, 1);
+                let l = |t| pre_tokenize_modern(t, 3);
+                assert_eq!(q("Hello, world!"), ["Hello", ",", " world", "!"]);
+                // one non-letter may lead a word
+                assert_eq!(q("(Hello"), ["(Hello"]);
+                assert_eq!(q("tab\tsep\tvalues"), ["tab", "\tsep", "\tvalues"]);
+                // contractions in any case
+                assert_eq!(q("DON'T"), ["DON", "'T"]);
+                // digits: one at a time for Qwen, up to three for Llama 3
+                assert_eq!(q("x12345"), ["x", "1", "2", "3", "4", "5"]);
+                assert_eq!(l("x12345"), ["x", "123", "45"]);
+                // whitespace up to the last newline, otherwise leave one for the next word
+                assert_eq!(q("a\n\nb"), ["a", "\n\n", "b"]);
+                assert_eq!(q("x  y"), ["x", " ", " y"]);
+                assert_eq!(q("x   "), ["x", "   "]);
+                // combining marks are not letters: Tamil "தமிழ்" splits at the vowel sign and virama
+                assert_eq!(q("தமிழ்"), ["தம", "ிழ", "்"]);
+                assert!(q("").is_empty());
+            }
+
+            #[test]
+            fn modern_pattern_never_loses_or_reorders_text() {
+                for s in [
+                    "भारत की राजधानी नई दिल्ली है।",
+                    "இன்று வானிலை எப்படி இருக்கிறது?",
+                    "Mixed: Delhi दिल्ली சென்னை 123 😀 👍🏽\r\n\t end  ",
+                    "Ⅻ ½ ² naïve",
+                    "'",
+                    "   \n  \n",
+                ] {
+                    for d in [1, 3] {
+                        assert_eq!(pre_tokenize_modern(s, d).concat(), s, "{s:?}");
+                    }
+                }
+            }
+
+            #[test]
+            fn split_is_chosen_by_the_pre_tokenizer_name() {
+                assert_eq!(
+                    Split::for_name(Some("qwen2")),
+                    Split::Modern { max_digits: 1 }
+                );
+                assert_eq!(
+                    Split::for_name(Some("llama-bpe")),
+                    Split::Modern { max_digits: 3 }
+                );
+                assert_eq!(Split::for_name(Some("gpt2")), Split::Gpt2);
+                assert_eq!(Split::for_name(None), Split::Gpt2);
             }
 
             #[test]
@@ -11323,7 +12562,7 @@ pub mod chat {
     //!
     //! Rendering produces text that contains the marker tokens' names. Encode it with
     //! `parse_special = true` so they become the single tokens they stand for, and with
-    //! `add_bos = false` (the Llama 3 format writes its own `<|begin_of_text|>`).
+    //! `add_bos = false` (the Llama 3 and Gemma 4 formats write their own beginning-of-text token).
     //!
     //! What this does not do: it is not a general template engine and does not run the model's
     //! Jinja text. It knows two formats. The default system lines some templates insert when none is
@@ -11367,6 +12606,8 @@ pub mod chat {
         ChatMl,
         /// `<|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>` (Llama 3).
         Llama3,
+        /// `<|turn>role\ncontent<turn|>\n` with `model` for the assistant (Gemma 4).
+        Gemma4,
         /// `Role: content` lines, for a model with no known format.
         Plain,
     }
@@ -11379,8 +12620,9 @@ pub mod chat {
             match chat_template {
                 Some(t) if t.contains("<|im_start|>") => Template::ChatMl,
                 Some(t) if t.contains("<|start_header_id|>") => Template::Llama3,
+                Some(t) if t.contains("<|turn>") => Template::Gemma4,
                 Some(_) => Template::Plain,
-                None if architecture == "qwen2" => Template::ChatMl,
+                None if architecture == "qwen2" || architecture == "qwen3" => Template::ChatMl,
                 None => Template::Plain,
             }
         }
@@ -11391,6 +12633,7 @@ pub mod chat {
             match self {
                 Template::ChatMl => "chatml",
                 Template::Llama3 => "llama3",
+                Template::Gemma4 => "gemma4",
                 Template::Plain => "plain",
             }
         }
@@ -11401,6 +12644,7 @@ pub mod chat {
             match self {
                 Template::ChatMl => &["<|im_end|>"],
                 Template::Llama3 => &["<|eot_id|>"],
+                Template::Gemma4 => &["<turn|>"],
                 Template::Plain => &["\nUser:"],
             }
         }
@@ -11437,6 +12681,23 @@ pub mod chat {
                         out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
                     }
                 }
+                Template::Gemma4 => {
+                    out.push_str("<bos>");
+                    for m in messages {
+                        out.push_str("<|turn>");
+                        out.push_str(match m.role {
+                            Role::Assistant => "model",
+                            other => other.word(),
+                        });
+                        out.push('\n');
+                        // The model's own template trims each message.
+                        out.push_str(m.content.trim());
+                        out.push_str("<turn|>\n");
+                    }
+                    if add_generation_prompt {
+                        out.push_str("<|turn>model\n");
+                    }
+                }
                 Template::Plain => {
                     for m in messages {
                         out.push_str(match m.role {
@@ -11453,6 +12714,42 @@ pub mod chat {
                 }
             }
             out
+        }
+    }
+
+    #[cfg(test)]
+    mod gemma4_tests {
+        use super::*;
+
+        #[test]
+        fn gemma4_turns_use_model_for_the_assistant_and_trim() {
+            let msgs = [
+                Message {
+                    role: Role::System,
+                    content: " be brief ",
+                },
+                Message {
+                    role: Role::User,
+                    content: "hi\n",
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: "hello",
+                },
+                Message {
+                    role: Role::User,
+                    content: "bye",
+                },
+            ];
+            assert_eq!(
+                Template::Gemma4.render(&msgs, true),
+                "<bos><|turn>system\nbe brief<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\nhello<turn|>\n<|turn>user\nbye<turn|>\n<|turn>model\n"
+            );
+            assert_eq!(
+                Template::detect(Some("{{ '<|turn>' }}"), "gemma4"),
+                Template::Gemma4
+            );
+            assert_eq!(Template::Gemma4.stop_strings(), &["<turn|>"]);
         }
     }
 
@@ -11596,6 +12893,8 @@ mod config {
         ContextFull,
         /// A computation produced a non-finite value.
         NonFinite,
+        /// Reading weights from storage failed.
+        Io(String),
     }
 
     impl fmt::Display for LlmError {
@@ -11610,6 +12909,7 @@ mod config {
                 LlmError::BadToken(t) => write!(f, "token {t} is outside the vocabulary"),
                 LlmError::ContextFull => f.write_str("context window is full"),
                 LlmError::NonFinite => f.write_str("non-finite value in the forward pass"),
+                LlmError::Io(e) => write!(f, "reading weights: {e}"),
             }
         }
     }
@@ -11659,15 +12959,69 @@ mod config {
         pub rope_style: RopeStyle,
         /// Whether Q, K and V projections carry biases.
         pub qkv_bias: bool,
+        /// Whether each head's query and key are RMS-normalised (with a learned weight) before RoPE.
+        pub qk_norm: bool,
+        /// Gemma 4 settings (per-layer head widths, sliding windows, shared K/V, per-layer
+        /// embeddings), when the architecture is `gemma4`.
+        pub gemma4: Option<Gemma4Config>,
+    }
+
+    /// What Gemma 4 does differently per layer or has no counterpart for in the other architectures.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Gemma4Config {
+        /// Per layer: true when it attends only to the last `window` positions.
+        pub sliding: Vec<bool>,
+        /// Width of the sliding attention window.
+        pub window: usize,
+        /// Head width of sliding layers and of global layers.
+        pub head_swa: usize,
+        /// Head width of global layers.
+        pub head_global: usize,
+        /// RoPE base of sliding and global layers.
+        pub rope_base_swa: f32,
+        /// RoPE base of global layers.
+        pub rope_base_global: f32,
+        /// Rotated dimensions of sliding and of global layers.
+        pub rope_dim_swa: usize,
+        /// Rotated dimensions of global layers.
+        pub rope_dim_global: usize,
+        /// Width of each layer's own embedding.
+        pub n_embd_per_layer: usize,
+        /// How many layers (from the start) own a key/value cache; later ones read an earlier one.
+        pub kv_layers: usize,
+        /// Logits are `cap * tanh(logit / cap)`; zero for none.
+        pub softcap: f32,
+    }
+
+    impl Gemma4Config {
+        /// Head width of layer `l`.
+        pub fn head_dim(&self, l: usize) -> usize {
+            if self.sliding[l] {
+                self.head_swa
+            } else {
+                self.head_global
+            }
+        }
+
+        /// The layer whose key/value cache layer `l` reads (itself when it owns one).
+        pub fn kv_source(&self, l: usize) -> usize {
+            if l < self.kv_layers {
+                l
+            } else {
+                self.kv_layers - if self.sliding[l] { 2 } else { 1 }
+            }
+        }
     }
 
     impl Config {
         /// Read the hyper-parameters. `n_vocab` comes from the shape of `token_embd.weight`.
         pub fn from_gguf(g: &Gguf) -> Result<Config, LlmError> {
             let arch = g.architecture()?.to_string();
-            let (rope_style, qkv_bias, default_eps) = match arch.as_str() {
-                "llama" => (RopeStyle::Interleaved, false, 1e-5),
-                "qwen2" => (RopeStyle::SplitHalf, true, 1e-6),
+            let (rope_style, qkv_bias, qk_norm, default_eps) = match arch.as_str() {
+                "llama" => (RopeStyle::Interleaved, false, false, 1e-5),
+                "qwen2" => (RopeStyle::SplitHalf, true, false, 1e-6),
+                "qwen3" => (RopeStyle::SplitHalf, false, true, 1e-6),
+                "gemma4" => (RopeStyle::SplitHalf, false, false, 1e-6),
                 other => return Err(LlmError::UnsupportedArch(other.to_string())),
             };
             let n_embd = g.arch_u32("embedding_length")? as usize;
@@ -11693,7 +13047,9 @@ mod config {
             if n_head == 0 || n_head_kv == 0 || n_layer == 0 || n_embd == 0 {
                 return Err(LlmError::BadConfig("zero-sized dimension"));
             }
-            if !n_embd.is_multiple_of(n_head) {
+            // The head width is stored when it is not `n_embd / n_head` (Qwen3 4B and up).
+            let key_length = g.arch_u32("attention.key_length").ok().map(|v| v as usize);
+            if key_length.is_none() && !n_embd.is_multiple_of(n_head) {
                 return Err(LlmError::BadConfig(
                     "embedding length is not a multiple of the head count",
                 ));
@@ -11703,7 +13059,10 @@ mod config {
                     "head count is not a multiple of the kv head count",
                 ));
             }
-            let head_dim = n_embd / n_head;
+            let head_dim = key_length.unwrap_or(n_embd / n_head);
+            if head_dim == 0 {
+                return Err(LlmError::BadConfig("zero-sized dimension"));
+            }
             let rope_dim = g
                 .arch_u32("rope.dimension_count")
                 .map_or(head_dim, |v| v as usize);
@@ -11715,6 +13074,53 @@ mod config {
             if !rope_base.is_finite() || rope_base <= 0.0 || !rms_eps.is_finite() || rms_eps < 0.0 {
                 return Err(LlmError::BadConfig("rope base or epsilon out of range"));
             }
+            let gemma4 = if arch == "gemma4" {
+                let pattern = match g.get_array(&key("attention.sliding_window_pattern")) {
+                    Ok(crate::gguf::value::Array::Bool(v)) if v.len() == n_layer => v.clone(),
+                    _ => return Err(LlmError::BadConfig("sliding window pattern")),
+                };
+                let shared = g.arch_u32("attention.shared_kv_layers").unwrap_or(0) as usize;
+                if shared + 2 > n_layer {
+                    return Err(LlmError::BadConfig("shared key/value layers"));
+                }
+                let head_swa = g.arch_u32("attention.key_length_swa")? as usize;
+                let cfg = Gemma4Config {
+                    sliding: pattern,
+                    window: g.arch_u32("attention.sliding_window")? as usize,
+                    head_swa,
+                    head_global: head_dim,
+                    rope_base_swa: g.get_f32(&key("rope.freq_base_swa")).unwrap_or(10_000.0),
+                    rope_base_global: rope_base,
+                    rope_dim_swa: g
+                        .arch_u32("rope.dimension_count_swa")
+                        .map_or(head_swa, |v| v as usize),
+                    rope_dim_global: rope_dim,
+                    n_embd_per_layer: g.arch_u32("embedding_length_per_layer_input").unwrap_or(0)
+                        as usize,
+                    kv_layers: n_layer - shared,
+                    softcap: g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0),
+                };
+                if cfg.window == 0
+                    || head_swa == 0
+                    || cfg.rope_dim_swa > head_swa
+                    || !cfg.rope_dim_swa.is_multiple_of(2)
+                {
+                    return Err(LlmError::BadConfig("gemma4 attention geometry"));
+                }
+                // The shared layers read the last own-cache layer of their kind.
+                if !cfg.sliding[cfg.kv_layers - 2..cfg.kv_layers]
+                    .iter()
+                    .any(|s| !*s)
+                    || !cfg.sliding[cfg.kv_layers - 2..cfg.kv_layers]
+                        .iter()
+                        .any(|s| *s)
+                {
+                    return Err(LlmError::BadConfig("gemma4 shared key/value sources"));
+                }
+                Some(cfg)
+            } else {
+                None
+            };
             Ok(Config {
                 arch,
                 n_embd,
@@ -11730,6 +13136,8 @@ mod config {
                 rms_eps,
                 rope_style,
                 qkv_bias,
+                qk_norm,
+                gemma4,
             })
         }
 
@@ -11744,12 +13152,79 @@ mod model {
 
     use crate::config::{Config, LlmError};
     use crate::gguf::types::GgmlType;
-    use crate::gguf::{parse, Gguf, MappedGguf};
+    use crate::gguf::{parse, parse_header_only, Gguf, MappedGguf};
+    use crate::weights::cache::{CacheStats, TensorCache};
+    use crate::weights::source::{FileSource, ModelSource};
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    /// Weights read from storage on demand: only the tensors in use are resident, within a byte
+    /// budget (least recently used tensors are dropped first).
+    struct Streamed {
+        src: Arc<dyn ModelSource + Send + Sync>,
+        cache: Mutex<TensorCache>,
+    }
 
     enum Backing {
         Owned(Vec<u8>),
         Mapped(MappedGguf),
+        Streamed(Streamed),
+    }
+
+    /// Bytes of one tensor: borrowed from memory, or shared out of the streaming cache.
+    pub(crate) enum Bytes<'a> {
+        Borrowed(&'a [u8]),
+        Shared(Arc<[u8]>),
+    }
+
+    impl std::ops::Deref for Bytes<'_> {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            match self {
+                Bytes::Borrowed(b) => b,
+                Bytes::Shared(a) => a,
+            }
+        }
+    }
+
+    impl Backing {
+        fn len(&self) -> usize {
+            match self {
+                Backing::Owned(v) => v.len(),
+                Backing::Mapped(m) => m.bytes().len(),
+                Backing::Streamed(s) => usize::try_from(s.src.len()).unwrap_or(usize::MAX),
+            }
+        }
+
+        /// `start..end` of the file. A streamed backing reads it (and caches it under `start`).
+        fn fetch(&self, start: usize, end: usize) -> Result<Bytes<'_>, LlmError> {
+            match self {
+                Backing::Owned(v) => Ok(Bytes::Borrowed(&v[start..end])),
+                Backing::Mapped(m) => Ok(Bytes::Borrowed(&m.bytes()[start..end])),
+                Backing::Streamed(s) => {
+                    let key = start.to_string();
+                    if let Some(hit) = s.cache.lock().map_err(|_| poisoned())?.get(&key) {
+                        return Ok(Bytes::Shared(hit));
+                    }
+                    let mut buf = vec![0u8; end - start];
+                    s.src
+                        .read_at(start as u64, &mut buf)
+                        .map_err(|e| LlmError::Io(e.to_string()))?;
+                    let data: Arc<[u8]> = buf.into();
+                    // A tensor larger than the whole budget is used once and not kept.
+                    let _ = s
+                        .cache
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .put(&key, Arc::clone(&data));
+                    Ok(Bytes::Shared(data))
+                }
+            }
+        }
+    }
+
+    fn poisoned() -> LlmError {
+        LlmError::Io("weight cache lock poisoned".into())
     }
 
     /// A 2-D weight matrix inside the file bytes: `rows` output rows of `cols` inputs each.
@@ -11771,10 +13246,46 @@ mod model {
         pub(crate) bq: Option<Vec<f32>>,
         pub(crate) bk: Option<Vec<f32>>,
         pub(crate) bv: Option<Vec<f32>>,
+        pub(crate) q_norm: Option<Vec<f32>>,
+        pub(crate) k_norm: Option<Vec<f32>>,
         pub(crate) ffn_norm: Vec<f32>,
         pub(crate) w_gate: Mat,
         pub(crate) w_up: Mat,
         pub(crate) w_down: Mat,
+    }
+
+    /// One Gemma 4 decoder layer.
+    pub(crate) struct G4Layer {
+        pub(crate) attn_norm: Vec<f32>,
+        pub(crate) wq: Mat,
+        /// Absent in layers that read another layer's key/value cache.
+        pub(crate) wk: Option<Mat>,
+        /// Absent when the value is the key.
+        pub(crate) wv: Option<Mat>,
+        pub(crate) wo: Mat,
+        pub(crate) q_norm: Vec<f32>,
+        pub(crate) k_norm: Option<Vec<f32>>,
+        pub(crate) post_attn_norm: Vec<f32>,
+        pub(crate) ffn_norm: Vec<f32>,
+        pub(crate) gate: Mat,
+        pub(crate) up: Mat,
+        pub(crate) down: Mat,
+        pub(crate) post_ffw_norm: Vec<f32>,
+        pub(crate) inp_gate: Mat,
+        pub(crate) proj: Mat,
+        pub(crate) post_norm: Vec<f32>,
+        pub(crate) out_scale: f32,
+    }
+
+    /// The Gemma 4 weights.
+    pub(crate) struct G4 {
+        pub(crate) layers: Vec<G4Layer>,
+        /// Per-layer token embeddings: one row per token, `n_layer * n_embd_per_layer` wide.
+        pub(crate) ple_embd: Mat,
+        pub(crate) ple_proj: Mat,
+        pub(crate) ple_proj_norm: Vec<f32>,
+        /// Per-pair frequency divisors of the global layers' rotary embedding.
+        pub(crate) rope_freqs: Vec<f32>,
     }
 
     /// A loaded model: configuration plus weight locations in the GGUF bytes.
@@ -11783,6 +13294,7 @@ mod model {
         gguf: Gguf,
         backing: Backing,
         pub(crate) layers: Vec<Layer>,
+        pub(crate) g4: Option<G4>,
         pub(crate) token_embd: Mat,
         pub(crate) output_norm: Vec<f32>,
         pub(crate) output: Mat,
@@ -11812,11 +13324,49 @@ mod model {
             &self.gguf
         }
 
-        pub(crate) fn bytes(&self) -> &[u8] {
+        /// Open `path` without loading it: the header is read, and tensors are read from the file
+        /// when used, with at most about `budget_bytes` of them held at once (the largest single
+        /// tensor must fit, or it is re-read on every use).
+        pub fn open_streamed(
+            path: impl AsRef<Path>,
+            budget_bytes: usize,
+        ) -> Result<Model, LlmError> {
+            let src = FileSource::open(path.as_ref()).map_err(|e| LlmError::Io(e.to_string()))?;
+            let total = usize::try_from(src.len()).unwrap_or(usize::MAX);
+            // The header (metadata, tokenizer, tensor table) is the start of the file: read more
+            // until it parses.
+            let mut want = (1usize << 20).min(total);
+            let gguf = loop {
+                let mut head = vec![0u8; want];
+                src.read_at(0, &mut head)
+                    .map_err(|e| LlmError::Io(e.to_string()))?;
+                match parse_header_only(&head) {
+                    Ok(g) => break g,
+                    Err(e) if want >= total => return Err(e.into()),
+                    Err(_) => want = (want * 4).min(total),
+                }
+            };
+            let cache = TensorCache::new(4096, budget_bytes.max(1))
+                .map_err(|e| LlmError::Io(e.to_string()))?;
+            let backing = Backing::Streamed(Streamed {
+                src: Arc::new(src),
+                cache: Mutex::new(cache),
+            });
+            Model::build(gguf, backing)
+        }
+
+        /// Counters of the streaming cache (hits, misses, evictions, peak bytes resident), or
+        /// `None` when the weights are held whole.
+        pub fn stream_stats(&self) -> Option<CacheStats> {
             match &self.backing {
-                Backing::Owned(v) => v,
-                Backing::Mapped(m) => m.bytes(),
+                Backing::Streamed(s) => s.cache.lock().ok().map(|c| c.stats()),
+                _ => None,
             }
+        }
+
+        /// The bytes of a weight matrix.
+        fn weight(&self, m: &Mat) -> Result<Bytes<'_>, LlmError> {
+            self.backing.fetch(m.start, m.end)
         }
 
         fn mat(
@@ -11849,23 +13399,25 @@ mod model {
             })
         }
 
-        fn vector(g: &Gguf, bytes: &[u8], name: &str, len: usize) -> Result<Vec<f32>, LlmError> {
+        fn vector(g: &Gguf, b: &Backing, name: &str, len: usize) -> Result<Vec<f32>, LlmError> {
             let t = g
                 .tensor(name)
                 .ok_or_else(|| LlmError::MissingTensor(name.to_string()))?;
             if t.dims.len() != 1 || t.dims[0] as usize != len {
                 return Err(LlmError::BadTensorShape(name.to_string()));
             }
-            let data = g.tensor_data(bytes, name)?;
-            Ok(crate::quant::dequantize_vec(t.ty, data, len)?)
+            let r = t.data_range(g.data_start)?;
+            let (start, end) = (r.start as usize, r.end as usize);
+            if end > b.len() {
+                return Err(LlmError::BadTensorShape(name.to_string()));
+            }
+            let data = b.fetch(start, end)?;
+            Ok(crate::quant::dequantize_vec(t.ty, &data, len)?)
         }
 
         fn build(gguf: Gguf, backing: Backing) -> Result<Model, LlmError> {
             let cfg = Config::from_gguf(&gguf)?;
-            let bytes: &[u8] = match &backing {
-                Backing::Owned(v) => v,
-                Backing::Mapped(m) => m.bytes(),
-            };
+            let bytes = &backing;
             let g = &gguf;
             let n = bytes.len();
             let (e, kv, ff) = (cfg.n_embd, cfg.kv_dim(), cfg.n_ff);
@@ -11878,6 +13430,19 @@ mod model {
             } else {
                 token_embd
             };
+            if let Some(gc) = &cfg.gemma4 {
+                let g4 = Model::build_g4(g, bytes, &cfg, gc)?;
+                return Ok(Model {
+                    cfg,
+                    gguf,
+                    backing,
+                    layers: Vec::new(),
+                    g4: Some(g4),
+                    token_embd,
+                    output_norm,
+                    output,
+                });
+            }
             let mut layers = Vec::with_capacity(cfg.n_layer);
             for l in 0..cfg.n_layer {
                 let p = |s: &str| format!("blk.{l}.{s}");
@@ -11897,6 +13462,26 @@ mod model {
                     bq: bias("attn_q.bias", q_dim)?,
                     bk: bias("attn_k.bias", kv)?,
                     bv: bias("attn_v.bias", kv)?,
+                    q_norm: if cfg.qk_norm {
+                        Some(Model::vector(
+                            g,
+                            bytes,
+                            &p("attn_q_norm.weight"),
+                            cfg.head_dim,
+                        )?)
+                    } else {
+                        None
+                    },
+                    k_norm: if cfg.qk_norm {
+                        Some(Model::vector(
+                            g,
+                            bytes,
+                            &p("attn_k_norm.weight"),
+                            cfg.head_dim,
+                        )?)
+                    } else {
+                        None
+                    },
                     ffn_norm: Model::vector(g, bytes, &p("ffn_norm.weight"), e)?,
                     w_gate: Model::mat(g, n, &p("ffn_gate.weight"), e, ff)?,
                     w_up: Model::mat(g, n, &p("ffn_up.weight"), e, ff)?,
@@ -11908,9 +13493,79 @@ mod model {
                 gguf,
                 backing,
                 layers,
+                g4: None,
                 token_embd,
                 output_norm,
                 output,
+            })
+        }
+
+        fn build_g4(
+            g: &Gguf,
+            bytes: &Backing,
+            cfg: &Config,
+            gc: &crate::config::Gemma4Config,
+        ) -> Result<G4, LlmError> {
+            let n = bytes.len();
+            let (e, nh, nkv, ps) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, gc.n_embd_per_layer);
+            if ps == 0 {
+                return Err(LlmError::BadConfig("gemma4 needs per-layer embeddings"));
+            }
+            let mut layers = Vec::with_capacity(cfg.n_layer);
+            for l in 0..cfg.n_layer {
+                let p = |s: &str| format!("blk.{l}.{s}");
+                let hd = gc.head_dim(l);
+                let owns = l < gc.kv_layers;
+                let ff = g
+                    .tensor(&p("ffn_gate.weight"))
+                    .and_then(|t| t.dims.get(1).copied())
+                    .ok_or_else(|| LlmError::MissingTensor(p("ffn_gate.weight")))?
+                    as usize;
+                let wv = if owns && g.tensor(&p("attn_v.weight")).is_some() {
+                    Some(Model::mat(g, n, &p("attn_v.weight"), e, nkv * hd)?)
+                } else {
+                    None
+                };
+                layers.push(G4Layer {
+                    attn_norm: Model::vector(g, bytes, &p("attn_norm.weight"), e)?,
+                    wq: Model::mat(g, n, &p("attn_q.weight"), e, nh * hd)?,
+                    wk: if owns {
+                        Some(Model::mat(g, n, &p("attn_k.weight"), e, nkv * hd)?)
+                    } else {
+                        None
+                    },
+                    wv,
+                    wo: Model::mat(g, n, &p("attn_output.weight"), nh * hd, e)?,
+                    q_norm: Model::vector(g, bytes, &p("attn_q_norm.weight"), hd)?,
+                    k_norm: if owns {
+                        Some(Model::vector(g, bytes, &p("attn_k_norm.weight"), hd)?)
+                    } else {
+                        None
+                    },
+                    post_attn_norm: Model::vector(g, bytes, &p("post_attention_norm.weight"), e)?,
+                    ffn_norm: Model::vector(g, bytes, &p("ffn_norm.weight"), e)?,
+                    gate: Model::mat(g, n, &p("ffn_gate.weight"), e, ff)?,
+                    up: Model::mat(g, n, &p("ffn_up.weight"), e, ff)?,
+                    down: Model::mat(g, n, &p("ffn_down.weight"), ff, e)?,
+                    post_ffw_norm: Model::vector(g, bytes, &p("post_ffw_norm.weight"), e)?,
+                    inp_gate: Model::mat(g, n, &p("inp_gate.weight"), e, ps)?,
+                    proj: Model::mat(g, n, &p("proj.weight"), ps, e)?,
+                    post_norm: Model::vector(g, bytes, &p("post_norm.weight"), e)?,
+                    out_scale: Model::vector(g, bytes, &p("layer_output_scale.weight"), 1)?[0],
+                });
+            }
+            Ok(G4 {
+                layers,
+                ple_embd: Model::mat(
+                    g,
+                    n,
+                    "per_layer_token_embd.weight",
+                    ps * cfg.n_layer,
+                    cfg.n_vocab,
+                )?,
+                ple_proj: Model::mat(g, n, "per_layer_model_proj.weight", e, ps * cfg.n_layer)?,
+                ple_proj_norm: Model::vector(g, bytes, "per_layer_proj_norm.weight", ps)?,
+                rope_freqs: Model::vector(g, bytes, "rope_freqs.weight", gc.rope_dim_global / 2)?,
             })
         }
 
@@ -11918,7 +13573,7 @@ mod model {
         pub(crate) fn matvec(&self, m: &Mat, x: &[f32], out: &mut [f32]) -> Result<(), LlmError> {
             Ok(crate::quant::matvec(
                 m.ty,
-                &self.bytes()[m.start..m.end],
+                &self.weight(m)?,
                 m.rows,
                 m.cols,
                 x,
@@ -11936,7 +13591,7 @@ mod model {
         ) -> Result<(), LlmError> {
             Ok(crate::quant::matmat(
                 m.ty,
-                &self.bytes()[m.start..m.end],
+                &self.weight(m)?,
                 m.rows,
                 m.cols,
                 xs,
@@ -11947,18 +13602,29 @@ mod model {
 
         /// The embedding row of `token`.
         pub(crate) fn embed(&self, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
-            let m = &self.token_embd;
+            self.row(&self.token_embd, token, out)
+        }
+
+        /// Row `token` of a table-like matrix (embedding, per-layer embedding), dequantised.
+        pub(crate) fn row(&self, m: &Mat, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
             let row = token as usize;
             if row >= m.rows {
                 return Err(LlmError::BadToken(token));
             }
             let rb = crate::quant::byte_len(m.ty, m.cols)?;
             let start = m.start + row * rb;
-            Ok(crate::quant::dequantize(
-                m.ty,
-                &self.bytes()[start..start + rb],
-                out,
-            )?)
+            // Only this row is read, never the whole embedding matrix.
+            let data = match &self.backing {
+                Backing::Streamed(s) => {
+                    let mut buf = vec![0u8; rb];
+                    s.src
+                        .read_at(start as u64, &mut buf)
+                        .map_err(|e| LlmError::Io(e.to_string()))?;
+                    Bytes::Shared(buf.into())
+                }
+                b => b.fetch(start, start + rb)?,
+            };
+            Ok(crate::quant::dequantize(m.ty, &data, out)?)
         }
     }
 }
@@ -12203,6 +13869,41 @@ mod session {
         hidden: Vec<f32>,
         logits: Vec<f32>,
         scores: Vec<f32>,
+        /// Gemma 4 key/value caches (`[layer][kv_head][position][head_dim]`; empty for layers that
+        /// read another layer's cache).
+        g4k: Vec<Vec<f32>>,
+        g4v: Vec<Vec<f32>>,
+    }
+
+    /// Rotate the first `rope_dim` dimensions of every head (split-half pairing), dividing each
+    /// pair's frequency by `factors[i]` when given (proportional RoPE).
+    fn rope_factors(
+        v: &mut [f32],
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        base: f32,
+        factors: Option<&[f32]>,
+    ) {
+        for h in 0..heads {
+            let o = h * head_dim;
+            for i in 0..rope_dim / 2 {
+                let mut freq = base.powf(-((2 * i) as f32) / rope_dim as f32);
+                if let Some(f) = factors {
+                    freq /= f[i];
+                }
+                let (s, c) = (pos as f32 * freq).sin_cos();
+                let (x0, x1) = (v[o + i], v[o + i + rope_dim / 2]);
+                v[o + i] = x0 * c - x1 * s;
+                v[o + i + rope_dim / 2] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    /// GELU, tanh approximation.
+    fn gelu(x: f32) -> f32 {
+        0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
     }
 
     /// Rotate the first `rope_dim` dimensions of every head.
@@ -12231,6 +13932,17 @@ mod session {
         }
     }
 
+    /// RMS-normalise every `head_dim`-wide head of `buf` (any number of tokens) with the shared
+    /// learned weight `w`.
+    fn head_norm(buf: &mut [f32], head_dim: usize, w: &[f32], eps: f32) -> Result<(), LlmError> {
+        let mut tmp = vec![0.0f32; head_dim];
+        for head in buf.chunks_exact_mut(head_dim) {
+            map_op(ops::rmsnorm(head, w, eps, &mut tmp))?;
+            head.copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
     fn map_op<T>(r: Result<T, crate::kernels::OpError>) -> Result<T, LlmError> {
         r.map_err(|_| LlmError::NonFinite)
     }
@@ -12244,8 +13956,27 @@ mod session {
                     "max_ctx must be between 1 and the trained context length",
                 ));
             }
-            let cache = c.n_layer * c.n_head_kv * max_ctx * c.head_dim;
+            let gemma = c.gemma4.as_ref();
+            // Gemma 4 sizes its caches per layer (head widths differ), below.
+            let cache = if gemma.is_some() {
+                0
+            } else {
+                c.n_layer * c.n_head_kv * max_ctx * c.head_dim
+            };
             let q_dim = c.n_head * c.head_dim;
+            let (g4k, g4v): (Vec<Vec<f32>>, Vec<Vec<f32>>) = match gemma {
+                Some(g) => (0..c.n_layer)
+                    .map(|l| {
+                        let n = if l < g.kv_layers {
+                            c.n_head_kv * max_ctx * g.head_dim(l)
+                        } else {
+                            0
+                        };
+                        (vec![0.0; n], vec![0.0; n])
+                    })
+                    .unzip(),
+                None => (Vec::new(), Vec::new()),
+            };
             Ok(Session {
                 model,
                 limit: max_ctx,
@@ -12263,6 +13994,8 @@ mod session {
                 hidden: vec![0.0; c.n_ff],
                 logits: vec![0.0; c.n_vocab],
                 scores: vec![0.0; max_ctx],
+                g4k,
+                g4v,
             })
         }
 
@@ -12279,6 +14012,446 @@ mod session {
         /// Forget everything and start again from position 0.
         pub fn reset(&mut self) {
             self.pos = 0;
+        }
+
+        /// Rewind to `pos` tokens, keeping the cache of those tokens, so a prompt that starts
+        /// the same way as the last one only needs its new tail processed. Cache entries past
+        /// `pos` are overwritten as new tokens arrive. Fails if `pos` is ahead of the session.
+        pub fn truncate(&mut self, pos: usize) -> Result<(), LlmError> {
+            if pos > self.pos {
+                return Err(LlmError::BadConfig(
+                    "cannot truncate past the current position",
+                ));
+            }
+            self.pos = pos;
+            Ok(())
+        }
+
+        /// Like [`Session::generate`], but keeps what the session already holds: `history` is the
+        /// tokens whose cache is in the session (prompts and replies so far). The longest start
+        /// `prompt` shares with it is reused, only the rest is processed, and `history` is
+        /// updated to the new prompt plus the reply. A prompt that does not fit is an error;
+        /// a prompt that shares nothing starts the session over.
+        pub fn generate_cached(
+            &mut self,
+            history: &mut Vec<u32>,
+            prompt: &[u32],
+            max_new: usize,
+            sampler: &mut Sampler,
+            stop: &[u32],
+        ) -> Result<Vec<u32>, LlmError> {
+            if prompt.is_empty() {
+                return Err(LlmError::BadConfig("a prompt needs at least one token"));
+            }
+            if prompt.len() > self.limit {
+                return Err(LlmError::ContextFull);
+            }
+            // Always leave one token to process, so the logits are fresh.
+            let keep = history
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(prompt.len() - 1)
+                .min(self.pos);
+            self.truncate(keep)?;
+            let out = self.generate(&prompt[keep..], max_new, sampler, stop)?;
+            history.clear();
+            history.extend_from_slice(prompt);
+            history.extend_from_slice(&out);
+            Ok(out)
+        }
+
+        /// One token through the Gemma 4 layers (see the architecture notes in `PLAN-NEXT`).
+        fn g4_forward(
+            &mut self,
+            token: u32,
+            obs: &mut Option<Observer<'_>>,
+        ) -> Result<(), LlmError> {
+            let m = self.model;
+            let c = m.config();
+            let (Some(gc), Some(g4)) = (c.gemma4.as_ref(), m.g4.as_ref()) else {
+                return Err(LlmError::BadConfig("not a gemma4 model"));
+            };
+            let (e, nh, nkv, eps) = (c.n_embd, c.n_head, c.n_head_kv, c.rms_eps);
+            let (nl, ps) = (c.n_layer, gc.n_embd_per_layer);
+            let pos = self.pos;
+
+            // Scaled token embedding.
+            m.embed(token, &mut self.x)?;
+            let es = (e as f32).sqrt();
+            for v in &mut self.x {
+                *v *= es;
+            }
+
+            // The per-layer inputs: the token's own per-layer rows plus a projection of the
+            // embedding, normalised.
+            let mut ple = vec![0.0f32; ps * nl];
+            m.row(&g4.ple_embd, token, &mut ple)?;
+            let tok_scale = (ps as f32).sqrt() / 2.0f32.sqrt();
+            for v in &mut ple {
+                *v *= tok_scale;
+            }
+            let mut proj = vec![0.0f32; ps * nl];
+            m.matvec(&g4.ple_proj, &self.x, &mut proj)?;
+            let norm_w: Vec<f32> = g4.ple_proj_norm.iter().map(|w| w / 2.0f32.sqrt()).collect();
+            let mut tmp = vec![0.0f32; ps];
+            for l in 0..nl {
+                let sl = &mut proj[l * ps..(l + 1) * ps];
+                // Scaling the projection by 1/sqrt(n_embd) before the norm is the same as this eps.
+                map_op(ops::rmsnorm(sl, &norm_w, eps * e as f32, &mut tmp))?;
+                for (p, t) in ple[l * ps..(l + 1) * ps].iter_mut().zip(&tmp) {
+                    *p += t;
+                }
+            }
+
+            let max_hd = gc.head_swa.max(gc.head_global);
+            let mut q = vec![0.0f32; nh * max_hd];
+            let mut kb = vec![0.0f32; nkv * max_hd];
+            let mut vb = vec![0.0f32; nkv * max_hd];
+            let mut ctx = vec![0.0f32; nh * max_hd];
+            let mut tmp_head = vec![0.0f32; max_hd];
+            let mut xn = vec![0.0f32; e];
+            let mut o = vec![0.0f32; e];
+            for (l, ly) in g4.layers.iter().enumerate() {
+                let hd = gc.head_dim(l);
+                let sliding = gc.sliding[l];
+                let (rope_dim, base, factors) = if sliding {
+                    (gc.rope_dim_swa, gc.rope_base_swa, None)
+                } else {
+                    (
+                        gc.rope_dim_global,
+                        gc.rope_base_global,
+                        Some(&g4.rope_freqs[..]),
+                    )
+                };
+                map_op(ops::rmsnorm(&self.x, &ly.attn_norm, eps, &mut xn))?;
+                let qd = nh * hd;
+                m.matvec(&ly.wq, &xn, &mut q[..qd])?;
+                head_norm(&mut q[..qd], hd, &ly.q_norm, eps)?;
+                rope_factors(&mut q[..qd], nh, hd, rope_dim, pos, base, factors);
+                if let (Some(wk), Some(kn)) = (&ly.wk, &ly.k_norm) {
+                    let kd = nkv * hd;
+                    m.matvec(wk, &xn, &mut kb[..kd])?;
+                    match &ly.wv {
+                        Some(wv) => m.matvec(wv, &xn, &mut vb[..kd])?,
+                        None => vb[..kd].copy_from_slice(&kb[..kd]),
+                    }
+                    head_norm(&mut kb[..kd], hd, kn, eps)?;
+                    for head in vb[..kd].chunks_exact_mut(hd) {
+                        map_op(ops::rmsnorm(head, &[], eps, &mut tmp_head[..hd]))?;
+                        head.copy_from_slice(&tmp_head[..hd]);
+                    }
+                    rope_factors(&mut kb[..kd], nkv, hd, rope_dim, pos, base, factors);
+                    for h in 0..nkv {
+                        let at = (h * self.limit + pos) * hd;
+                        self.g4k[l][at..at + hd].copy_from_slice(&kb[h * hd..(h + 1) * hd]);
+                        self.g4v[l][at..at + hd].copy_from_slice(&vb[h * hd..(h + 1) * hd]);
+                    }
+                }
+                let src = gc.kv_source(l);
+                let start = if sliding {
+                    (pos + 1).saturating_sub(gc.window)
+                } else {
+                    0
+                };
+                let group = nh / nkv;
+                for h in 0..nh {
+                    let base_at = (h / group) * self.limit * hd;
+                    let (a, b) = (base_at + start * hd, base_at + (pos + 1) * hd);
+                    map_op(ops::attention(
+                        &q[h * hd..(h + 1) * hd],
+                        &self.g4k[src][a..b],
+                        &self.g4v[src][a..b],
+                        pos + 1 - start,
+                        1.0,
+                        &mut self.scores,
+                        &mut ctx[h * hd..(h + 1) * hd],
+                    ))?;
+                }
+                m.matvec(&ly.wo, &ctx[..qd], &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_attn_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+
+                // Feed-forward.
+                map_op(ops::rmsnorm(&self.x, &ly.ffn_norm, eps, &mut xn))?;
+                let ff = ly.gate.rows;
+                let mut gate = vec![0.0f32; ff];
+                let mut up = vec![0.0f32; ff];
+                m.matvec(&ly.gate, &xn, &mut gate)?;
+                m.matvec(&ly.up, &xn, &mut up)?;
+                for (g, u) in gate.iter_mut().zip(&up) {
+                    *g = gelu(*g) * u;
+                }
+                if let Some(ob) = obs.as_deref_mut() {
+                    if !ob(l, &gate) {
+                        return Err(observer_failed());
+                    }
+                }
+                m.matvec(&ly.down, &gate, &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_ffw_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+
+                // This layer's own embedding.
+                let mut t = vec![0.0f32; ps];
+                m.matvec(&ly.inp_gate, &self.x, &mut t)?;
+                for (v, p) in t.iter_mut().zip(&ple[l * ps..(l + 1) * ps]) {
+                    *v = gelu(*v) * p;
+                }
+                m.matvec(&ly.proj, &t, &mut o)?;
+                map_op(ops::rmsnorm(&o, &ly.post_norm, eps, &mut xn))?;
+                for (x, a) in self.x.iter_mut().zip(&xn) {
+                    *x += a;
+                }
+                for x in &mut self.x {
+                    *x *= ly.out_scale;
+                }
+            }
+
+            map_op(ops::rmsnorm(&self.x, &m.output_norm, eps, &mut xn))?;
+            m.matvec(&m.output, &xn, &mut self.logits)?;
+            if gc.softcap > 0.0 {
+                for v in &mut self.logits {
+                    *v = gc.softcap * (*v / gc.softcap).tanh();
+                }
+            }
+            if self.logits.iter().any(|v| !v.is_finite()) {
+                return Err(LlmError::NonFinite);
+            }
+            self.pos += 1;
+            Ok(())
+        }
+
+        /// Several tokens (at least two) through the Gemma 4 layers together: the same
+        /// arithmetic as [`Session::g4_forward`], with the weight matrices read once per chunk.
+        fn g4_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), LlmError> {
+            let m = self.model;
+            let c = m.config();
+            let (Some(gc), Some(g4)) = (c.gemma4.as_ref(), m.g4.as_ref()) else {
+                return Err(LlmError::BadConfig("not a gemma4 model"));
+            };
+            let (e, nh, nkv, eps) = (c.n_embd, c.n_head, c.n_head_kv, c.rms_eps);
+            let (nl, ps) = (c.n_layer, gc.n_embd_per_layer);
+            let t = tokens.len();
+            let base_pos = self.pos;
+            let pw = ps * nl;
+            let inv_sqrt2 = 1.0 / 2.0f32.sqrt();
+
+            let mut x = vec![0.0f32; t * e];
+            let es = (e as f32).sqrt();
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut x[i * e..(i + 1) * e];
+                m.embed(tok, row)?;
+                for v in row.iter_mut() {
+                    *v *= es;
+                }
+            }
+            let mut ple = vec![0.0f32; t * pw];
+            let tok_scale = (ps as f32).sqrt() * inv_sqrt2;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let row = &mut ple[i * pw..(i + 1) * pw];
+                m.row(&g4.ple_embd, tok, row)?;
+                for v in row.iter_mut() {
+                    *v *= tok_scale;
+                }
+            }
+            let mut proj = vec![0.0f32; t * pw];
+            m.matmat(&g4.ple_proj, &x, t, &mut proj)?;
+            let norm_w: Vec<f32> = g4.ple_proj_norm.iter().map(|w| w * inv_sqrt2).collect();
+            let mut tmp = vec![0.0f32; ps];
+            for (i, p) in ple.chunks_exact_mut(pw).enumerate() {
+                for l in 0..nl {
+                    let sl = &proj[i * pw + l * ps..i * pw + (l + 1) * ps];
+                    map_op(ops::rmsnorm(sl, &norm_w, eps * e as f32, &mut tmp))?;
+                    for (a, b) in p[l * ps..(l + 1) * ps].iter_mut().zip(&tmp) {
+                        *a += b;
+                    }
+                }
+            }
+            drop(proj);
+
+            let max_hd = gc.head_swa.max(gc.head_global);
+            let max_ff = g4.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+            let mut q = vec![0.0f32; t * nh * max_hd];
+            let mut kb = vec![0.0f32; t * nkv * max_hd];
+            let mut vb = vec![0.0f32; t * nkv * max_hd];
+            let mut ctx = vec![0.0f32; t * nh * max_hd];
+            let mut tmp_head = vec![0.0f32; max_hd];
+            let mut xn = vec![0.0f32; t * e];
+            let mut o = vec![0.0f32; t * e];
+            let mut gate = vec![0.0f32; t * max_ff];
+            let mut up = vec![0.0f32; t * max_ff];
+            let mut small = vec![0.0f32; t * ps];
+            let mut one = vec![0.0f32; e];
+            for (l, ly) in g4.layers.iter().enumerate() {
+                let hd = gc.head_dim(l);
+                let sliding = gc.sliding[l];
+                let (rope_dim, base, factors) = if sliding {
+                    (gc.rope_dim_swa, gc.rope_base_swa, None)
+                } else {
+                    (
+                        gc.rope_dim_global,
+                        gc.rope_base_global,
+                        Some(&g4.rope_freqs[..]),
+                    )
+                };
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &ly.attn_norm,
+                        eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                let (qd, kd) = (nh * hd, nkv * hd);
+                m.matmat(&ly.wq, &xn, t, &mut q[..t * qd])?;
+                head_norm(&mut q[..t * qd], hd, &ly.q_norm, eps)?;
+                for i in 0..t {
+                    rope_factors(
+                        &mut q[i * qd..(i + 1) * qd],
+                        nh,
+                        hd,
+                        rope_dim,
+                        base_pos + i,
+                        base,
+                        factors,
+                    );
+                }
+                if let (Some(wk), Some(kn)) = (&ly.wk, &ly.k_norm) {
+                    m.matmat(wk, &xn, t, &mut kb[..t * kd])?;
+                    match &ly.wv {
+                        Some(wv) => m.matmat(wv, &xn, t, &mut vb[..t * kd])?,
+                        None => vb[..t * kd].copy_from_slice(&kb[..t * kd]),
+                    }
+                    head_norm(&mut kb[..t * kd], hd, kn, eps)?;
+                    for head in vb[..t * kd].chunks_exact_mut(hd) {
+                        map_op(ops::rmsnorm(head, &[], eps, &mut tmp_head[..hd]))?;
+                        head.copy_from_slice(&tmp_head[..hd]);
+                    }
+                    for i in 0..t {
+                        let pos = base_pos + i;
+                        rope_factors(
+                            &mut kb[i * kd..(i + 1) * kd],
+                            nkv,
+                            hd,
+                            rope_dim,
+                            pos,
+                            base,
+                            factors,
+                        );
+                        for h in 0..nkv {
+                            let at = (h * self.limit + pos) * hd;
+                            let s = i * kd + h * hd;
+                            self.g4k[l][at..at + hd].copy_from_slice(&kb[s..s + hd]);
+                            self.g4v[l][at..at + hd].copy_from_slice(&vb[s..s + hd]);
+                        }
+                    }
+                }
+                let src = gc.kv_source(l);
+                let group = nh / nkv;
+                for i in 0..t {
+                    let pos = base_pos + i;
+                    let start = if sliding {
+                        (pos + 1).saturating_sub(gc.window)
+                    } else {
+                        0
+                    };
+                    for h in 0..nh {
+                        let base_at = (h / group) * self.limit * hd;
+                        let (a, b) = (base_at + start * hd, base_at + (pos + 1) * hd);
+                        let at = i * qd + h * hd;
+                        map_op(ops::attention(
+                            &q[at..at + hd],
+                            &self.g4k[src][a..b],
+                            &self.g4v[src][a..b],
+                            pos + 1 - start,
+                            1.0,
+                            &mut self.scores,
+                            &mut ctx[at..at + hd],
+                        ))?;
+                    }
+                }
+                m.matmat(&ly.wo, &ctx[..t * qd], t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(
+                        &o[r.clone()],
+                        &ly.post_attn_norm,
+                        eps,
+                        &mut one,
+                    ))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv += a;
+                    }
+                }
+
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &ly.ffn_norm,
+                        eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                let ff = ly.gate.rows;
+                m.matmat(&ly.gate, &xn, t, &mut gate[..t * ff])?;
+                m.matmat(&ly.up, &xn, t, &mut up[..t * ff])?;
+                for (g, u) in gate[..t * ff].iter_mut().zip(&up[..t * ff]) {
+                    *g = gelu(*g) * u;
+                }
+                m.matmat(&ly.down, &gate[..t * ff], t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(
+                        &o[r.clone()],
+                        &ly.post_ffw_norm,
+                        eps,
+                        &mut one,
+                    ))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv += a;
+                    }
+                }
+
+                m.matmat(&ly.inp_gate, &x, t, &mut small)?;
+                for i in 0..t {
+                    let p = &ple[i * pw + l * ps..i * pw + (l + 1) * ps];
+                    for (v, p) in small[i * ps..(i + 1) * ps].iter_mut().zip(p) {
+                        *v = gelu(*v) * p;
+                    }
+                }
+                m.matmat(&ly.proj, &small, t, &mut o)?;
+                for i in 0..t {
+                    let r = i * e..(i + 1) * e;
+                    map_op(ops::rmsnorm(&o[r.clone()], &ly.post_norm, eps, &mut one))?;
+                    for (xv, a) in x[r].iter_mut().zip(&one) {
+                        *xv = (*xv + a) * ly.out_scale;
+                    }
+                }
+            }
+            self.pos += t;
+            if want_logits {
+                map_op(ops::rmsnorm(
+                    &x[(t - 1) * e..],
+                    &m.output_norm,
+                    eps,
+                    &mut one,
+                ))?;
+                m.matvec(&m.output, &one, &mut self.logits)?;
+                if gc.softcap > 0.0 {
+                    for v in &mut self.logits {
+                        *v = gc.softcap * (*v / gc.softcap).tanh();
+                    }
+                }
+                if self.logits.iter().any(|v| !v.is_finite()) {
+                    return Err(LlmError::NonFinite);
+                }
+            }
+            Ok(())
         }
 
         fn cache_base(&self, layer: usize, kv_head: usize) -> usize {
@@ -12311,6 +14484,10 @@ mod session {
             if self.pos >= self.limit {
                 return Err(LlmError::ContextFull);
             }
+            if c.gemma4.is_some() {
+                self.g4_forward(token, obs)?;
+                return Ok(&self.logits);
+            }
             let pos = self.pos;
             m.embed(token, &mut self.x)?;
             let group = c.n_head / c.n_head_kv;
@@ -12336,6 +14513,10 @@ mod session {
                             *v += b;
                         }
                     }
+                }
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    head_norm(&mut self.q, c.head_dim, qn, c.rms_eps)?;
+                    head_norm(&mut self.kbuf, c.head_dim, kn, c.rms_eps)?;
                 }
                 rope(
                     &mut self.q,
@@ -12444,6 +14625,25 @@ mod session {
             if tokens.len() > self.remaining() {
                 return Err(LlmError::ContextFull);
             }
+            if self.model.config().gemma4.is_some() {
+                if obs.is_some() {
+                    // An observer sees each token's activations, so go one token at a time.
+                    for &t in tokens {
+                        self.forward_inner(t, obs)?;
+                    }
+                    return Ok(&self.logits);
+                }
+                let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_CHUNK).collect();
+                let last = chunks.len() - 1;
+                for (i, ch) in chunks.into_iter().enumerate() {
+                    if ch.len() == 1 {
+                        self.g4_forward(ch[0], &mut None)?;
+                    } else {
+                        self.g4_chunk(ch, i == last)?;
+                    }
+                }
+                return Ok(&self.logits);
+            }
             let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_CHUNK).collect();
             let last = chunks.len() - 1;
             for (i, ch) in chunks.into_iter().enumerate() {
@@ -12511,6 +14711,10 @@ mod session {
                             }
                         }
                     }
+                }
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    head_norm(&mut q, c.head_dim, qn, c.rms_eps)?;
+                    head_norm(&mut kb, c.head_dim, kn, c.rms_eps)?;
                 }
                 for i in 0..t {
                     let pos = base_pos + i;
@@ -12633,7 +14837,7 @@ mod session {
     }
 }
 
-pub use config::{Config, LlmError, RopeStyle};
+pub use config::{Config, Gemma4Config, LlmError, RopeStyle};
 pub use model::Model;
 pub use sampler::Sampler;
 pub use session::{Observer, Session};
