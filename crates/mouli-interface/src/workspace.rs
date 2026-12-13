@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::ids::IdGen;
 use crate::intent::{Intent, CHAT};
 use crate::message::{Role, Session};
+use crate::persist::SavedSession;
 use crate::policy::{Policy, Role as Permissions, Verdict};
 use crate::routing::{choose, ModelEntry, Needs, Route};
 use crate::wash::{is_sensitive, wash, Mode, Vault};
@@ -210,6 +211,51 @@ impl Workspace {
         let t = self.now();
         self.audit.append(t, user, "session.open", &id, "ok");
         Ok(id)
+    }
+
+    /// Every session, by id.
+    pub fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.values()
+    }
+
+    /// Puts a saved session back with its conversation. The id is kept and counted, so a new
+    /// identifier can never equal it. Nothing is added to the audit log (opening it was audited
+    /// when it happened), and the logical clock moves past the saved ticks.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for a blank tenant, user or id, or a blank message;
+    /// [`Error::NotFound`] when the role is unknown; [`Error::Conflict`] when the id is already
+    /// in use. Nothing is changed on failure.
+    pub fn import_session(&mut self, saved: SavedSession) -> Result<()> {
+        if saved.id.trim().is_empty()
+            || saved.tenant.trim().is_empty()
+            || saved.user.trim().is_empty()
+        {
+            return Err(Error::Invalid(
+                "session id, tenant and user are required".into(),
+            ));
+        }
+        if !self.roles.contains_key(&saved.role) {
+            return Err(Error::NotFound(format!("role {}", saved.role)));
+        }
+        if self.sessions.contains_key(&saved.id) {
+            return Err(Error::Conflict(format!(
+                "session {} already exists",
+                saved.id
+            )));
+        }
+        // Build on a scratch generator so a bad message leaves the workspace untouched.
+        let mut scratch = self.ids.clone();
+        let mut ses = Session::new(saved.id.clone(), &saved.tenant, &saved.user, &saved.role);
+        for m in &saved.messages {
+            ses.add(m.role, &m.content, m.tick, &mut scratch)?;
+        }
+        self.ids = scratch;
+        self.ids.observe(&saved.id);
+        let top = saved.messages.iter().map(|m| m.tick).max().unwrap_or(0);
+        self.tick = self.tick.max(top);
+        self.sessions.insert(saved.id, ses);
+        Ok(())
     }
 
     /// A session, if it belongs to `tenant`. Another tenant's session looks like a missing one.
@@ -765,6 +811,46 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_session_comes_back_with_its_chat_and_new_ids_do_not_collide() {
+        use crate::persist::SavedMessage;
+        let mut w = Workspace::new(Policy::default(), Limits::default()).unwrap();
+        w.add_role(Permissions::new("user", &["chat"]));
+        let saved = |id: &str, tenant: &str, role: &str, text: &str| SavedSession {
+            id: id.into(),
+            tenant: tenant.into(),
+            user: "ann".into(),
+            role: role.into(),
+            messages: vec![SavedMessage {
+                role: Role::User,
+                content: text.into(),
+                tick: 9,
+            }],
+        };
+        w.import_session(saved("ses-000007", "acme", "user", "hello"))
+            .unwrap();
+        let s = w.session("acme", "ses-000007").unwrap();
+        assert_eq!(s.messages()[0].content, "hello");
+        assert_eq!(s.messages()[0].tick, 9);
+        assert!(w.session("other", "ses-000007").is_err());
+        assert_eq!(w.audit().records().len(), 0, "nothing audited by a restore");
+        let fresh = w.open_session("acme", "bob", "user").unwrap();
+        assert_eq!(fresh, "ses-000008", "the next one after the saved id");
+        for bad in [
+            saved("ses-000007", "acme", "user", "dup"),
+            saved("ses-1", " ", "user", "x"),
+            saved("ses-2", "acme", "ghost", "x"),
+            saved("ses-3", "acme", "user", "  "),
+            saved(" ", "acme", "user", "x"),
+        ] {
+            assert!(w.import_session(bad).is_err());
+        }
+        assert!(
+            w.session("acme", "ses-3").is_err(),
+            "a failed import leaves nothing"
+        );
+    }
+
     use super::*;
     use crate::capability::testapp::Notes;
 

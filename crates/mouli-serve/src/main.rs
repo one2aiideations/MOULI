@@ -6,7 +6,7 @@
 //!                                          With tenant, user and role the key may also use /v1/agent/
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
-//!                   [--agent [--files DIR]]
+//!                   [--agent [--files DIR] [--state DIR]]
 //! ```
 
 use mouli_serve::agent::AgentConfig;
@@ -98,9 +98,16 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             cfg.apps = Arc::new(move || vec![Box::new(Files::new(PathBuf::from(&dir)))]);
         }
-        server.enable_agent(&cfg);
+        cfg.state = flag(args, "--state").map(PathBuf::from);
+        server.try_enable_agent(&cfg)?;
         let tools = if files.is_some() { "files" } else { "none" };
-        eprintln!("mouli-serve: agent endpoints on (roles user, approver, admin; tools: {tools})");
+        let kept = cfg.state.as_ref().map_or_else(
+            || "not kept across restarts".to_string(),
+            |d| format!("kept in {}", d.display()),
+        );
+        eprintln!(
+            "mouli-serve: agent endpoints on (roles user, approver, admin; tools: {tools}; state {kept})"
+        );
     }
     let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
@@ -140,7 +147,7 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent [--files DIR]]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent [--files DIR] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");

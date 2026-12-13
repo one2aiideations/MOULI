@@ -15,10 +15,11 @@
 //! - [`artifact`]: immutable, content-hashed artifact versions.
 //! - [`audit`]: hash-chained audit log.
 //! - [`workflow`]: state machine, limits and retry backoff.
+//! - [`persist`]: the line formats for saving audit records, held approvals and sessions.
 //! - [`workspace`]: [`Workspace`], which ties them together.
 //!
 //! Not here: the UI itself (terminal, kiosk or web), running the model (see `mouli-llm`),
-//! persistence, real identity and encryption (`mouli-identity`), and document format converters.
+//! the files themselves (hosts write them), real identity and encryption (`mouli-identity`), and document format converters.
 //! Nothing here has been used by a real application yet.
 
 pub mod approval;
@@ -30,6 +31,7 @@ pub mod error;
 pub mod ids;
 pub mod intent;
 pub mod message;
+pub mod persist;
 pub mod policy;
 pub mod routing;
 pub mod wash;
