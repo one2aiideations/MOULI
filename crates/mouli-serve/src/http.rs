@@ -60,6 +60,9 @@ pub fn reason(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
+        403 => "Forbidden",
+        409 => "Conflict",
         503 => "Service Unavailable",
         _ => "Unknown",
     }

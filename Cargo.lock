@@ -2791,6 +2791,7 @@ name = "mouli-serve"
 version = "0.1.0"
 dependencies = [
  "mouli-crypto",
+ "mouli-interface",
  "mouli-llm",
  "mouli-systems",
  "sha2",
