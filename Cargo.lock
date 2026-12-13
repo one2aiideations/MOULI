@@ -2787,6 +2787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-serve"
+version = "0.1.0"
+dependencies = [
+ "mouli-crypto",
+ "mouli-llm",
+ "mouli-systems",
+ "sha2",
+]
+
+[[package]]
 name = "mouli-sheet"
 version = "0.1.0"
 

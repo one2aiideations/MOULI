@@ -1,0 +1,813 @@
+//! The OpenAI-compatible API: routing, authentication, limits, and the JSON in and out.
+//!
+//! `GET /health` needs no key. `GET /v1/models` and `POST /v1/chat/completions` (with or without
+//! `"stream": true`) need `Authorization: Bearer <key>`. Requests are checked before the model is
+//! touched: sizes, counts, roles and number ranges all have limits. Model errors are logged to
+//! stderr and answered with a plain message; internals are not sent to the client.
+
+use crate::auth::{bearer, KeyStore};
+use crate::http::{self, ReadError};
+use mouli_systems::gateway::json::{self, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Who spoke in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Instructions.
+    System,
+    /// The person.
+    User,
+    /// An earlier answer.
+    Assistant,
+}
+
+/// A validated chat request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRequest {
+    /// The model asked for; `None` means the server's default.
+    pub model: Option<String>,
+    /// The conversation, in order.
+    pub messages: Vec<(Role, String)>,
+    /// Most tokens to generate.
+    pub max_tokens: usize,
+    /// Sampling temperature; 0 is greedy.
+    pub temperature: f32,
+    /// Nucleus sampling mass.
+    pub top_p: f32,
+    /// Sampler seed (the same seed gives the same draws).
+    pub seed: u64,
+    /// Whether to stream the answer as server-sent events.
+    pub stream: bool,
+}
+
+/// How a generation ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finish {
+    /// `stop` (the model ended) or `length` (the limit was reached).
+    pub reason: &'static str,
+    /// Tokens in the prompt.
+    pub prompt_tokens: usize,
+    /// Tokens generated.
+    pub completion_tokens: usize,
+}
+
+/// What produces answers. One request runs at a time.
+pub trait Backend: Send {
+    /// The names of the models that can be asked for; the first is the default.
+    fn models(&self) -> Vec<String>;
+    /// Generates an answer, calling `emit` with each new piece of text. `emit` returns `false`
+    /// when the client has gone, and the backend should stop then.
+    ///
+    /// # Errors
+    /// A description of the failure (logged, not sent to the client).
+    fn chat(
+        &mut self,
+        req: &ChatRequest,
+        model: &str,
+        emit: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Finish, String>;
+}
+
+/// Limits the server enforces.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Requests per key per minute.
+    pub per_minute: u32,
+    /// Largest `max_tokens` a request may ask for.
+    pub max_tokens_cap: usize,
+    /// `max_tokens` when a request gives none.
+    pub default_max_tokens: usize,
+    /// Most messages in one request.
+    pub max_messages: usize,
+    /// Largest total message text, in bytes.
+    pub max_chars: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            per_minute: 60,
+            max_tokens_cap: 4096,
+            default_max_tokens: 256,
+            max_messages: 64,
+            max_chars: 256 * 1024,
+        }
+    }
+}
+
+/// The server: keys, limits and one backend. Share it between connection threads.
+pub struct Server<B: Backend> {
+    keys: KeyStore,
+    cfg: Config,
+    backend: Mutex<B>,
+    windows: Mutex<HashMap<String, (u64, u32)>>,
+    next_id: AtomicU64,
+}
+
+fn err_body(kind: &str, msg: &str) -> Vec<u8> {
+    json::obj(vec![(
+        "error",
+        json::obj(vec![("message", json::s(msg)), ("type", json::s(kind))]),
+    )])
+    .to_json()
+    .into_bytes()
+}
+
+fn num(v: &Value, key: &str) -> Result<Option<f64>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Num(n)) if n.is_finite() => Ok(Some(*n)),
+        Some(_) => Err(format!("{key} must be a number")),
+    }
+}
+
+/// Reads and checks a chat request body.
+///
+/// # Errors
+/// A message for the client naming what is wrong.
+pub fn parse_chat(body: &[u8], cfg: &Config) -> Result<ChatRequest, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "the body must be UTF-8 JSON".to_string())?;
+    let v = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(Value::Arr(items)) = v.get("messages") else {
+        return Err("messages must be an array".into());
+    };
+    if items.is_empty() || items.len() > cfg.max_messages {
+        return Err(format!(
+            "messages must hold 1 to {} entries",
+            cfg.max_messages
+        ));
+    }
+    let mut messages = Vec::new();
+    let mut chars = 0usize;
+    for m in items {
+        let role = match m.str("role") {
+            Some("system") => Role::System,
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            _ => return Err("each message needs a role of system, user or assistant".into()),
+        };
+        let Some(content) = m.str("content") else {
+            return Err("each message needs text content".into());
+        };
+        chars += content.len();
+        if chars > cfg.max_chars {
+            return Err("the messages are too long".into());
+        }
+        messages.push((role, content.to_string()));
+    }
+    if !matches!(messages.last(), Some((Role::User, _))) {
+        return Err("the last message must be from the user".into());
+    }
+    let max_tokens = match num(&v, "max_tokens")?.or(num(&v, "max_completion_tokens")?) {
+        None => cfg.default_max_tokens,
+        Some(n) if n >= 1.0 && n.fract() == 0.0 && n <= cfg.max_tokens_cap as f64 => n as usize,
+        Some(_) => {
+            return Err(format!(
+                "max_tokens must be a whole number from 1 to {}",
+                cfg.max_tokens_cap
+            ))
+        }
+    };
+    let temperature = match num(&v, "temperature")? {
+        None => 0.7,
+        Some(t) if (0.0..=2.0).contains(&t) => t as f32,
+        Some(_) => return Err("temperature must be from 0 to 2".into()),
+    };
+    let top_p = match num(&v, "top_p")? {
+        None => 1.0,
+        Some(p) if p > 0.0 && p <= 1.0 => p as f32,
+        Some(_) => return Err("top_p must be above 0 and at most 1".into()),
+    };
+    let seed = match num(&v, "seed")? {
+        None => 0,
+        Some(s) if s >= 0.0 && s.fract() == 0.0 && s < 9.0e15 => s as u64,
+        Some(_) => return Err("seed must be a whole number from 0".into()),
+    };
+    let stream = match v.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("stream must be true or false".into()),
+    };
+    let model = match v.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) => Some(s.clone()),
+        Some(_) => return Err("model must be a string".into()),
+    };
+    Ok(ChatRequest {
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        top_p,
+        seed,
+        stream,
+    })
+}
+
+impl<B: Backend> Server<B> {
+    /// A server with these keys, limits and backend.
+    pub fn new(keys: KeyStore, cfg: Config, backend: B) -> Self {
+        Server {
+            keys,
+            cfg,
+            backend: Mutex::new(backend),
+            windows: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Counts a request for `key` in the minute containing `now`; false when over the limit.
+    fn allow(&self, key: &str, now: u64) -> bool {
+        let minute = now / 60;
+        let Ok(mut w) = self.windows.lock() else {
+            return false;
+        };
+        // Drop other keys' old windows so the table cannot grow without bound.
+        w.retain(|_, (m, _)| *m == minute);
+        let e = w.entry(key.to_string()).or_insert((minute, 0));
+        e.1 += 1;
+        e.1 <= self.cfg.per_minute
+    }
+
+    /// Reads one request from `stream`, answers it and returns. `now` is the time in seconds.
+    pub fn handle<S: Read + Write>(&self, stream: &mut S, now: u64) {
+        let req = match http::read_request(stream) {
+            Ok(r) => r,
+            Err(ReadError::Closed) => return,
+            Err(ReadError::Bad(status, why)) => {
+                let _ = http::write_response(
+                    stream,
+                    status,
+                    "application/json",
+                    &err_body("invalid_request", why),
+                    &[],
+                );
+                return;
+            }
+        };
+        let _ = self.route(stream, &req, now);
+    }
+
+    fn route<S: Write>(&self, w: &mut S, req: &http::Request, now: u64) -> std::io::Result<()> {
+        let json_type = "application/json";
+        let reply = |w: &mut S, status: u16, kind: &str, msg: &str, extra: &[(&str, &str)]| {
+            http::write_response(w, status, json_type, &err_body(kind, msg), extra)
+        };
+        if req.path == "/health" {
+            if req.method != "GET" {
+                return reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]);
+            }
+            return http::write_response(w, 200, json_type, br#"{"status":"ok"}"#, &[]);
+        }
+        let known = matches!(req.path.as_str(), "/v1/models" | "/v1/chat/completions");
+        if !known {
+            return reply(w, 404, "not_found", "no such endpoint", &[]);
+        }
+        let Some(key) = bearer(req.header("authorization")).and_then(|t| self.keys.check(t)) else {
+            return reply(
+                w,
+                401,
+                "invalid_api_key",
+                "a valid API key is required",
+                &[("WWW-Authenticate", "Bearer")],
+            );
+        };
+        if !self.allow(key, now) {
+            return reply(
+                w,
+                429,
+                "rate_limited",
+                "too many requests; wait a minute",
+                &[("Retry-After", "60")],
+            );
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/models") => {
+                let names = self.backend.lock().map(|b| b.models()).unwrap_or_default();
+                let data = names
+                    .iter()
+                    .map(|n| {
+                        json::obj(vec![
+                            ("id", json::s(n)),
+                            ("object", json::s("model")),
+                            ("owned_by", json::s("mouli")),
+                        ])
+                    })
+                    .collect();
+                let body = json::obj(vec![
+                    ("object", json::s("list")),
+                    ("data", Value::Arr(data)),
+                ]);
+                http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
+            }
+            ("POST", "/v1/chat/completions") => self.chat(w, req, now),
+            (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
+            _ => reply(w, 405, "invalid_request", "use POST", &[("Allow", "POST")]),
+        }
+    }
+
+    fn chat<S: Write>(&self, w: &mut S, req: &http::Request, now: u64) -> std::io::Result<()> {
+        let json_type = "application/json";
+        let chat = match parse_chat(&req.body, &self.cfg) {
+            Ok(c) => c,
+            Err(m) => {
+                return http::write_response(
+                    w,
+                    400,
+                    json_type,
+                    &err_body("invalid_request", &m),
+                    &[],
+                )
+            }
+        };
+        let Ok(mut backend) = self.backend.lock() else {
+            return http::write_response(
+                w,
+                500,
+                json_type,
+                &err_body("server_error", "the model is unavailable"),
+                &[],
+            );
+        };
+        let names = backend.models();
+        let model = match &chat.model {
+            Some(m) if names.contains(m) => m.clone(),
+            Some(m) => {
+                let msg = format!("the model '{m}' does not exist");
+                return http::write_response(
+                    w,
+                    404,
+                    json_type,
+                    &err_body("model_not_found", &msg),
+                    &[],
+                );
+            }
+            None => match names.first() {
+                Some(m) => m.clone(),
+                None => {
+                    return http::write_response(
+                        w,
+                        503,
+                        json_type,
+                        &err_body("server_error", "no model is loaded"),
+                        &[],
+                    );
+                }
+            },
+        };
+        let id = format!("chatcmpl-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let chunk = |delta: Value, finish: Value| {
+            json::obj(vec![
+                ("id", json::s(&id)),
+                ("object", json::s("chat.completion.chunk")),
+                ("created", Value::Num(now as f64)),
+                ("model", json::s(&model)),
+                (
+                    "choices",
+                    Value::Arr(vec![json::obj(vec![
+                        ("index", Value::Num(0.0)),
+                        ("delta", delta),
+                        ("finish_reason", finish),
+                    ])]),
+                ),
+            ])
+            .to_json()
+        };
+        if chat.stream {
+            http::write_sse_head(w)?;
+            http::write_sse(
+                w,
+                &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
+            )?;
+            let mut gone = false;
+            let result = backend.chat(&chat, &model, &mut |piece| {
+                let ok = http::write_sse(
+                    &mut *w,
+                    &chunk(json::obj(vec![("content", json::s(piece))]), Value::Null),
+                )
+                .is_ok();
+                gone |= !ok;
+                ok
+            });
+            if gone {
+                return Ok(());
+            }
+            match result {
+                Ok(f) => http::write_sse(w, &chunk(json::obj(vec![]), json::s(f.reason)))?,
+                Err(e) => {
+                    eprintln!("mouli-serve: generation failed: {e}");
+                    let m = String::from_utf8(err_body("server_error", "the model failed"))
+                        .unwrap_or_default();
+                    http::write_sse(w, &m)?;
+                }
+            }
+            return http::write_sse(w, "[DONE]");
+        }
+        let mut text = String::new();
+        let result = backend.chat(&chat, &model, &mut |piece| {
+            text.push_str(piece);
+            true
+        });
+        match result {
+            Ok(f) => {
+                let body = json::obj(vec![
+                    ("id", json::s(&id)),
+                    ("object", json::s("chat.completion")),
+                    ("created", Value::Num(now as f64)),
+                    ("model", json::s(&model)),
+                    (
+                        "choices",
+                        Value::Arr(vec![json::obj(vec![
+                            ("index", Value::Num(0.0)),
+                            (
+                                "message",
+                                json::obj(vec![
+                                    ("role", json::s("assistant")),
+                                    ("content", json::s(&text)),
+                                ]),
+                            ),
+                            ("finish_reason", json::s(f.reason)),
+                        ])]),
+                    ),
+                    (
+                        "usage",
+                        json::obj(vec![
+                            ("prompt_tokens", Value::Num(f.prompt_tokens as f64)),
+                            ("completion_tokens", Value::Num(f.completion_tokens as f64)),
+                            (
+                                "total_tokens",
+                                Value::Num((f.prompt_tokens + f.completion_tokens) as f64),
+                            ),
+                        ]),
+                    ),
+                ]);
+                http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
+            }
+            Err(e) => {
+                eprintln!("mouli-serve: generation failed: {e}");
+                http::write_response(
+                    w,
+                    500,
+                    json_type,
+                    &err_body("server_error", "the model failed"),
+                    &[],
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::key_line;
+    use std::io::Cursor;
+
+    /// A backend for the tests: answers with the last user message reversed, a word at a time.
+    struct Echo;
+    impl Backend for Echo {
+        fn models(&self) -> Vec<String> {
+            vec!["tiny".into(), "other".into()]
+        }
+        fn chat(
+            &mut self,
+            req: &ChatRequest,
+            model: &str,
+            emit: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<Finish, String> {
+            if req.messages.iter().any(|(_, t)| t == "FAIL") {
+                return Err("boom with /secret/path".into());
+            }
+            let last = req.messages.last().map(|m| m.1.clone()).unwrap_or_default();
+            let mut n = 0;
+            for word in last.split(' ').rev() {
+                n += 1;
+                if !emit(&format!("{word} ")) {
+                    break;
+                }
+            }
+            Ok(Finish {
+                reason: if model == "other" { "length" } else { "stop" },
+                prompt_tokens: 3,
+                completion_tokens: n,
+            })
+        }
+    }
+
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        out: Vec<u8>,
+    }
+    impl Read for Duplex {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(b)
+        }
+    }
+    impl Write for Duplex {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.out.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn server(per_minute: u32) -> Server<Echo> {
+        let keys = KeyStore::parse(&format!(
+            "{}\n{}\n",
+            key_line("alice", "sk-a"),
+            key_line("bob", "sk-b")
+        ))
+        .unwrap();
+        Server::new(
+            keys,
+            Config {
+                per_minute,
+                ..Config::default()
+            },
+            Echo,
+        )
+    }
+
+    /// Sends a raw request and returns (status, headers+body text).
+    fn call(
+        s: &Server<Echo>,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: &str,
+        now: u64,
+    ) -> (u16, String) {
+        let auth = key
+            .map(|k| format!("Authorization: Bearer {k}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut d = Duplex {
+            input: Cursor::new(raw.into_bytes()),
+            out: Vec::new(),
+        };
+        s.handle(&mut d, now);
+        let text = String::from_utf8(d.out).unwrap();
+        let status = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    const CHAT: &str = r#"{"messages":[{"role":"user","content":"one two three"}]}"#;
+
+    #[test]
+    fn health_needs_no_key_and_everything_else_does() {
+        let s = server(60);
+        assert_eq!(call(&s, "GET", "/health", None, "", 0).0, 200);
+        for (m, p) in [("GET", "/v1/models"), ("POST", "/v1/chat/completions")] {
+            let (st, t) = call(&s, m, p, None, CHAT, 0);
+            assert_eq!(st, 401, "{p}");
+            assert!(t.contains("WWW-Authenticate: Bearer"));
+            assert_eq!(call(&s, m, p, Some("sk-wrong"), CHAT, 0).0, 401);
+        }
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-a"), "", 0).0, 200);
+    }
+
+    #[test]
+    fn models_are_listed_in_the_openai_shape() {
+        let (_, t) = call(&server(60), "GET", "/v1/models", Some("sk-a"), "", 0);
+        let body = t.split("\r\n\r\n").nth(1).unwrap();
+        let v = json::parse(body).unwrap();
+        assert_eq!(v.str("object"), Some("list"));
+        let Some(Value::Arr(d)) = v.get("data") else {
+            panic!("{body}")
+        };
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].str("id"), Some("tiny"));
+    }
+
+    #[test]
+    fn a_chat_completion_returns_the_answer_and_usage() {
+        let (st, t) = call(
+            &server(60),
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-a"),
+            CHAT,
+            1_700_000_000,
+        );
+        assert_eq!(st, 200);
+        let v = json::parse(t.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(v.str("object"), Some("chat.completion"));
+        assert_eq!(
+            v.str("model"),
+            Some("tiny"),
+            "the first model is the default"
+        );
+        let Some(Value::Arr(c)) = v.get("choices") else {
+            panic!()
+        };
+        assert_eq!(
+            c[0].get("message").unwrap().str("content"),
+            Some("three two one ")
+        );
+        assert_eq!(c[0].str("finish_reason"), Some("stop"));
+        assert_eq!(
+            v.get("usage").unwrap().get("total_tokens"),
+            Some(&Value::Num(6.0))
+        );
+    }
+
+    #[test]
+    fn a_named_model_is_used_and_an_unknown_one_is_404() {
+        let s = server(60);
+        let body = r#"{"model":"other","messages":[{"role":"user","content":"a"}]}"#;
+        let (st, t) = call(&s, "POST", "/v1/chat/completions", Some("sk-a"), body, 0);
+        assert!(
+            st == 200 && t.contains("\"finish_reason\":\"length\""),
+            "{t}"
+        );
+        let body = r#"{"model":"gpt-9","messages":[{"role":"user","content":"a"}]}"#;
+        let (st, t) = call(&s, "POST", "/v1/chat/completions", Some("sk-a"), body, 0);
+        assert!(st == 404 && t.contains("model_not_found"), "{t}");
+    }
+
+    #[test]
+    fn streaming_sends_a_role_chunk_content_chunks_a_finish_and_done() {
+        let body = r#"{"stream":true,"messages":[{"role":"user","content":"one two"}]}"#;
+        let (st, t) = call(
+            &server(60),
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-a"),
+            body,
+            5,
+        );
+        assert_eq!(st, 200);
+        assert!(t.contains("Content-Type: text/event-stream"));
+        let events: Vec<&str> = t
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .filter(|e| !e.is_empty())
+            .collect();
+        assert!(events[0].contains("\"role\":\"assistant\""), "{events:?}");
+        assert!(
+            events[1].contains("\"content\":\"two \"")
+                && events[2].contains("\"content\":\"one \"")
+        );
+        assert!(events[3].contains("\"finish_reason\":\"stop\""));
+        assert_eq!(*events.last().unwrap(), "data: [DONE]");
+        for e in &events[..events.len() - 1] {
+            json::parse(e.strip_prefix("data: ").unwrap()).expect("each chunk is JSON");
+        }
+    }
+
+    #[test]
+    fn a_failing_model_gives_a_plain_error_and_leaks_nothing() {
+        let body = r#"{"messages":[{"role":"user","content":"FAIL"}]}"#;
+        let (st, t) = call(
+            &server(60),
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-a"),
+            body,
+            0,
+        );
+        assert_eq!(st, 500);
+        assert!(t.contains("the model failed") && !t.contains("secret/path"));
+        let streamed = r#"{"stream":true,"messages":[{"role":"user","content":"FAIL"}]}"#;
+        let (_, t) = call(
+            &server(60),
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-a"),
+            streamed,
+            0,
+        );
+        assert!(
+            t.contains("the model failed")
+                && !t.contains("secret/path")
+                && t.ends_with("data: [DONE]\n\n")
+        );
+    }
+
+    #[test]
+    fn bad_requests_are_refused_before_the_model_runs() {
+        let s = server(1000);
+        let bad = [
+            "not json",
+            r#"{}"#,
+            r#"{"messages":[]}"#,
+            r#"{"messages":"hi"}"#,
+            r#"{"messages":[{"role":"robot","content":"x"}]}"#,
+            r#"{"messages":[{"role":"user"}]}"#,
+            r#"{"messages":[{"role":"user","content":5}]}"#,
+            r#"{"messages":[{"role":"assistant","content":"x"}]}"#,
+            r#"{"max_tokens":0,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"max_tokens":1.5,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"max_tokens":99999,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"max_tokens":"5","messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"temperature":3,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"top_p":0,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"seed":-1,"messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"stream":"yes","messages":[{"role":"user","content":"x"}]}"#,
+            r#"{"model":5,"messages":[{"role":"user","content":"x"}]}"#,
+        ];
+        for b in bad {
+            assert_eq!(
+                call(&s, "POST", "/v1/chat/completions", Some("sk-a"), b, 0).0,
+                400,
+                "{b}"
+            );
+        }
+        let many = format!(
+            r#"{{"messages":[{}]}}"#,
+            vec![r#"{"role":"user","content":"x"}"#; 65].join(",")
+        );
+        assert_eq!(
+            call(&s, "POST", "/v1/chat/completions", Some("sk-a"), &many, 0).0,
+            400
+        );
+        let huge = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "a".repeat(300 * 1024)
+        );
+        assert_eq!(
+            call(&s, "POST", "/v1/chat/completions", Some("sk-a"), &huge, 0).0,
+            400
+        );
+    }
+
+    #[test]
+    fn a_key_is_limited_per_minute_and_each_key_has_its_own_count() {
+        let s = server(2);
+        for _ in 0..2 {
+            assert_eq!(call(&s, "GET", "/v1/models", Some("sk-a"), "", 100).0, 200);
+        }
+        let (st, t) = call(&s, "GET", "/v1/models", Some("sk-a"), "", 110);
+        assert!(st == 429 && t.contains("Retry-After: 60"));
+        assert_eq!(
+            call(&s, "GET", "/v1/models", Some("sk-b"), "", 110).0,
+            200,
+            "bob is unaffected"
+        );
+        assert_eq!(
+            call(&s, "GET", "/v1/models", Some("sk-a"), "", 160).0,
+            200,
+            "a new minute starts fresh"
+        );
+    }
+
+    #[test]
+    fn unknown_paths_and_wrong_methods_are_answered_not_ignored() {
+        let s = server(60);
+        assert_eq!(call(&s, "GET", "/", None, "", 0).0, 404);
+        assert_eq!(call(&s, "GET", "/v1/other", Some("sk-a"), "", 0).0, 404);
+        assert_eq!(call(&s, "POST", "/health", None, "", 0).0, 405);
+        assert_eq!(call(&s, "POST", "/v1/models", Some("sk-a"), "", 0).0, 405);
+        assert_eq!(
+            call(&s, "GET", "/v1/chat/completions", Some("sk-a"), "", 0).0,
+            405
+        );
+    }
+
+    #[test]
+    fn a_dropped_client_stops_the_generation() {
+        struct Broken(usize);
+        impl Write for Broken {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.0 -= 1;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let s = server(60);
+        let chat = parse_chat(
+            br#"{"stream":true,"messages":[{"role":"user","content":"a b c d e f"}]}"#,
+            &Config::default(),
+        )
+        .unwrap();
+        let req = http::Request {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: vec![("authorization".into(), "Bearer sk-a".into())],
+            body: br#"{"stream":true,"messages":[{"role":"user","content":"a b c d e f"}]}"#
+                .to_vec(),
+        };
+        assert!(chat.stream);
+        // Allows the head and the role chunk, then breaks: the route returns without panicking.
+        let _ = s.route(&mut Broken(4), &req, 0);
+    }
+}

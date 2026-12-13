@@ -1,0 +1,117 @@
+//! `mouli-serve`: run the server, or make an API key.
+//!
+//! ```text
+//! mouli-serve keygen NAME KEYFILE         print a new key once; add its hash to KEYFILE
+//! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
+//! ```
+
+use mouli_serve::api::{Config, Server};
+use mouli_serve::auth::{hex, key_line, KeyStore};
+use mouli_serve::engine::Engine;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_CONNECTIONS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn keygen(name: &str, file: &str) -> Result<(), String> {
+    let mut raw = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| format!("no random source: {e}"))?;
+    let key = format!("mk-{}", hex(&raw));
+    let line = key_line(name, &key);
+    // Check the name before touching the file.
+    let existing = std::fs::read_to_string(file).unwrap_or_default();
+    KeyStore::parse(&format!("{existing}\n{line}\n"))?;
+    let mut f = std::fs::OpenOptions::new()
+        .mode(0o600)
+        .create(true)
+        .append(true)
+        .open(file)
+        .map_err(|e| format!("{file}: {e}"))?;
+    writeln!(f, "{line}").map_err(|e| format!("{file}: {e}"))?;
+    println!("{key}");
+    eprintln!("Key for '{name}' (shown once, only its hash is saved in {file}).");
+    Ok(())
+}
+
+fn serve(args: &[String]) -> Result<(), String> {
+    let models = flag(args, "--models").ok_or("--models DIR is required")?;
+    let keys_path = flag(args, "--keys").ok_or("--keys KEYFILE is required")?;
+    let bind = flag(args, "--bind").unwrap_or_else(|| "127.0.0.1:8080".into());
+    let mut cfg = Config::default();
+    if let Some(p) = flag(args, "--per-minute") {
+        cfg.per_minute = p.parse().map_err(|_| "--per-minute must be a number")?;
+    }
+    let keys = KeyStore::parse(
+        &std::fs::read_to_string(&keys_path).map_err(|e| format!("{keys_path}: {e}"))?,
+    )?;
+    if keys.is_empty() {
+        return Err(format!(
+            "{keys_path} has no keys; make one with `mouli-serve keygen NAME {keys_path}`"
+        ));
+    }
+    let engine = Engine::open(&PathBuf::from(&models))?;
+    let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
+    eprintln!(
+        "mouli-serve: {} key(s), models from {models}, listening on http://{bind}",
+        keys.len()
+    );
+    let server = Arc::new(Server::new(keys, cfg, engine));
+    let active = Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let Ok(mut stream) = conn else { continue };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let _ = mouli_serve::http::write_response(
+                &mut stream,
+                503,
+                "application/json",
+                br#"{"error":{"message":"busy","type":"server_error"}}"#,
+                &[("Retry-After", "5")],
+            );
+            continue;
+        }
+        let (server, active) = (Arc::clone(&server), Arc::clone(&active));
+        std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut s: TcpStream = stream;
+            server.handle(&mut s, now);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("keygen") => match (args.get(1), args.get(2)) {
+            (Some(n), Some(f)) => keygen(n, f),
+            _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
+        },
+        Some("serve") => serve(&args[1..]),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N]".into()),
+    };
+    if let Err(e) = result {
+        eprintln!("mouli-serve: {e}");
+        std::process::exit(2);
+    }
+}
