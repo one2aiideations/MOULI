@@ -4,7 +4,9 @@
 //! call returns. The held approvals are rewritten whole (temporary file, sync, rename) because
 //! they change as requests are decided.
 
-use mouli_interface::audit::AuditRecord;
+use mouli_interface::persist::{
+    esc, parse_pending, parse_record, pending_line, record_line, unesc,
+};
 use mouli_interface::workspace::PendingCall;
 use mouli_interface::Workspace;
 use mouli_screen::screens::{Message, Role};
@@ -16,124 +18,6 @@ const AUDIT_FILE: &str = "audit.log";
 const PENDING_FILE: &str = "pending.txt";
 const CHECKPOINT_FILE: &str = "checkpoint.txt";
 const KEY_FILE: &str = "checkpoint.key";
-
-fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => o.push_str("\\\\"),
-            '\t' => o.push_str("\\t"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            c => o.push(c),
-        }
-    }
-    o
-}
-
-fn unesc(s: &str) -> Result<String, String> {
-    let mut o = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            o.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('\\') => o.push('\\'),
-            Some('t') => o.push('\t'),
-            Some('n') => o.push('\n'),
-            Some('r') => o.push('\r'),
-            Some('q') => o.push('='),
-            _ => return Err("bad escape".into()),
-        }
-    }
-    Ok(o)
-}
-
-/// One record as a line. The wall-clock time is a ninth field written only when it is known, so
-/// a log without times is byte-for-byte what earlier versions wrote.
-fn record_line(r: &AuditRecord) -> String {
-    let mut line = format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        r.seq,
-        r.tick,
-        esc(&r.actor),
-        esc(&r.action),
-        esc(&r.subject),
-        esc(&r.outcome),
-        r.prev,
-        r.hash
-    );
-    if r.at != 0 {
-        line.push_str(&format!("\t{}", r.at));
-    }
-    line.push('\n');
-    line
-}
-
-fn parse_record(line: &str) -> Result<AuditRecord, String> {
-    let f: Vec<&str> = line.split('\t').collect();
-    if f.len() != 8 && f.len() != 9 {
-        return Err("wrong number of fields".into());
-    }
-    let at = match f.get(8) {
-        Some(t) => t.parse().map_err(|_| "bad time")?,
-        None => 0,
-    };
-    Ok(AuditRecord {
-        seq: f[0].parse().map_err(|_| "bad seq")?,
-        tick: f[1].parse().map_err(|_| "bad tick")?,
-        at,
-        actor: unesc(f[2])?,
-        action: unesc(f[3])?,
-        subject: unesc(f[4])?,
-        outcome: unesc(f[5])?,
-        prev: f[6].into(),
-        hash: f[7].into(),
-    })
-}
-
-fn pending_line(c: &PendingCall) -> String {
-    let args: Vec<String> = c
-        .args
-        .iter()
-        .map(|(k, v)| format!("{}={}", esc(k).replace('=', "\\q"), esc(v)))
-        .collect();
-    format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-        esc(&c.id),
-        esc(&c.tenant),
-        esc(&c.user),
-        esc(&c.role),
-        esc(&c.capability),
-        esc(&c.detail),
-        c.tick,
-        args.join("\t")
-    )
-}
-
-fn parse_pending(line: &str) -> Result<PendingCall, String> {
-    let f: Vec<&str> = line.split('\t').collect();
-    if f.len() < 7 {
-        return Err("wrong number of fields".into());
-    }
-    let mut args = std::collections::BTreeMap::new();
-    for a in &f[7..] {
-        let (k, v) = a.split_once('=').ok_or("bad argument")?;
-        args.insert(unesc(k)?, unesc(v)?);
-    }
-    Ok(PendingCall {
-        id: unesc(f[0])?,
-        tenant: unesc(f[1])?,
-        user: unesc(f[2])?,
-        role: unesc(f[3])?,
-        capability: unesc(f[4])?,
-        detail: unesc(f[5])?,
-        tick: f[6].parse().map_err(|_| "bad tick")?,
-        args,
-    })
-}
 
 fn read_lines(path: &Path) -> Result<Vec<String>, String> {
     match fs::read_to_string(path) {
@@ -443,6 +327,7 @@ impl Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouli_interface::audit::AuditRecord;
 
     #[test]
     fn escapes_round_trip() {

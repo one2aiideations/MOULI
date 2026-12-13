@@ -24,14 +24,15 @@
 use crate::api::{Backend, ChatRequest, Role};
 use crate::auth::Identity;
 use crate::http::{self, Request};
+use crate::store::{Owners, Store};
 use mouli_interface::capability::Application;
 use mouli_interface::routing::{ModelEntry, Route};
 use mouli_interface::workflow::Limits;
 use mouli_interface::{Permissions, Policy, Workspace};
 use mouli_systems::gateway::gateway::{Backend as GatewayBackend, Gateway};
 use mouli_systems::gateway::json::{self, Value};
-use std::collections::HashMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,6 +51,9 @@ pub struct AgentConfig {
     pub apps: Arc<dyn Fn() -> Vec<Box<dyn Application>> + Send + Sync>,
     /// Longest answer the model is asked for in a chat turn.
     pub max_tokens: usize,
+    /// Where to keep sessions, owners, held approvals and the audit chain so they survive a
+    /// restart. `None` keeps everything in memory only.
+    pub state: Option<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -64,6 +68,7 @@ impl Default for AgentConfig {
             ],
             apps: Arc::new(Vec::new),
             max_tokens: 512,
+            state: None,
         }
     }
 }
@@ -123,12 +128,14 @@ impl<B: Backend> GatewayBackend for Bridge<B> {
 struct Job {
     line: String,
     out: Sender<String>,
+    /// Set for `open`: who the new session will belong to.
+    owner: Option<(String, String)>,
 }
 
 /// The running agent: a thread that owns the gateway, and the record of who owns which session.
 pub struct Agent {
     tx: Mutex<Sender<Job>>,
-    owners: Mutex<HashMap<String, (String, String)>>,
+    owners: Arc<Mutex<Owners>>,
 }
 
 /// Session and approval ids in a path: plain characters only, so they can never alter a request.
@@ -162,30 +169,57 @@ fn error_line(kind: &str, message: &str) -> String {
 
 impl Agent {
     /// Starts the gateway thread. `models` are the names the backend can serve; each becomes a
-    /// local text model in the workspace's routing table.
+    /// local text model in the workspace's routing table. With `cfg.state` set, the saved state
+    /// is loaded first and saved again after every request.
+    ///
+    /// # Errors
+    /// A message when the saved state cannot be read, is damaged or is inconsistent (including a
+    /// broken audit chain). Nothing is started and nothing on disk is changed.
     pub fn start<B: Backend + 'static>(
         shared: Arc<Mutex<B>>,
         models: &[String],
         cfg: &AgentConfig,
-    ) -> Agent {
+    ) -> Result<Agent, String> {
         let (tx, rx) = mpsc::channel::<Job>();
-        let (cfg, names) = (cfg.clone(), models.to_vec());
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let owners: Arc<Mutex<Owners>> = Arc::new(Mutex::new(Owners::new()));
+        let (cfg, names, shared_owners) = (cfg.clone(), models.to_vec(), Arc::clone(&owners));
         std::thread::spawn(move || {
-            let Ok(mut ws) = Workspace::new(Policy::default(), Limits::default()) else {
-                return;
-            };
-            for (role, perms) in &cfg.roles {
-                let p: Vec<&str> = perms.iter().map(String::as_str).collect();
-                ws.add_role(Permissions::new(role, &p));
-            }
-            for n in &names {
-                ws.add_model(ModelEntry::new(n, "local", true, &["text"], 4096, 0, 50));
-            }
-            for app in (cfg.apps.as_ref())() {
-                if let Err(e) = ws.register_app(app) {
-                    eprintln!("mouli-serve: an application was refused: {e}");
+            let built = (|| {
+                let mut ws = Workspace::new(Policy::default(), Limits::default())
+                    .map_err(|e| e.to_string())?;
+                for (role, perms) in &cfg.roles {
+                    let p: Vec<&str> = perms.iter().map(String::as_str).collect();
+                    ws.add_role(Permissions::new(role, &p));
                 }
-            }
+                for n in &names {
+                    ws.add_model(ModelEntry::new(n, "local", true, &["text"], 4096, 0, 50));
+                }
+                for app in (cfg.apps.as_ref())() {
+                    if let Err(e) = ws.register_app(app) {
+                        eprintln!("mouli-serve: an application was refused: {e}");
+                    }
+                }
+                let store = match &cfg.state {
+                    Some(dir) => {
+                        let mut store = Store::open(dir)?;
+                        let loaded = store.restore(&mut ws)?;
+                        if let Ok(mut o) = shared_owners.lock() {
+                            *o = loaded;
+                        }
+                        Some(store)
+                    }
+                    None => None,
+                };
+                Ok::<_, String>((ws, store))
+            })();
+            let (ws, mut store) = match built {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
             let mut gw = Gateway::new(
                 ws,
                 Bridge {
@@ -193,21 +227,56 @@ impl Agent {
                     max_tokens: cfg.max_tokens,
                 },
             );
+            // Restoring added audit records (restored approvals); write them before serving.
+            let save = |store: &mut Option<Store>, gw: &Gateway<_>| {
+                if let Some(st) = store {
+                    let snapshot = shared_owners.lock().map(|o| o.clone()).unwrap_or_default();
+                    if let Err(e) = st.save(gw.workspace(), &snapshot) {
+                        eprintln!("mouli-serve: could not save the agent state: {e}");
+                    }
+                }
+            };
+            if let Some(st) = &mut store {
+                let snapshot = shared_owners.lock().map(|o| o.clone()).unwrap_or_default();
+                if let Err(e) = st.save(gw.workspace(), &snapshot) {
+                    let _ = ready_tx.send(Err(format!("could not save the agent state: {e}")));
+                    return;
+                }
+            }
+            let _ = ready_tx.send(Ok(()));
             for job in rx {
+                let mut session = None;
                 gw.handle(&job.line, &mut |l| {
+                    if job.owner.is_some() && session.is_none() {
+                        session = json::parse(&l)
+                            .ok()
+                            .and_then(|v| v.str("session").map(str::to_string));
+                    }
                     let _ = job.out.send(l);
                 });
+                // The owner is recorded here, before the reply is complete, so a saved session
+                // never lacks its owner.
+                if let (Some(sid), Some(who)) = (session, job.owner) {
+                    if let Ok(mut o) = shared_owners.lock() {
+                        o.insert(sid, who);
+                    }
+                }
+                save(&mut store, &gw);
             }
         });
-        Agent {
-            tx: Mutex::new(tx),
-            owners: Mutex::new(HashMap::new()),
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Agent {
+                tx: Mutex::new(tx),
+                owners,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("the agent thread stopped while starting".into()),
         }
     }
 
-    fn submit(&self, line: String) -> Option<Receiver<String>> {
+    fn submit(&self, line: String, owner: Option<(String, String)>) -> Option<Receiver<String>> {
         let (out, rx) = mpsc::channel();
-        self.tx.lock().ok()?.send(Job { line, out }).ok()?;
+        self.tx.lock().ok()?.send(Job { line, out, owner }).ok()?;
         Some(rx)
     }
 
@@ -263,18 +332,11 @@ impl Agent {
                     ("role", json::s(&who.role)),
                 ])
                 .to_json();
-                let Some(rx) = self.submit(line) else {
+                let owner = Some((who.tenant.clone(), who.user.clone()));
+                let Some(rx) = self.submit(line, owner) else {
                     return fail(w, "handler", "the agent is unavailable");
                 };
                 let events = collect(&rx);
-                if let Some(sid) = events
-                    .iter()
-                    .find_map(|e| json::parse(e).ok()?.str("session").map(str::to_string))
-                {
-                    if let Ok(mut o) = self.owners.lock() {
-                        o.insert(sid, (who.tenant.clone(), who.user.clone()));
-                    }
-                }
                 respond(w, &events)
             }
             ["sessions", sid, "messages"] => {
@@ -299,7 +361,7 @@ impl Agent {
                     ("text", json::s(text)),
                 ])
                 .to_json();
-                let Some(rx) = self.submit(line) else {
+                let Some(rx) = self.submit(line, None) else {
                     return fail(w, "handler", "the agent is unavailable");
                 };
                 if stream {
@@ -321,7 +383,7 @@ impl Agent {
                     ("session", json::s(sid)),
                 ])
                 .to_json();
-                let Some(rx) = self.submit(line) else {
+                let Some(rx) = self.submit(line, None) else {
                     return fail(w, "handler", "the agent is unavailable");
                 };
                 respond(w, &collect(&rx))
@@ -350,7 +412,7 @@ impl Agent {
                     ("approve", Value::Bool(approve)),
                 ])
                 .to_json();
-                let Some(rx) = self.submit(line) else {
+                let Some(rx) = self.submit(line, None) else {
                     return fail(w, "handler", "the agent is unavailable");
                 };
                 respond(w, &collect(&rx))

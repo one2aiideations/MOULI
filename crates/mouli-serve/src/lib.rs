@@ -4,6 +4,7 @@
 //! - [`auth`]: API keys, stored only as hashes.
 //! - [`api`]: routes, validation, rate limits, streaming; works with any [`api::Backend`].
 //! - [`agent`]: the governed gateway behind HTTP, as the person each key stands for.
+//! - [`store`]: the agent's saved state (sessions, owners, approvals, audit chain).
 //! - [`tools`]: what the agent can call (a per-tenant file store).
 //! - [`engine`]: the real backend, `mouli-llm` over a folder of GGUF models.
 //!
@@ -16,4 +17,5 @@ pub mod api;
 pub mod auth;
 pub mod engine;
 pub mod http;
+pub mod store;
 pub mod tools;
