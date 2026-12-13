@@ -9,8 +9,8 @@
 //! themselves, automatic indentation, the matching bracket shown, go to line, duplicate and delete
 //! line, and line comments toggled by language.
 //!
-//! Limits, stated plainly: the clipboard is the editor's own (nothing is shared with other
-//! windows), a character is one cell wide, and colouring works one line at a time (see
+//! Limits, stated plainly: Ctrl-C, Ctrl-X and Ctrl-V use the editor's own clipboard; the Edit menu uses the
+//! desktop's (see [`Screen::copy_text`]), a character is one cell wide, and colouring works one line at a time (see
 //! [`crate::syntax`]).
 
 use crate::grid::{theme, Grid, Rect};
@@ -1145,6 +1145,23 @@ impl Screen for EditorScreen {
             }
         }
     }
+
+    fn copy_text(&self) -> Option<String> {
+        self.selection().map(|_| self.selected_text())
+    }
+
+    fn cut_text(&mut self) -> Option<String> {
+        self.selection()?;
+        let text = self.selected_text();
+        self.delete_selection();
+        Some(text)
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        if self.focus == Focus::Text {
+            self.insert_text(text);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1584,6 +1601,30 @@ mod tests {
         assert_eq!(at(&t), (1, 2));
         t.on_key(Key::Char('z'));
         t.on_key(Key::Ctrl('z'));
+    }
+
+    #[test]
+    fn the_menu_copy_cut_and_paste_use_the_selection_and_only_when_editing_text() {
+        let mut e = editor("one\ntwo\nthree\n");
+        assert_eq!(e.copy_text(), None, "nothing is selected");
+        assert_eq!(e.cut_text(), None);
+        e.on_key(Key::Right);
+        e.on_key(Key::Ctrl('t'));
+        e.on_key(Key::Down);
+        e.on_key(Key::Right);
+        assert_eq!(e.copy_text().as_deref(), Some("ne\ntw"));
+        assert!(!e.is_dirty(), "copying changes nothing");
+        assert_eq!(e.cut_text().as_deref(), Some("ne\ntw"));
+        assert_eq!(lines(&e), vec!["oo", "three"]);
+        e.paste_text("ne\ntw");
+        assert_eq!(lines(&e), vec!["one", "two", "three"]);
+        assert!(e.is_dirty());
+        // In the file list, Paste does nothing.
+        let mut f = EditorScreen::default();
+        f.load("a.txt", "x\n").unwrap();
+        f.on_key(Key::Esc);
+        f.paste_text("zzz");
+        assert_eq!(f.text(), "x\n");
     }
 
     #[test]

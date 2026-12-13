@@ -256,6 +256,21 @@ pub trait Screen {
 
     /// A short line of key hints for the footer.
     fn hints(&self) -> String;
+
+    /// The text the Edit menu's Copy takes: the selection or the line being typed. `None` when
+    /// there is nothing to copy, or when it must never leave the screen (a passphrase).
+    fn copy_text(&self) -> Option<String> {
+        None
+    }
+
+    /// The text the Edit menu's Cut takes; it is removed from the screen.
+    fn cut_text(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Puts `text` where the cursor is (the Edit menu's Paste). Screens with nowhere to type
+    /// ignore it.
+    fn paste_text(&mut self, _text: &str) {}
 }
 
 /// A selectable list's cursor: keeps `selected` inside `0..len` and the window scrolled so the
