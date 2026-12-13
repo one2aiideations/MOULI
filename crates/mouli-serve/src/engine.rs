@@ -234,7 +234,11 @@ fn run_worker(
             return;
         }
     };
-    let cap = cache_tokens.min(model.config().n_ctx);
+    let cap = cache_cap(
+        model.config().gemma4.is_some(),
+        cache_tokens,
+        model.config().n_ctx,
+    );
     let mut cache: Option<Cache<'_>> = None;
     while let Ok(job) = jobs.recv() {
         let result = serve(&model, (&tok, &template, &stops), cap, &mut cache, &job);
@@ -242,6 +246,17 @@ fn run_worker(
             cache = None; // never trust a cache after a failure
         }
         let _ = job.reply.send(Event::Done(result));
+    }
+}
+
+/// How many tokens of conversation may be kept between requests. Gemma 4 keeps separate
+/// per-layer caches that prefix reuse has not been checked against, so it gets none (0 means
+/// every request reads its whole prompt, which is always correct) until that is verified.
+fn cache_cap(is_gemma4: bool, requested: usize, n_ctx: usize) -> usize {
+    if is_gemma4 {
+        0
+    } else {
+        requested.min(n_ctx)
     }
 }
 
@@ -423,6 +438,18 @@ impl Backend for Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_reuse_is_off_for_gemma4_and_bounded_by_the_context_for_the_rest() {
+        assert_eq!(cache_cap(true, 4096, 8192), 0);
+        assert_eq!(cache_cap(false, 4096, 8192), 4096);
+        assert_eq!(cache_cap(false, 4096, 2048), 2048);
+        assert_eq!(
+            cache_cap(false, 0, 2048),
+            0,
+            "reuse can still be turned off"
+        );
+    }
+
     use super::*;
 
     #[test]
