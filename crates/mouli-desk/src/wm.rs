@@ -36,6 +36,8 @@ pub struct Window {
     pub rows: i32,
     /// Whether it is enlarged to fill the desktop.
     pub zoomed: bool,
+    /// Whether it is minimised: kept, but not drawn and not reachable with the pointer.
+    pub hidden: bool,
     saved: (i32, i32, i32, i32),
 }
 
@@ -150,7 +152,19 @@ impl WindowManager {
 
     /// The window in front.
     pub fn top(&self) -> Option<&Window> {
-        self.windows.last()
+        self.windows.iter().rev().find(|w| !w.hidden)
+    }
+
+    /// How many windows are showing.
+    pub fn visible(&self) -> usize {
+        self.windows.iter().filter(|w| !w.hidden).count()
+    }
+
+    /// Hides a window without closing it. Opening or raising it brings it back.
+    pub fn minimise(&mut self, id: u32) {
+        if let Some(w) = self.get_mut(id) {
+            w.hidden = true;
+        }
     }
 
     /// The window with this id.
@@ -187,6 +201,7 @@ impl WindowManager {
             cols,
             rows,
             zoomed: false,
+            hidden: false,
             saved: (0, 0, cols, rows),
         };
         w.saved = (w.x, w.y, w.cols, w.rows);
@@ -195,10 +210,11 @@ impl WindowManager {
         id
     }
 
-    /// Brings a window to the front.
+    /// Brings a window to the front, showing it if it was minimised.
     pub fn raise(&mut self, id: u32) {
         if let Some(i) = self.windows.iter().position(|w| w.id == id) {
-            let w = self.windows.remove(i);
+            let mut w = self.windows.remove(i);
+            w.hidden = false;
             self.windows.push(w);
         }
     }
@@ -210,12 +226,13 @@ impl WindowManager {
 
     /// What is under the point, looking from the front window backwards.
     pub fn hit(&self, px: i32, py: i32) -> Option<Hit> {
-        for w in self.windows.iter().rev() {
+        let front = self.top().map(|t| t.id);
+        for w in self.windows.iter().rev().filter(|w| !w.hidden) {
             if !w.outer().contains(px, py) {
                 continue;
             }
             let id = w.id;
-            let is_front = self.windows.last().map(|t| t.id) == Some(id);
+            let is_front = front == Some(id);
             if is_front && w.close_box().contains(px, py) {
                 return Some(Hit::Close(id));
             }
@@ -341,7 +358,12 @@ impl WindowManager {
 
     /// Stacks all windows with their title bars showing.
     pub fn cascade(&mut self) {
-        let ids: Vec<u32> = self.windows.iter().map(|w| w.id).collect();
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| !w.hidden)
+            .map(|w| w.id)
+            .collect();
         for (n, id) in ids.into_iter().enumerate() {
             let n = n as i32;
             let (mc, mr) = (self.max_cols(), self.max_rows());
@@ -359,7 +381,7 @@ impl WindowManager {
     /// Lays all windows side by side without overlap, as large as they can be. When the windows
     /// cannot all be shown at their minimum size, they are cascaded instead.
     pub fn tile(&mut self) {
-        let n = self.windows.len() as i32;
+        let n = self.visible() as i32;
         if n == 0 {
             return;
         }
@@ -373,7 +395,12 @@ impl WindowManager {
             self.cascade();
             return;
         }
-        let ids: Vec<u32> = self.windows.iter().map(|w| w.id).collect();
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| !w.hidden)
+            .map(|w| w.id)
+            .collect();
         for (i, id) in ids.into_iter().enumerate() {
             let i = i as i32;
             let menu_h = self.menu_h;
@@ -529,6 +556,43 @@ mod tests {
             (before.x, before.y, before.cols, before.rows)
         );
         assert!(!back.zoomed);
+    }
+
+    #[test]
+    fn a_minimised_window_is_kept_but_not_in_front_hit_or_tiled_and_raising_restores_it() {
+        let mut m = wm();
+        let a = m.open(Tab::Chat);
+        let b = m.open(Tab::Models);
+        let c = m.open(Tab::Storage);
+        m.minimise(c);
+        assert_eq!(m.top().unwrap().id, b, "the next window is in front");
+        assert_eq!(m.visible(), 2);
+        assert_eq!(m.windows.len(), 3, "it is kept");
+        let spot = m.get(c).unwrap().content();
+        let hit = m.hit(spot.x + 2, spot.y + 2);
+        assert!(
+            !matches!(hit, Some(Hit::Content { id, .. }) if id == c),
+            "{hit:?}"
+        );
+        m.tile();
+        let hidden_at = (m.get(c).unwrap().x, m.get(c).unwrap().y);
+        m.tile();
+        assert_eq!(
+            (m.get(c).unwrap().x, m.get(c).unwrap().y),
+            hidden_at,
+            "tiling leaves it alone"
+        );
+        // Opening the same screen again brings it back in front.
+        assert_eq!(m.open(Tab::Storage), c);
+        assert_eq!(m.top().unwrap().id, c);
+        assert!(!m.get(c).unwrap().hidden);
+        m.minimise(c);
+        m.minimise(b);
+        m.minimise(a);
+        assert!(m.top().is_none() && m.visible() == 0);
+        m.tile();
+        m.cascade();
+        assert_eq!(m.hit(300, 300), None);
     }
 
     #[test]

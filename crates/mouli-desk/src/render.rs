@@ -270,7 +270,7 @@ impl Desktop {
         let mut c = canvas(self.width as usize, self.height as usize, wallpaper());
         draw_icons(&mut c, self);
         let front = self.wm.top().map(|win| win.id);
-        for win in &self.wm.windows {
+        for win in self.wm.windows.iter().filter(|w| !w.hidden) {
             draw_window(&mut c, win, Some(win.id) == front, shell);
         }
         let right = crate::status::left_edge(self.width, &self.system);
