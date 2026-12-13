@@ -36,7 +36,7 @@ pub mod wash;
 pub mod workflow;
 pub mod workspace;
 
-pub use capability::{Application, Call, CapabilitySpec, Output, Resource, Risk};
+pub use capability::{Application, Call, Caller, CapabilitySpec, Output, Resource, Risk};
 pub use catalog::{Catalog, Entry, Kind, Need, Status};
 pub use error::{Error, Result};
 pub use policy::{Policy, Role as Permissions, Verdict};

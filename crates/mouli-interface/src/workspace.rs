@@ -391,7 +391,16 @@ impl Workspace {
             (Verdict::NeedsApproval, Some(id)) => self.approvals.spend(id, &spec.name)?,
             (Verdict::Allow, _) => {}
         }
-        let result = self.registry.dispatch(&call).and_then(|o| {
+        let tenant = self
+            .sessions
+            .get(session)
+            .map(|s| s.tenant.clone())
+            .unwrap_or_default();
+        let who = crate::capability::Caller {
+            tenant: &tenant,
+            user,
+        };
+        let result = self.registry.dispatch_as(&who, &call).and_then(|o| {
             self.limits.check_output(o.text.len())?;
             Ok(o)
         });
@@ -802,6 +811,63 @@ mod tests {
             .iter()
             .any(|a| a.action == "note.read" && a.outcome == "ok"));
         assert!(w.audit().verify().is_ok());
+    }
+
+    /// An application that records who each call was for.
+    struct Who {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<(String, String, String)>>>,
+    }
+
+    impl Application for Who {
+        fn name(&self) -> &str {
+            "who"
+        }
+        fn capabilities(&self) -> Vec<crate::capability::CapabilitySpec> {
+            use crate::capability::{CapabilitySpec, Risk};
+            vec![
+                CapabilitySpec::new("who.look", "look", Risk::Read),
+                CapabilitySpec::new("who.drop", "drop", Risk::Consequential),
+            ]
+        }
+        fn invoke(&mut self, _call: &Call) -> Result<Output> {
+            Err(Error::Handler("invoke_as should have been used".into()))
+        }
+        fn invoke_as(
+            &mut self,
+            who: &crate::capability::Caller<'_>,
+            call: &Call,
+        ) -> Result<Output> {
+            self.seen.borrow_mut().push((
+                who.tenant.into(),
+                who.user.into(),
+                call.capability.clone(),
+            ));
+            Ok(Output::default())
+        }
+    }
+
+    #[test]
+    fn an_application_is_told_the_tenant_and_the_requester_not_the_approver() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut w = Workspace::new(Policy::default(), Limits::default()).unwrap();
+        w.add_role(Permissions::new("member", &["who.*"]));
+        w.add_role(Permissions::new("manager", &["approve"]));
+        w.register_app(Box::new(Who { seen: seen.clone() }))
+            .unwrap();
+        let s = w.open_session("acme", "ann", "member").unwrap();
+        w.submit("acme", &s, "/who.look").unwrap();
+        let Reply::AwaitingApproval { id } = w.submit("acme", &s, "/who.drop").unwrap() else {
+            panic!("expected a hold");
+        };
+        w.decide("acme", &id, "mia", "manager", true).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                ("acme".into(), "ann".into(), "who.look".into()),
+                ("acme".into(), "ann".into(), "who.drop".into()),
+            ],
+            "both calls are for ann in acme, even the one mia released"
+        );
     }
 
     #[test]
