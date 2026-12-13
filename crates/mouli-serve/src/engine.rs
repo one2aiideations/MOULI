@@ -8,9 +8,12 @@
 //! The text pieces are cut at UTF-8 boundaries, so a character the model writes in several tokens
 //! (Indic scripts, emoji) is sent whole.
 //!
-//! Not verified: no real model was run through this backend in CI. Its pure parts (model listing,
-//! UTF-8 cutting) are tested; load, prefill and generation are exercised only when a real GGUF is
-//! given on the command line.
+//! The loaded model lives on its own thread together with one session, which is kept between
+//! requests: a prompt that starts like the last one (a chat that grew by a turn) only processes
+//! its new tokens.
+//!
+//! The pure parts (model listing, UTF-8 cutting) are tested in CI; load, prefill and generation
+//! are tested against a real GGUF by `tests/real_model.rs` when `MOULI_TEST_MODEL` is set.
 
 use crate::api::{Backend, ChatRequest, Finish, Role};
 use mouli_llm::chat::{Message, Role as ChatRole, Template};
@@ -19,6 +22,10 @@ use mouli_llm::tokenizer::Tokenizer;
 use mouli_llm::{Model, Sampler, Session};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 /// How much of a model file is read to find its tokenizer and chat template.
 const HEADER_BYTES: u64 = 48 << 20;
@@ -78,19 +85,62 @@ pub fn drain_utf8(pending: &mut Vec<u8>) -> String {
     }
 }
 
-struct Loaded {
+/// Tokens of context a model's cached session holds by default. A session's key/value cache is
+/// sized up front, so this is a memory bound, not the model's trained context.
+pub const DEFAULT_CACHE_TOKENS: usize = 4096;
+
+/// One generation, handed to the worker that owns the model.
+struct Job {
+    messages: Vec<(Role, String)>,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    /// Set by the caller when the client has gone.
+    cancel: Arc<AtomicBool>,
+    reply: Sender<Event>,
+}
+
+/// What a worker sends back while it generates.
+enum Event {
+    Piece(String),
+    Done(Result<Finish, String>),
+}
+
+/// A model loaded on its own thread. The thread owns the model and its one cached session (a
+/// session borrows its model, so the two must live together); dropping this frees both.
+struct Worker {
     name: String,
-    model: Model,
-    tok: Tokenizer,
-    template: Template,
-    stops: Vec<u32>,
+    jobs: Option<Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.jobs = None; // the thread sees the channel close and returns
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What the worker keeps between requests: the session and the tokens whose cache it holds.
+struct Cache<'m> {
+    session: Session<'m>,
+    /// Exactly the tokens in the session's cache (`history.len() == session.position()`).
+    history: Vec<u32>,
 }
 
 /// Serves the models in a folder with `mouli-llm`.
+///
+/// The loaded model keeps one session between requests, so a chat that grows by a turn only
+/// processes the new tokens. Output is identical to a fresh session: the cache is only the
+/// longest token prefix the two prompts share.
 pub struct Engine {
     dir: PathBuf,
     names: Vec<String>,
-    loaded: Option<Loaded>,
+    cache_tokens: usize,
+    worker: Option<Worker>,
 }
 
 impl Engine {
@@ -106,18 +156,58 @@ impl Engine {
         Ok(Engine {
             dir: dir.to_path_buf(),
             names,
-            loaded: None,
+            cache_tokens: DEFAULT_CACHE_TOKENS,
+            worker: None,
         })
     }
 
+    /// Sets how many tokens the cached session holds (the default is
+    /// [`DEFAULT_CACHE_TOKENS`]); `0` turns prompt reuse off. A request whose prompt plus answer
+    /// does not fit is served by a one-off session. The loaded model is reloaded on the next
+    /// request.
+    pub fn set_cache_tokens(&mut self, n: usize) {
+        self.cache_tokens = n;
+        self.worker = None;
+    }
+
     fn load(&mut self, name: &str) -> Result<(), String> {
-        if self.loaded.as_ref().is_some_and(|l| l.name == name) {
+        if self.worker.as_ref().is_some_and(|w| w.name == name) {
             return Ok(());
         }
-        self.loaded = None; // free the old one first
+        self.worker = None; // free the old one first
         let path = self.dir.join(format!("{name}.gguf"));
+        let (jobs, rx) = channel::<Job>();
+        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+        let (label, cache_tokens) = (name.to_string(), self.cache_tokens);
+        let thread = std::thread::Builder::new()
+            .name(format!("mouli-model-{name}"))
+            .spawn(move || run_worker(&path, &label, cache_tokens, &rx, &ready_tx))
+            .map_err(|e| format!("starting the model thread: {e}"))?;
+        let worker = Worker {
+            name: name.to_string(),
+            jobs: Some(jobs),
+            thread: Some(thread),
+        };
+        ready_rx
+            .recv()
+            .map_err(|_| "the model thread stopped while loading".to_string())??;
+        self.worker = Some(worker);
+        Ok(())
+    }
+}
+
+/// The worker thread: loads the model, reports whether that worked, then serves jobs until the
+/// channel closes.
+fn run_worker(
+    path: &Path,
+    name: &str,
+    cache_tokens: usize,
+    jobs: &Receiver<Job>,
+    ready: &Sender<Result<(), String>>,
+) {
+    let loaded = (|| {
         let mut head = Vec::new();
-        std::fs::File::open(&path)
+        std::fs::File::open(path)
             .and_then(|f| f.take(HEADER_BYTES).read_to_end(&mut head))
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
         let g = parse_header_only(&head).map_err(|e| format!("{name}: header: {e:?}"))?;
@@ -131,16 +221,165 @@ impl Engine {
                 stops.push(one);
             }
         }
-        let model = Model::open(&path).map_err(|e| format!("{name}: model: {e:?}"))?;
-        self.loaded = Some(Loaded {
-            name: name.to_string(),
-            model,
-            tok,
-            template,
-            stops,
-        });
-        Ok(())
+        let model = Model::open(path).map_err(|e| format!("{name}: model: {e:?}"))?;
+        Ok::<_, String>((model, tok, template, stops))
+    })();
+    let (model, tok, template, stops) = match loaded {
+        Ok(l) => {
+            let _ = ready.send(Ok(()));
+            l
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let cap = cache_cap(
+        model.config().gemma4.is_some(),
+        cache_tokens,
+        model.config().n_ctx,
+    );
+    let mut cache: Option<Cache<'_>> = None;
+    while let Ok(job) = jobs.recv() {
+        let result = serve(&model, (&tok, &template, &stops), cap, &mut cache, &job);
+        if result.is_err() {
+            cache = None; // never trust a cache after a failure
+        }
+        let _ = job.reply.send(Event::Done(result));
     }
+}
+
+/// How many tokens of conversation may be kept between requests. Gemma 4 keeps separate
+/// per-layer caches that prefix reuse has not been checked against, so it gets none (0 means
+/// every request reads its whole prompt, which is always correct) until that is verified.
+fn cache_cap(is_gemma4: bool, requested: usize, n_ctx: usize) -> usize {
+    if is_gemma4 {
+        0
+    } else {
+        requested.min(n_ctx)
+    }
+}
+
+/// Runs one job, using and updating the cached session when the request fits it.
+fn serve<'m>(
+    model: &'m Model,
+    (tok, template, stops): (&Tokenizer, &Template, &[u32]),
+    cap: usize,
+    cache: &mut Option<Cache<'m>>,
+    job: &Job,
+) -> Result<Finish, String> {
+    let msgs: Vec<Message<'_>> = job
+        .messages
+        .iter()
+        .map(|(r, t)| Message {
+            role: match r {
+                Role::System => ChatRole::System,
+                Role::User => ChatRole::User,
+                Role::Assistant => ChatRole::Assistant,
+            },
+            content: t,
+        })
+        .collect();
+    let ids = tok.encode(&template.render(&msgs, true), false, true);
+    let n_ctx = model.config().n_ctx;
+    if ids.is_empty() || ids.len() >= n_ctx {
+        return Err(format!(
+            "the prompt is {} tokens; the model holds {n_ctx}",
+            ids.len()
+        ));
+    }
+    let max_new = job.max_tokens.min(n_ctx - ids.len());
+    if ids.len() + max_new <= cap {
+        if cache.is_none() {
+            *cache = Some(Cache {
+                session: Session::new(model, cap).map_err(|e| format!("{e:?}"))?,
+                history: Vec::new(),
+            });
+        }
+        let Some(Cache { session, history }) = cache.as_mut() else {
+            return Err("no session".into());
+        };
+        // Reuse the shared start, but always leave one token to process so the logits are fresh.
+        let keep = history
+            .iter()
+            .zip(&ids)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(ids.len() - 1)
+            .min(session.position());
+        session.truncate(keep).map_err(|e| format!("{e:?}"))?;
+        history.truncate(keep);
+        generate(session, history, &ids, max_new, stops, tok, job)
+    } else {
+        let mut session = Session::new(model, ids.len() + max_new).map_err(|e| format!("{e:?}"))?;
+        generate(
+            &mut session,
+            &mut Vec::new(),
+            &ids,
+            max_new,
+            stops,
+            tok,
+            job,
+        )
+    }
+}
+
+/// Processes `ids[history.len()..]` and generates, streaming pieces to the caller. `history` is
+/// the tokens already in the session's cache; it is kept equal to what the cache holds.
+fn generate(
+    session: &mut Session<'_>,
+    history: &mut Vec<u32>,
+    ids: &[u32],
+    max_new: usize,
+    stops: &[u32],
+    tok: &Tokenizer,
+    job: &Job,
+) -> Result<Finish, String> {
+    let mut sampler = Sampler::new(job.temperature, 0, job.top_p, job.seed);
+    let mut logits = session
+        .prefill(&ids[history.len()..])
+        .map_err(|e| format!("{e:?}"))?
+        .to_vec();
+    history.clear();
+    history.extend_from_slice(ids);
+    let (mut pending, mut produced, mut reason) = (Vec::new(), 0usize, "length");
+    let mut cancelled = false;
+    while produced < max_new {
+        let next = sampler.sample(&logits);
+        if stops.contains(&next) {
+            reason = "stop";
+            break;
+        }
+        produced += 1;
+        pending.extend_from_slice(&tok.decode_bytes(&[next]));
+        let piece = drain_utf8(&mut pending);
+        if !piece.is_empty() {
+            let _ = job.reply.send(Event::Piece(piece));
+        }
+        if job.cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        if produced == max_new || session.remaining() == 0 {
+            break;
+        }
+        logits = session
+            .forward(next)
+            .map_err(|e| format!("{e:?}"))?
+            .to_vec();
+        history.push(next);
+    }
+    if !cancelled {
+        let rest = String::from_utf8_lossy(&pending).into_owned();
+        if !rest.is_empty() {
+            let _ = job.reply.send(Event::Piece(rest));
+        }
+    }
+    Ok(Finish {
+        reason,
+        prompt_tokens: ids.len(),
+        completion_tokens: produced,
+    })
 }
 
 impl Backend for Engine {
@@ -154,72 +393,63 @@ impl Backend for Engine {
         model: &str,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Finish, String> {
-        self.load(model)?;
-        let l = self.loaded.as_ref().ok_or("no model loaded")?;
-        let msgs: Vec<Message<'_>> = req
-            .messages
+        self.names
             .iter()
-            .map(|(r, t)| Message {
-                role: match r {
-                    Role::System => ChatRole::System,
-                    Role::User => ChatRole::User,
-                    Role::Assistant => ChatRole::Assistant,
-                },
-                content: t,
-            })
-            .collect();
-        let ids = l.tok.encode(&l.template.render(&msgs, true), false, true);
-        let n_ctx = l.model.config().n_ctx;
-        if ids.is_empty() || ids.len() >= n_ctx {
-            return Err(format!(
-                "the prompt is {} tokens; the model holds {n_ctx}",
-                ids.len()
-            ));
+            .any(|n| n == model)
+            .then_some(())
+            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.load(model)?;
+        let (reply, events) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            messages: req.messages.clone(),
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            cancel: Arc::clone(&cancel),
+            reply,
+        };
+        let sent = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.jobs.as_ref())
+            .is_some_and(|j| j.send(job).is_ok());
+        if !sent {
+            self.worker = None;
+            return Err("the model thread is gone".into());
         }
-        let room = n_ctx - ids.len();
-        let max_new = req.max_tokens.min(room);
-        let mut session =
-            Session::new(&l.model, ids.len() + max_new).map_err(|e| format!("{e:?}"))?;
-        let mut sampler = Sampler::new(req.temperature, 0, req.top_p, req.seed);
-        let mut logits = session
-            .prefill(&ids)
-            .map_err(|e| format!("{e:?}"))?
-            .to_vec();
-        let (mut pending, mut produced, mut reason) = (Vec::new(), 0usize, "length");
-        while produced < max_new {
-            let next = sampler.sample(&logits);
-            if l.stops.contains(&next) {
-                reason = "stop";
-                break;
+        loop {
+            match events.recv() {
+                Ok(Event::Piece(p)) => {
+                    if !cancel.load(Ordering::Relaxed) && !emit(&p) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(Event::Done(r)) => return r,
+                Err(_) => {
+                    self.worker = None;
+                    return Err("the model thread stopped".into());
+                }
             }
-            produced += 1;
-            pending.extend_from_slice(&l.tok.decode_bytes(&[next]));
-            let piece = drain_utf8(&mut pending);
-            if !piece.is_empty() && !emit(&piece) {
-                break;
-            }
-            if produced == max_new || session.remaining() == 0 {
-                break;
-            }
-            logits = session
-                .forward(next)
-                .map_err(|e| format!("{e:?}"))?
-                .to_vec();
         }
-        let rest = String::from_utf8_lossy(&pending).into_owned();
-        if !rest.is_empty() {
-            emit(&rest);
-        }
-        Ok(Finish {
-            reason,
-            prompt_tokens: ids.len(),
-            completion_tokens: produced,
-        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_reuse_is_off_for_gemma4_and_bounded_by_the_context_for_the_rest() {
+        assert_eq!(cache_cap(true, 4096, 8192), 0);
+        assert_eq!(cache_cap(false, 4096, 8192), 4096);
+        assert_eq!(cache_cap(false, 4096, 2048), 2048);
+        assert_eq!(
+            cache_cap(false, 0, 2048),
+            0,
+            "reuse can still be turned off"
+        );
+    }
+
     use super::*;
 
     #[test]
