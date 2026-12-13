@@ -1,0 +1,15 @@
+//! MOULI Server: a headless model server with an OpenAI-compatible HTTP API.
+//!
+//! - [`http`]: the HTTP/1.1 server side, with hard limits.
+//! - [`auth`]: API keys, stored only as hashes.
+//! - [`api`]: routes, validation, rate limits, streaming; works with any [`api::Backend`].
+//! - [`engine`]: the real backend, `mouli-llm` over a folder of GGUF models.
+//!
+//! This serves plain HTTP. For the internet, put it behind a TLS proxy (Caddy, nginx) or bind it
+//! to a private address; `mouli-tls` has no server side yet.
+#![forbid(unsafe_code)]
+
+pub mod api;
+pub mod auth;
+pub mod engine;
+pub mod http;

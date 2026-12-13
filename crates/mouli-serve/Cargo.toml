@@ -1,0 +1,16 @@
+[package]
+name = "mouli-serve"
+version = "0.1.0"
+description = "MOULI Server: a headless model server with an OpenAI-compatible HTTP API, API keys and limits"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mouli-llm = { path = "../mouli-llm" }
+mouli-systems = { path = "../mouli-systems", default-features = false }
+mouli-crypto = { path = "../mouli-crypto" }
+sha2 = "0.10"
+
+[lints]
+workspace = true
