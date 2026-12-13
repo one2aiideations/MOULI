@@ -5,13 +5,14 @@
 //! touched: sizes, counts, roles and number ranges all have limits. Model errors are logged to
 //! stderr and answered with a plain message; internals are not sent to the client.
 
+use crate::agent::{Agent, AgentConfig};
 use crate::auth::{bearer, KeyStore};
 use crate::http::{self, ReadError};
 use mouli_systems::gateway::json::{self, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Who spoke in a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,8 @@ impl Default for Config {
 pub struct Server<B: Backend> {
     keys: KeyStore,
     cfg: Config,
-    backend: Mutex<B>,
+    backend: Arc<Mutex<B>>,
+    agent: Option<Agent>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
 }
@@ -213,10 +215,20 @@ impl<B: Backend> Server<B> {
         Server {
             keys,
             cfg,
-            backend: Mutex::new(backend),
+            backend: Arc::new(Mutex::new(backend)),
+            agent: None,
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Turns on the agent endpoints (`/v1/agent/...`), using this server's model backend.
+    pub fn enable_agent(&mut self, cfg: &AgentConfig)
+    where
+        B: 'static,
+    {
+        let models = self.backend.lock().map(|b| b.models()).unwrap_or_default();
+        self.agent = Some(Agent::start(Arc::clone(&self.backend), &models, cfg));
     }
 
     /// Counts a request for `key` in the minute containing `now`; false when over the limit.
@@ -262,11 +274,14 @@ impl<B: Backend> Server<B> {
             }
             return http::write_response(w, 200, json_type, br#"{"status":"ok"}"#, &[]);
         }
-        let known = matches!(req.path.as_str(), "/v1/models" | "/v1/chat/completions");
+        let agent_path = req.path.starts_with("/v1/agent/");
+        let known =
+            agent_path || matches!(req.path.as_str(), "/v1/models" | "/v1/chat/completions");
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
         }
-        let Some(key) = bearer(req.header("authorization")).and_then(|t| self.keys.check(t)) else {
+        let Some(entry) = bearer(req.header("authorization")).and_then(|t| self.keys.lookup(t))
+        else {
             return reply(
                 w,
                 401,
@@ -275,6 +290,7 @@ impl<B: Backend> Server<B> {
                 &[("WWW-Authenticate", "Bearer")],
             );
         };
+        let key = entry.name.as_str();
         if !self.allow(key, now) {
             return reply(
                 w,
@@ -283,6 +299,27 @@ impl<B: Backend> Server<B> {
                 "too many requests; wait a minute",
                 &[("Retry-After", "60")],
             );
+        }
+        if agent_path {
+            let Some(agent) = &self.agent else {
+                return reply(
+                    w,
+                    404,
+                    "not_found",
+                    "the agent endpoints are not enabled",
+                    &[],
+                );
+            };
+            let Some(who) = &entry.identity else {
+                return reply(
+                    w,
+                    403,
+                    "forbidden",
+                    "this key has no identity; it cannot use the agent endpoints",
+                    &[],
+                );
+            };
+            return agent.route(w, req, who);
         }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/models") => {
@@ -463,6 +500,7 @@ impl<B: Backend> Server<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentConfig;
     use crate::auth::key_line;
     use std::io::Cursor;
 
@@ -775,6 +813,315 @@ mod tests {
         assert_eq!(
             call(&s, "GET", "/v1/chat/completions", Some("sk-a"), "", 0).0,
             405
+        );
+    }
+
+    // ---- the agent endpoints -------------------------------------------------------------
+
+    struct Notes;
+    impl mouli_interface::Application for Notes {
+        fn name(&self) -> &str {
+            "notes"
+        }
+        fn capabilities(&self) -> Vec<mouli_interface::CapabilitySpec> {
+            use mouli_interface::{CapabilitySpec, Risk};
+            vec![
+                CapabilitySpec::new("notes.list", "List notes", Risk::Read),
+                CapabilitySpec::new("notes.delete", "Delete a note", Risk::Consequential),
+            ]
+        }
+        fn invoke(
+            &mut self,
+            c: &mouli_interface::Call,
+        ) -> mouli_interface::Result<mouli_interface::Output> {
+            Ok(mouli_interface::Output {
+                text: format!("ran {}", c.capability),
+                artifacts: vec![],
+            })
+        }
+    }
+
+    fn agent_server() -> Server<Echo> {
+        use crate::auth::{key_line_for, Identity};
+        let who = |t: &str, u: &str, r: &str| Identity {
+            tenant: t.into(),
+            user: u.into(),
+            role: r.into(),
+        };
+        let text = [
+            key_line_for("ann", "sk-ann", &who("acme", "ann", "user")),
+            key_line_for("bob", "sk-bob", &who("acme", "bob", "approver")),
+            key_line_for("cat", "sk-cat", &who("acme", "cat", "admin")),
+            key_line_for("dan", "sk-dan", &who("other", "dan", "user")),
+            key_line("plain", "sk-plain"),
+        ]
+        .join("\n");
+        let mut s = Server::new(KeyStore::parse(&text).unwrap(), Config::default(), Echo);
+        s.enable_agent(&AgentConfig {
+            roles: vec![
+                ("user".into(), vec!["chat".into(), "notes.*".into()]),
+                ("approver".into(), vec!["approve".into()]),
+                (
+                    "admin".into(),
+                    vec!["chat".into(), "notes.*".into(), "approve".into()],
+                ),
+            ],
+            apps: || vec![Box::new(Notes)],
+            max_tokens: 64,
+        });
+        s
+    }
+
+    fn body_of(t: &str) -> &str {
+        t.split("\r\n\r\n").nth(1).unwrap_or("")
+    }
+
+    fn open_session(s: &Server<Echo>, key: &str) -> String {
+        let (st, t) = call(s, "POST", "/v1/agent/sessions", Some(key), "", 0);
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        ev[0].str("session").expect("a session id").to_string()
+    }
+
+    #[test]
+    fn the_agent_is_off_until_enabled_and_needs_a_key_with_an_identity() {
+        let off = server(60);
+        assert_eq!(
+            call(&off, "POST", "/v1/agent/sessions", Some("sk-a"), "", 0).0,
+            404
+        );
+        let s = agent_server();
+        assert_eq!(call(&s, "POST", "/v1/agent/sessions", None, "", 0).0, 401);
+        let (st, t) = call(&s, "POST", "/v1/agent/sessions", Some("sk-plain"), "", 0);
+        assert!(st == 403 && t.contains("no identity"), "{t}");
+        assert_eq!(
+            call(&s, "GET", "/v1/agent/sessions", Some("sk-ann"), "", 0).0,
+            405
+        );
+        assert_eq!(
+            call(&s, "GET", "/v1/agent/nothing", Some("sk-ann"), "", 0).0,
+            404
+        );
+    }
+
+    #[test]
+    fn a_person_opens_a_session_and_chats_through_the_governed_workspace() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let path = format!("/v1/agent/sessions/{sid}/messages");
+        let (st, t) = call(
+            &s,
+            "POST",
+            &path,
+            Some("sk-ann"),
+            r#"{"text":"one two"}"#,
+            0,
+        );
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        let last = ev.last().unwrap();
+        assert_eq!(last.str("event"), Some("done"));
+        assert_eq!(
+            last.str("text"),
+            Some("two one "),
+            "the model answered through the bridge"
+        );
+        // The turn is in the history.
+        let (st, t) = call(
+            &s,
+            "GET",
+            &format!("/v1/agent/sessions/{sid}/history"),
+            Some("sk-ann"),
+            "",
+            0,
+        );
+        assert!(
+            st == 200 && t.contains("one two") && t.contains("two one"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn streaming_a_turn_sends_the_gateways_events_then_done() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let path = format!("/v1/agent/sessions/{sid}/messages");
+        let (st, t) = call(
+            &s,
+            "POST",
+            &path,
+            Some("sk-ann"),
+            r#"{"text":"a b","stream":true}"#,
+            0,
+        );
+        assert_eq!(st, 200);
+        assert!(
+            t.contains("text/event-stream")
+                && t.contains("\"event\":\"delta\"")
+                && t.contains("\"event\":\"done\""),
+            "{t}"
+        );
+        assert!(t.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn nobody_else_can_use_a_session_not_a_colleague_and_not_another_tenant() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        let hist = format!("/v1/agent/sessions/{sid}/history");
+        for who in ["sk-bob", "sk-cat", "sk-dan"] {
+            assert_eq!(
+                call(&s, "POST", &msg, Some(who), r#"{"text":"hi"}"#, 0).0,
+                404,
+                "{who} said"
+            );
+            assert_eq!(
+                call(&s, "GET", &hist, Some(who), "", 0).0,
+                404,
+                "{who} read"
+            );
+        }
+        assert_eq!(call(&s, "GET", &hist, Some("sk-ann"), "", 0).0, 200);
+        // An id that is not plain never reaches the gateway.
+        let (st, _) = call(
+            &s,
+            "POST",
+            "/v1/agent/sessions/a%22b/messages",
+            Some("sk-ann"),
+            r#"{"text":"x"}"#,
+            0,
+        );
+        assert_eq!(st, 404);
+    }
+
+    #[test]
+    fn a_request_cannot_claim_another_identity() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        // Claimed tenant, user and role in the body are ignored: the call still runs as ann.
+        let claim = r#"{"text":"/notes.list","tenant":"other","user":"dan","role":"admin"}"#;
+        let (st, t) = call(&s, "POST", &msg, Some("sk-ann"), claim, 0);
+        assert!(st == 200 && t.contains("ran notes.list"), "{t}");
+        // ann is not an approver, whatever the body says about her role.
+        let (st, t) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-ann"),
+            r#"{"text":"/notes.delete"}"#,
+            0,
+        );
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        assert_eq!(ev[0].str("event"), Some("approval"));
+        let aid = ev[0].str("approval").unwrap().to_string();
+        let path = format!("/v1/agent/approvals/{aid}/decision");
+        let (st, t) = call(
+            &s,
+            "POST",
+            &path,
+            Some("sk-ann"),
+            r#"{"approve":true,"role":"approver","approver":"bob"}"#,
+            0,
+        );
+        assert_eq!(st, 403, "{t}");
+    }
+
+    #[test]
+    fn a_consequential_call_waits_for_a_different_person_with_the_approve_permission() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        let (_, t) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-ann"),
+            r#"{"text":"/notes.delete"}"#,
+            0,
+        );
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        let aid = ev[0].str("approval").unwrap().to_string();
+        let path = format!("/v1/agent/approvals/{aid}/decision");
+        // Another tenant cannot even see it.
+        assert_eq!(
+            call(&s, "POST", &path, Some("sk-dan"), r#"{"approve":true}"#, 0).0,
+            404
+        );
+        // A missing field is a plain 400.
+        assert_eq!(call(&s, "POST", &path, Some("sk-bob"), r#"{}"#, 0).0, 400);
+        // bob (approver, same tenant) decides: it runs.
+        let (st, t) = call(&s, "POST", &path, Some("sk-bob"), r#"{"approve":true}"#, 0);
+        assert!(st == 200 && t.contains("ran notes.delete"), "{t}");
+        // Single use.
+        assert_ne!(
+            call(&s, "POST", &path, Some("sk-bob"), r#"{"approve":true}"#, 0).0,
+            200
+        );
+    }
+
+    #[test]
+    fn nobody_approves_their_own_request_even_with_the_permission() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-cat"); // admin: may chat, call notes and approve
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        let (_, t) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-cat"),
+            r#"{"text":"/notes.delete"}"#,
+            0,
+        );
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        let aid = ev[0]
+            .str("approval")
+            .expect("an approval was asked for")
+            .to_string();
+        let (st, t) = call(
+            &s,
+            "POST",
+            &format!("/v1/agent/approvals/{aid}/decision"),
+            Some("sk-cat"),
+            r#"{"approve":true}"#,
+            0,
+        );
+        assert_eq!(st, 403, "{t}");
+    }
+
+    #[test]
+    fn a_failing_model_in_the_agent_gives_a_plain_error() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let (st, t) = call(
+            &s,
+            "POST",
+            &format!("/v1/agent/sessions/{sid}/messages"),
+            Some("sk-ann"),
+            r#"{"text":"FAIL"}"#,
+            0,
+        );
+        assert!(!t.contains("secret/path"), "{t}");
+        assert!(
+            st == 502 && t.contains("Bad Gateway") && t.contains("the model failed"),
+            "{st} {t}"
         );
     }
 

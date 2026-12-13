@@ -1,12 +1,16 @@
 //! `mouli-serve`: run the server, or make an API key.
 //!
 //! ```text
-//! mouli-serve keygen NAME KEYFILE         print a new key once; add its hash to KEYFILE
-//! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
+//! mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R]
+//!                                          print a new key once; add its hash to KEYFILE.
+//!                                          With tenant, user and role the key may also use /v1/agent/
+//!                                          as that person
+//! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60] [--agent]
 //! ```
 
+use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
-use mouli_serve::auth::{hex, key_line, KeyStore};
+use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
 use mouli_serve::engine::Engine;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,13 +30,23 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn keygen(name: &str, file: &str) -> Result<(), String> {
+fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
     let mut raw = [0u8; 24];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut raw))
         .map_err(|e| format!("no random source: {e}"))?;
     let key = format!("mk-{}", hex(&raw));
-    let line = key_line(name, &key);
+    let line = match (
+        flag(args, "--tenant"),
+        flag(args, "--user"),
+        flag(args, "--role"),
+    ) {
+        (None, None, None) => key_line(name, &key),
+        (Some(tenant), Some(user), Some(role)) => {
+            key_line_for(name, &key, &Identity { tenant, user, role })
+        }
+        _ => return Err("give --tenant, --user and --role together, or none of them".into()),
+    };
     // Check the name before touching the file.
     let existing = std::fs::read_to_string(file).unwrap_or_default();
     KeyStore::parse(&format!("{existing}\n{line}\n"))?;
@@ -65,12 +79,20 @@ fn serve(args: &[String]) -> Result<(), String> {
         ));
     }
     let engine = Engine::open(&PathBuf::from(&models))?;
+    let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
     eprintln!(
         "mouli-serve: {} key(s), models from {models}, listening on http://{bind}",
         keys.len()
     );
-    let server = Arc::new(Server::new(keys, cfg, engine));
+    let mut server = Server::new(keys, cfg, engine);
+    if agent {
+        server.enable_agent(&AgentConfig::default());
+        eprintln!(
+            "mouli-serve: agent endpoints on (roles user, approver, admin; no tools installed yet)"
+        );
+    }
+    let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
@@ -104,11 +126,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("keygen") => match (args.get(1), args.get(2)) {
-            (Some(n), Some(f)) => keygen(n, f),
+            (Some(n), Some(f)) => keygen(n, f, &args[3..]),
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");
