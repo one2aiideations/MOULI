@@ -32,6 +32,46 @@ pub fn key_line(name: &str, key: &str) -> String {
     format!("{name} {}", hex(&hash_key(key)))
 }
 
+/// [`key_line`] for a key that may also use the agent endpoints as this person.
+#[must_use]
+pub fn key_line_for(name: &str, key: &str, who: &Identity) -> String {
+    format!(
+        "{} {} {} {}",
+        key_line(name, key),
+        who.tenant,
+        who.user,
+        who.role
+    )
+}
+
+/// Who a key acts as on the agent endpoints. The server uses these, never anything a request
+/// claims about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The organisation or account; sessions and approvals do not cross tenants.
+    pub tenant: String,
+    /// The person.
+    pub user: String,
+    /// Their role (what the workspace lets them do).
+    pub role: String,
+}
+
+/// A key that matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The key's name.
+    pub name: String,
+    /// Who it acts as; `None` means it may use the model API only.
+    pub identity: Option<Identity>,
+}
+
+fn plain(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 /// The token in an `Authorization: Bearer <token>` header value.
 #[must_use]
 pub fn bearer(header: Option<&str>) -> Option<&str> {
@@ -43,7 +83,7 @@ pub fn bearer(header: Option<&str>) -> Option<&str> {
 /// The keys that may use the server.
 #[derive(Debug, Clone, Default)]
 pub struct KeyStore {
-    entries: Vec<(String, [u8; 32])>,
+    entries: Vec<(Entry, [u8; 32])>,
 }
 
 impl KeyStore {
@@ -53,7 +93,7 @@ impl KeyStore {
     /// # Errors
     /// A message naming the first bad line.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut entries: Vec<(String, [u8; 32])> = Vec::new();
+        let mut entries: Vec<(Entry, [u8; 32])> = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -61,24 +101,35 @@ impl KeyStore {
             }
             let bad = |why: &str| format!("key file line {}: {why}", i + 1);
             let mut it = line.split_whitespace();
-            let (Some(name), Some(h), None) = (it.next(), it.next(), it.next()) else {
+            let (Some(name), Some(h)) = (it.next(), it.next()) else {
                 return Err(bad("expected `name hash`"));
             };
-            if name.is_empty()
-                || name.len() > 40
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            {
+            let rest: Vec<&str> = it.collect();
+            let identity = match rest[..] {
+                [] => None,
+                [t, u, r] if plain(t, 40) && plain(u, 40) && plain(r, 40) => Some(Identity {
+                    tenant: t.into(),
+                    user: u.into(),
+                    role: r.into(),
+                }),
+                _ => return Err(bad("expected `name hash` or `name hash tenant user role`")),
+            };
+            if !plain(name, 40) {
                 return Err(bad("bad name"));
             }
             let Some(hash) = unhex(h) else {
                 return Err(bad("the hash must be 64 hex digits"));
             };
-            if entries.iter().any(|(n, _)| n == name) {
+            if entries.iter().any(|(e, _)| e.name == name) {
                 return Err(bad("name repeated"));
             }
-            entries.push((name.to_string(), hash));
+            entries.push((
+                Entry {
+                    name: name.to_string(),
+                    identity,
+                },
+                hash,
+            ));
         }
         Ok(KeyStore { entries })
     }
@@ -95,17 +146,23 @@ impl KeyStore {
         self.entries.is_empty()
     }
 
-    /// The name of the key `token` matches, if any.
+    /// The key `token` matches, if any.
     #[must_use]
-    pub fn check(&self, token: &str) -> Option<&str> {
+    pub fn lookup(&self, token: &str) -> Option<&Entry> {
         let h = hash_key(token);
         let mut found = None;
-        for (name, stored) in &self.entries {
+        for (entry, stored) in &self.entries {
             if mouli_crypto::ct_eq(&h, stored) && found.is_none() {
-                found = Some(name.as_str());
+                found = Some(entry);
             }
         }
         found
+    }
+
+    /// The name of the key `token` matches, if any.
+    #[must_use]
+    pub fn check(&self, token: &str) -> Option<&str> {
+        self.lookup(token).map(|e| e.name.as_str())
     }
 }
 
@@ -150,6 +207,34 @@ mod tests {
         ] {
             let e = KeyStore::parse(text).unwrap_err();
             assert!(e.contains(&format!("line {line}")), "{text:?} -> {e}");
+        }
+    }
+
+    #[test]
+    fn a_key_may_carry_the_identity_it_acts_as() {
+        let who = Identity {
+            tenant: "acme".into(),
+            user: "ann".into(),
+            role: "user".into(),
+        };
+        let store = KeyStore::parse(&format!(
+            "{}\n{}\n",
+            key_line_for("ann-key", "sk-ann", &who),
+            key_line("plain", "sk-plain")
+        ))
+        .unwrap();
+        assert_eq!(
+            store.lookup("sk-ann").unwrap().identity.as_ref(),
+            Some(&who)
+        );
+        assert_eq!(store.lookup("sk-plain").unwrap().identity, None);
+        let h = hex(&hash_key("k"));
+        for bad in [
+            format!("a {h} t u\n"),
+            format!("a {h} t u r x\n"),
+            format!("a {h} t u bad/role\n"),
+        ] {
+            assert!(KeyStore::parse(&bad).is_err(), "{bad}");
         }
     }
 

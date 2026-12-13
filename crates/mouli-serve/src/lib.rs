@@ -3,12 +3,14 @@
 //! - [`http`]: the HTTP/1.1 server side, with hard limits.
 //! - [`auth`]: API keys, stored only as hashes.
 //! - [`api`]: routes, validation, rate limits, streaming; works with any [`api::Backend`].
+//! - [`agent`]: the governed gateway behind HTTP, as the person each key stands for.
 //! - [`engine`]: the real backend, `mouli-llm` over a folder of GGUF models.
 //!
 //! This serves plain HTTP. For the internet, put it behind a TLS proxy (Caddy, nginx) or bind it
 //! to a private address; `mouli-tls` has no server side yet.
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod api;
 pub mod auth;
 pub mod engine;

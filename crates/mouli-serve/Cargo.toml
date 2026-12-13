@@ -10,6 +10,7 @@ publish.workspace = true
 mouli-llm = { path = "../mouli-llm" }
 mouli-systems = { path = "../mouli-systems", default-features = false }
 mouli-crypto = { path = "../mouli-crypto" }
+mouli-interface = { path = "../mouli-interface" }
 sha2 = "0.10"
 
 [lints]
