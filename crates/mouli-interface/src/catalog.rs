@@ -359,10 +359,11 @@ const BUILTIN: &[Entry] = &[
         "calculator",
         "Calculator",
         "utility",
-        "Do sums and unit-free arithmetic",
+        "Do sums: brackets, percent, powers, square roots",
         &["calculate 12.5 percent of 840", "what is 7 times 365"],
-        Status::Planned,
-    ),
+        Status::Untested,
+    )
+    .opens("calculator"),
     tool(
         "notes",
         "Notes",
@@ -642,7 +643,7 @@ mod tests {
         assert!(mail.contains("unverified") && mail.contains("does not open yet"));
         let forge = c.detail(c.get("forge").unwrap());
         assert!(forge.contains("An experiment"));
-        let calc = c.detail(c.get("calculator").unwrap());
+        let calc = c.detail(c.get("notes").unwrap());
         assert!(calc.contains("does not exist yet"));
         let chat = c.detail(c.get("chat").unwrap());
         assert!(chat.contains("Needs: a model") && chat.contains("Try: "));

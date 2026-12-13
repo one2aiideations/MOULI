@@ -12,6 +12,7 @@
 //! can be built and tested without the rest of MOULI.
 #![forbid(unsafe_code)]
 
+pub mod calc;
 pub mod font;
 mod font_data;
 pub mod grid;

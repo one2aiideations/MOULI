@@ -635,10 +635,11 @@ mod tests {
     #[test]
     fn too_many_windows_to_tile_are_cascaded_with_every_title_bar_visible() {
         let mut m = wm();
-        for t in Tab::ALL {
-            m.open(t);
+        // Sixteen is where the cascade starts a second round; every title bar stays visible up to it.
+        for t in &Tab::ALL[..16] {
+            m.open(*t);
         }
-        m.tile(); // eight windows cannot all be shown at their minimum size
+        m.tile(); // sixteen windows cannot all be shown at their minimum size
         let ys: Vec<i32> = m.windows.iter().map(|w| w.y).collect();
         assert!(ys.windows(2).all(|p| p[1] > p[0]), "cascaded: {ys:?}");
         m.cascade();
