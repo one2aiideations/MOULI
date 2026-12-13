@@ -1497,6 +1497,23 @@ fn apps_shows_the_list_with_status_details_on_request_and_stray_capabilities() {
 }
 
 #[test]
+fn the_apps_screen_lists_the_catalogue_and_opens_what_has_a_screen() {
+    let mut d = Device::new(workspace(), Echo(vec![]), "acme", "zed", "owner").unwrap();
+    d.shell.active = Tab::Apps;
+    assert_eq!(d.shell.apps.matching().len(), 24);
+    for c in "mail".chars() {
+        d.on_key(Key::Char(c));
+    }
+    assert_eq!(d.shell.apps.selected().unwrap().name, "Mail");
+    assert_eq!(d.shell.apps.selected().unwrap().opens, None);
+    d.on_key(Key::Esc);
+    for c in "storage".chars() {
+        d.on_key(Key::Char(c));
+    }
+    assert_eq!(d.shell.apps.selected().unwrap().opens, Some(Tab::Storage));
+}
+
+#[test]
 fn every_screen_the_list_opens_is_a_real_tab() {
     let tabs: BTreeSet<String> = Tab::ALL
         .iter()

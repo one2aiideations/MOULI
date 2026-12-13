@@ -23,7 +23,8 @@ use mouli_interface::routing::Route;
 use mouli_interface::{Reply, Workspace};
 use mouli_screen::key::Key;
 use mouli_screen::screen::Action;
-use mouli_screen::screens::{ApprovalRow, AuditRow, Chain, Role};
+use mouli_screen::screen::Tab;
+use mouli_screen::screens::{AppRow, ApprovalRow, AuditRow, Chain, Role};
 use mouli_screen::shell::Shell;
 
 pub use keep::{restore, Restored};
@@ -129,6 +130,7 @@ impl<B: Backend> Device<B> {
             player: None,
             agent: None,
         };
+        d.shell.apps.set(apps_rows());
         d.refresh();
         Ok(d)
     }
@@ -1148,4 +1150,30 @@ impl<B: Backend> Device<B> {
         let user = self.user.clone();
         self.ws.record_event(&user, action, subject, outcome);
     }
+}
+
+/// The rows of the Apps screen, from the catalogue. An entry opens a screen only if it has one
+/// and that screen is a tab.
+fn apps_rows() -> Vec<AppRow> {
+    let catalog = mouli_interface::Catalog::builtin();
+    catalog
+        .entries()
+        .iter()
+        .map(|e| AppRow {
+            name: e.name.to_string(),
+            kind: match e.kind {
+                mouli_interface::Kind::App => "application",
+                mouli_interface::Kind::Tool => "tool",
+            }
+            .to_string(),
+            status: e.status.label().to_string(),
+            purpose: e.purpose.to_string(),
+            examples: e.examples.join("; "),
+            opens: e.opens.and_then(|id| {
+                Tab::ALL
+                    .into_iter()
+                    .find(|t| format!("{t:?}").eq_ignore_ascii_case(id))
+            }),
+        })
+        .collect()
 }

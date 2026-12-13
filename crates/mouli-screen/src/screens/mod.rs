@@ -1,6 +1,7 @@
 //! The screens.
 
 pub mod approvals;
+pub mod apps;
 pub mod audit;
 pub mod browser;
 pub mod chat;
@@ -17,6 +18,7 @@ pub mod studio;
 pub mod wifi;
 
 pub use approvals::{ApprovalRow, Approvals};
+pub use apps::{AppRow, AppsScreen};
 pub use audit::{Audit, AuditRow, Chain, Filter};
 pub use browser::BrowserScreen;
 pub use chat::{Chat, Message, Role};
