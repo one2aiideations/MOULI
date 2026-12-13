@@ -1,0 +1,63 @@
+# Running MOULI Server on a VPS
+
+`mouli-serve` is one static binary. It serves an OpenAI-compatible API and, with `--agent`, the
+governed agent endpoints. It speaks plain HTTP on a loopback address; put HTTPS in front of it.
+
+## Install
+
+```sh
+cargo build --release -p mouli-serve          # target/release/mouli-serve
+sudo install -m 0755 target/release/mouli-serve /usr/local/bin/
+sudo useradd --system --home /var/lib/mouli-serve --shell /usr/sbin/nologin mouli-serve
+sudo install -d -o mouli-serve -g mouli-serve -m 0700 /var/lib/mouli-serve /var/lib/mouli-serve/models
+sudo install -d -m 0750 -g mouli-serve /etc/mouli-serve
+```
+
+Copy your `*.gguf` models into `/var/lib/mouli-serve/models/`. A model is named by its file name
+without `.gguf`; the first name in sorted order is the default.
+
+## Keys
+
+A key is shown once; only its hash is stored. Run `keygen` as root, then hand the file to the
+service:
+
+```sh
+# a key for the model API only
+sudo mouli-serve keygen ci-bot /etc/mouli-serve/keys
+# a key that acts as one person in one tenant on the agent endpoints
+sudo mouli-serve keygen ann /etc/mouli-serve/keys --tenant acme --user ann --role user
+sudo mouli-serve keygen bob /etc/mouli-serve/keys --tenant acme --user bob --role approver
+sudo chown root:mouli-serve /etc/mouli-serve/keys && sudo chmod 0640 /etc/mouli-serve/keys
+```
+
+Roles: `user` (chat and files), `approver` (decides approvals), `admin` (both). A tenant is a
+separate account: its sessions, approvals and files are invisible to every other tenant. A call
+that cannot be undone (deleting a file) waits until a **different** person with the `approve`
+permission decides it.
+
+## Run
+
+```sh
+sudo cp deploy/mouli-serve.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now mouli-serve
+journalctl -u mouli-serve -f
+```
+
+Then put Caddy in front (`deploy/Caddyfile.example`) and open ports 80 and 443 only. Do not
+expose port 8080.
+
+## Try it
+
+```sh
+curl https://api.example.com/health
+curl -H "Authorization: Bearer $KEY" https://api.example.com/v1/models
+curl -H "Authorization: Bearer $KEY" -d '{"messages":[{"role":"user","content":"Hello"}]}' \
+     https://api.example.com/v1/chat/completions
+```
+
+## What to know
+
+- The engine has not yet been run on a real model in CI. Test with your own model before relying
+  on it.
+- Requests to the model run one at a time. Per-key rate limit: `--per-minute` (default 60).
+- Back up `/etc/mouli-serve/keys` and `/var/lib/mouli-serve/files`. Models can be downloaded again.
