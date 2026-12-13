@@ -5,8 +5,8 @@ use crate::key::Key;
 use crate::screen::{Action, Screen, Tab};
 use crate::screens::{
     Approvals, AppsScreen, Audit, BrowserScreen, CalculatorScreen, Chat, EditorScreen, ModelPicker,
-    PlayerScreen, PreviewScreen, Review, SecurityScreen, SettingsScreen, SheetScreen,
-    StorageScreen, StudioScreen, TimerScreen, WifiScreen,
+    NotesScreen, PlayerScreen, PreviewScreen, Review, SecurityScreen, SettingsScreen, SheetScreen,
+    StorageScreen, StudioScreen, TimerScreen, TodoScreen, WifiScreen,
 };
 
 /// The whole interface.
@@ -48,6 +48,10 @@ pub struct Shell {
     pub calculator: CalculatorScreen,
     /// Stopwatch and countdown.
     pub timer: TimerScreen,
+    /// Short notes.
+    pub notes: NotesScreen,
+    /// Things to do.
+    pub todo: TodoScreen,
     /// What Copy and Cut last took, for Paste. Kept in memory only, never written to disk.
     pub clipboard: String,
     /// Which screen is showing.
@@ -77,6 +81,8 @@ impl Default for Shell {
             apps: AppsScreen::default(),
             calculator: CalculatorScreen::default(),
             timer: TimerScreen::default(),
+            notes: NotesScreen::default(),
+            todo: TodoScreen::default(),
             clipboard: String::new(),
             active: Tab::Models,
             status: String::new(),
@@ -111,6 +117,8 @@ impl Shell {
             Tab::Apps => &self.apps,
             Tab::Calculator => &self.calculator,
             Tab::Timer => &self.timer,
+            Tab::Notes => &self.notes,
+            Tab::Todo => &self.todo,
         }
     }
 
@@ -135,6 +143,8 @@ impl Shell {
             Tab::Apps => &mut self.apps,
             Tab::Calculator => &mut self.calculator,
             Tab::Timer => &mut self.timer,
+            Tab::Notes => &mut self.notes,
+            Tab::Todo => &mut self.todo,
         }
     }
 
@@ -254,7 +264,7 @@ mod tests {
     fn the_header_lists_every_screen_and_the_footer_shows_hints() {
         let mut s = Shell::new();
         s.status = "wlan0 connected".into();
-        let t = drawn(&s, 300, 20);
+        let t = drawn(&s, 340, 20);
         let header = t.lines().next().unwrap();
         for tab in Tab::ALL {
             assert!(header.contains(tab.label()), "{header}");
@@ -266,7 +276,7 @@ mod tests {
         let footer = t.lines().nth(19).unwrap();
         assert!(footer.contains("Enter load"), "{footer}");
         s.on_key(Key::F(1));
-        assert!(drawn(&s, 300, 20)
+        assert!(drawn(&s, 340, 20)
             .lines()
             .nth(19)
             .unwrap()
@@ -307,7 +317,7 @@ mod tests {
             !narrow.lines().next().unwrap().contains(".."),
             "no stray dots"
         );
-        assert!(drawn(&s, 300, 20)
+        assert!(drawn(&s, 340, 20)
             .lines()
             .next()
             .unwrap()

@@ -22,5 +22,6 @@ pub mod screen;
 pub mod screens;
 pub mod shell;
 pub mod syntax;
+pub mod textstore;
 pub mod typeface;
 pub mod webview;

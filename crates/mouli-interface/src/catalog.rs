@@ -370,8 +370,9 @@ const BUILTIN: &[Entry] = &[
         "utility",
         "Short notes that are kept",
         &["take a note", "show my notes"],
-        Status::Planned,
+        Status::Untested,
     )
+    .opens("notes")
     .needs(&[Need::DataDisk]),
     tool(
         "todo",
@@ -379,8 +380,9 @@ const BUILTIN: &[Entry] = &[
         "utility",
         "A list of things to do",
         &["add a to-do", "what is on my list"],
-        Status::Planned,
+        Status::Untested,
     )
+    .opens("todo")
     .needs(&[Need::DataDisk]),
     tool(
         "timer",
@@ -644,8 +646,9 @@ mod tests {
         assert!(mail.contains("unverified") && mail.contains("does not open yet"));
         let forge = c.detail(c.get("forge").unwrap());
         assert!(forge.contains("An experiment"));
-        let calc = c.detail(c.get("notes").unwrap());
-        assert!(calc.contains("does not exist yet"));
+        let mut planned = *c.get("notes").unwrap();
+        planned.status = Status::Planned;
+        assert!(c.detail(&planned).contains("does not exist yet"));
         let chat = c.detail(c.get("chat").unwrap());
         assert!(chat.contains("Needs: a model") && chat.contains("Try: "));
     }

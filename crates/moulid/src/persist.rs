@@ -160,6 +160,35 @@ impl Store {
         std::fs::rename(&tmp, self.root.join("settings"))
     }
 
+    /// The text of a small file kept beside the settings (`notes`, `todo`), or `None` when it has
+    /// not been written yet or cannot be read.
+    #[must_use]
+    pub fn read_text(&self, name: &str) -> Option<String> {
+        if !valid_key(name) {
+            return None;
+        }
+        std::fs::read_to_string(self.root.join(name)).ok()
+    }
+
+    /// Replaces a small file atomically (written beside it, synced, renamed), so a power cut
+    /// leaves the old or the new text, never half of one.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::InvalidInput`] for a bad name; I/O errors otherwise.
+    pub fn write_text(&self, name: &str, text: &str) -> std::io::Result<()> {
+        if !valid_key(name) || name == "settings" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad file name",
+            ));
+        }
+        let tmp = self.root.join(format!("{name}.tmp"));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, self.root.join(name))
+    }
+
     /// Name for a new chat log: `chat-0001`, `chat-0002`, ... (no clock is assumed).
     #[must_use]
     pub fn new_session(&self) -> String {
@@ -205,6 +234,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_text_files_are_written_whole_read_back_and_refuse_bad_names() {
+        let dir = tmp("text");
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.read_text("todo"), None, "not written yet");
+        s.write_text("todo", "[ ] one\n").unwrap();
+        s.write_text("todo", "[x] two\n").unwrap();
+        assert_eq!(s.read_text("todo").as_deref(), Some("[x] two\n"));
+        assert!(!dir.join("todo.tmp").exists(), "no temporary file is left");
+        for bad in ["", "../etc", "a/b", "Todo", "settings", "x y"] {
+            assert!(s.write_text(bad, "x").is_err(), "{bad:?}");
+        }
+        assert_eq!(s.read_text("../settings"), None);
+        // The settings file is not touched by it.
+        s.set("theme", "dark").unwrap();
+        s.write_text("notes", "n\n").unwrap();
+        assert_eq!(s.settings().get("theme").map(String::as_str), Some("dark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("moulid-persist-{tag}-{}", std::process::id()));
