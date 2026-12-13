@@ -105,6 +105,7 @@ impl MenuBar {
                     items: vec![
                         item("About MOULI...", "", Command::About),
                         SEP,
+                        item("Apps...", "F13", Command::Open(Tab::Apps)),
                         item("Switch User", "", Command::SwitchUser),
                     ],
                 },

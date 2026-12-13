@@ -4,8 +4,9 @@ use crate::grid::{fit, theme, Grid, Rect};
 use crate::key::Key;
 use crate::screen::{Action, Screen, Tab};
 use crate::screens::{
-    Approvals, Audit, BrowserScreen, Chat, EditorScreen, ModelPicker, PlayerScreen, PreviewScreen,
-    Review, SecurityScreen, SettingsScreen, SheetScreen, StorageScreen, StudioScreen, WifiScreen,
+    Approvals, AppsScreen, Audit, BrowserScreen, Chat, EditorScreen, ModelPicker, PlayerScreen,
+    PreviewScreen, Review, SecurityScreen, SettingsScreen, SheetScreen, StorageScreen,
+    StudioScreen, WifiScreen,
 };
 
 /// The whole interface.
@@ -41,6 +42,8 @@ pub struct Shell {
     pub settings: SettingsScreen,
     /// Joining Wi-Fi.
     pub wifi: WifiScreen,
+    /// Everything MOULI has.
+    pub apps: AppsScreen,
     /// Which screen is showing.
     pub active: Tab,
     /// Text on the right of the header (for example the clock or the network name).
@@ -65,6 +68,7 @@ impl Default for Shell {
             browser: BrowserScreen::default(),
             settings: SettingsScreen::default(),
             wifi: WifiScreen::default(),
+            apps: AppsScreen::default(),
             active: Tab::Models,
             status: String::new(),
         }
@@ -95,6 +99,7 @@ impl Shell {
             Tab::Browser => &self.browser,
             Tab::Settings => &self.settings,
             Tab::Wifi => &self.wifi,
+            Tab::Apps => &self.apps,
         }
     }
 
@@ -116,6 +121,7 @@ impl Shell {
             Tab::Browser => &mut self.browser,
             Tab::Settings => &mut self.settings,
             Tab::Wifi => &mut self.wifi,
+            Tab::Apps => &mut self.apps,
         }
     }
 
@@ -235,7 +241,7 @@ mod tests {
     fn the_header_lists_every_screen_and_the_footer_shows_hints() {
         let mut s = Shell::new();
         s.status = "wlan0 connected".into();
-        let t = drawn(&s, 200, 20);
+        let t = drawn(&s, 240, 20);
         let header = t.lines().next().unwrap();
         for tab in Tab::ALL {
             assert!(header.contains(tab.label()), "{header}");
@@ -247,7 +253,7 @@ mod tests {
         let footer = t.lines().nth(19).unwrap();
         assert!(footer.contains("Enter load"), "{footer}");
         s.on_key(Key::F(1));
-        assert!(drawn(&s, 200, 20)
+        assert!(drawn(&s, 240, 20)
             .lines()
             .nth(19)
             .unwrap()
@@ -288,7 +294,7 @@ mod tests {
             !narrow.lines().next().unwrap().contains(".."),
             "no stray dots"
         );
-        assert!(drawn(&s, 200, 20)
+        assert!(drawn(&s, 240, 20)
             .lines()
             .next()
             .unwrap()

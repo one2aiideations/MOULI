@@ -382,6 +382,7 @@ impl Desktop {
             Key::Ctrl('b') => Some(Command::Open(Tab::Browser)),
             Key::Ctrl('o') => Some(Command::Open(Tab::Settings)),
             Key::Ctrl('e') => Some(Command::Open(Tab::Wifi)),
+            Key::F(13) => Some(Command::Open(Tab::Apps)),
             Key::F(n @ 1..=12) => Tab::ALL
                 .get(usize::from(n) - 1)
                 .filter(|t| !MOVED_OUT.contains(t))
@@ -1241,6 +1242,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn apps_opens_from_f13_and_from_the_mouli_menu_and_keeps_typed_text() {
+        let mut d = Desktop::new(1024, 768);
+        let mut s = Shell::new();
+        assert_eq!(d.on_key(&mut s, Key::F(13)), Action::Show(Tab::Apps));
+        assert_eq!(d.wm.top().unwrap().tab, Tab::Apps);
+        assert!(d.menu.menus[0]
+            .items
+            .iter()
+            .any(|i| i.label == "Apps..." && i.command == Some(Command::Open(Tab::Apps))));
+        s.apps.set(vec![mouli_screen::screens::AppRow {
+            name: "Chat".into(),
+            kind: "application".into(),
+            status: "works".into(),
+            purpose: "Talk".into(),
+            examples: "ask".into(),
+            opens: Some(Tab::Chat),
+        }]);
+        d.on_key(&mut s, Key::Char('c'));
+        assert_eq!(s.apps.query, "c");
+        let c = d.render(&s);
+        assert!(c.width > 0);
     }
 
     #[test]
