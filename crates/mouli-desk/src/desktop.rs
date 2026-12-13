@@ -145,7 +145,7 @@ impl Desktop {
         self.width = width;
         self.height = height;
         self.wm.resize(width, height);
-        self.menu.set_width(width);
+        self.menu.set_size(width, height);
         self.pointer = (
             self.pointer.0.clamp(0, width - 1),
             self.pointer.1.clamp(0, height - 1),
@@ -368,6 +368,15 @@ impl Desktop {
                 self.open(shell, tab);
                 Action::Show(tab)
             }
+            Command::Minimise => {
+                if let Some(id) = self.wm.top().map(|w| w.id) {
+                    self.wm.minimise(id);
+                }
+                if let Some(tab) = self.wm.top().map(|w| w.tab) {
+                    shell.active = tab;
+                }
+                Action::None
+            }
             Command::Zoom => {
                 if let Some(id) = self.wm.top().map(|w| w.id) {
                     self.wm.toggle_zoom(id);
@@ -445,8 +454,40 @@ impl Desktop {
             MouseEvent::Down(Button::Left) => self.press_left(shell, now_ms),
             MouseEvent::Up(Button::Left) => self.release_left(shell),
             MouseEvent::Wheel(n) => self.wheel(shell, n),
-            MouseEvent::Down(Button::Right) | MouseEvent::Up(Button::Right) => Action::None,
+            MouseEvent::Down(Button::Right) => self.press_right(shell),
+            MouseEvent::Up(Button::Right) => Action::None,
         }
+    }
+
+    /// The right button opens a menu at the pointer: for a window, the Edit commands and window
+    /// controls; for the bare desktop, a few shortcuts. Dialogs and open menus come first.
+    fn press_right(&mut self, shell: &mut Shell) -> Action {
+        let (px, py) = self.pointer;
+        if self.alert.is_some() || self.menu.open.is_some() || self.press.is_some() || py < MENU_H {
+            return Action::None;
+        }
+        self.sync_window_menu();
+        match self.wm.hit(px, py) {
+            Some(
+                Hit::Close(id)
+                | Hit::Zoom(id)
+                | Hit::Title(id)
+                | Hit::Grow(id)
+                | Hit::Frame(id)
+                | Hit::Content { id, .. },
+            ) => {
+                self.focus(shell, id);
+                self.menu.open_window_popup(px, py);
+            }
+            None => self.menu.open_desktop_popup(px, py),
+        }
+        Action::None
+    }
+
+    /// Brings the Window menu up to date with the open windows.
+    fn sync_window_menu(&mut self) {
+        let list: Vec<(Tab, bool)> = self.wm.windows.iter().map(|w| (w.tab, w.hidden)).collect();
+        self.menu.set_windows(&list);
     }
 
     fn pointer_moved(&mut self) {
@@ -468,6 +509,7 @@ impl Desktop {
     }
 
     fn press_left(&mut self, shell: &mut Shell, now_ms: u64) -> Action {
+        self.sync_window_menu();
         let (px, py) = self.pointer;
         if let Some(alert) = &self.alert {
             let (_, rects) = self.alert_layout(alert);
@@ -1327,6 +1369,102 @@ mod tests {
         d.execute(&mut s, Command::Cut);
         assert_eq!(s.clipboard, "kept");
         assert!(s.chat.is_secret() && s.clipboard == "kept");
+    }
+
+    fn right_click(d: &mut Desktop, s: &mut Shell, x: i32, y: i32) {
+        goto(d, s, x, y);
+        d.on_mouse(s, MouseEvent::Down(Button::Right), 0);
+        d.on_mouse(s, MouseEvent::Up(Button::Right), 1);
+    }
+
+    fn popup_labels(d: &Desktop) -> Vec<&'static str> {
+        let open = d.menu.open.expect("a menu is open");
+        d.menu.menus[open].items.iter().map(|i| i.label).collect()
+    }
+
+    #[test]
+    fn right_click_on_a_window_offers_edit_and_window_commands_and_minimise_hides_it() {
+        let (mut d, mut s) = setup();
+        d.open(&mut s, Tab::Chat);
+        d.open(&mut s, Tab::Storage);
+        let back = d.wm.windows[0].clone();
+        let bar = back.title_bar();
+        right_click(&mut d, &mut s, bar.x + 8, bar.y + bar.h / 2);
+        assert_eq!(
+            d.wm.top().unwrap().tab,
+            Tab::Chat,
+            "the clicked window comes forward"
+        );
+        let labels = popup_labels(&d);
+        assert!(
+            labels.contains(&"Copy")
+                && labels.contains(&"Minimise")
+                && labels.contains(&"Close Window"),
+            "{labels:?}"
+        );
+        // Choose Minimise.
+        let open = d.menu.open.unwrap();
+        let k = d.menu.menus[open]
+            .items
+            .iter()
+            .position(|i| i.label == "Minimise")
+            .unwrap();
+        let r = d.menu.item_rects(open)[k];
+        let (cx, cy) = centre(r);
+        click(&mut d, &mut s, cx, cy, 100);
+        assert!(d.menu.open.is_none());
+        assert_eq!(
+            d.wm.top().unwrap().tab,
+            Tab::Storage,
+            "the other window is in front now"
+        );
+        assert_eq!(d.wm.visible(), 1);
+        assert_eq!(s.active, Tab::Storage);
+        // The Window menu lists the minimised one; choosing it brings it back.
+        let win = d
+            .menu
+            .menus
+            .iter()
+            .position(|m| m.title == "Window")
+            .unwrap();
+        let t = d.menu.title_rects()[win];
+        let (tx, ty) = centre(t);
+        click(&mut d, &mut s, tx, ty, 200);
+        assert_eq!(d.menu.open, Some(win));
+        let k = d.menu.menus[win]
+            .items
+            .iter()
+            .position(|i| i.label == "Chat")
+            .unwrap();
+        assert_eq!(d.menu.menus[win].items[k].shortcut, "minimised");
+        let (ix, iy) = centre(d.menu.item_rects(win)[k]);
+        click(&mut d, &mut s, ix, iy, 300);
+        assert_eq!(d.wm.top().unwrap().tab, Tab::Chat);
+        assert_eq!(d.wm.visible(), 2);
+    }
+
+    #[test]
+    fn right_click_on_the_desktop_offers_apps_and_escape_closes_it() {
+        let (mut d, mut s) = setup();
+        right_click(&mut d, &mut s, 300, 600);
+        assert!(popup_labels(&d).contains(&"Apps..."));
+        d.on_key(&mut s, Key::Esc);
+        assert!(d.menu.open.is_none());
+        right_click(&mut d, &mut s, 300, 600);
+        let open = d.menu.open.unwrap();
+        let k = d.menu.menus[open]
+            .items
+            .iter()
+            .position(|i| i.label == "Apps...")
+            .unwrap();
+        let (cx, cy) = centre(d.menu.item_rects(open)[k]);
+        assert_eq!(click(&mut d, &mut s, cx, cy, 10), Action::Show(Tab::Apps));
+        // Over the menu bar and while a dialog is up, the right button does nothing.
+        right_click(&mut d, &mut s, 400, 5);
+        assert!(d.menu.open.is_none());
+        d.show_alert(&["x"]);
+        right_click(&mut d, &mut s, 300, 600);
+        assert!(d.menu.open.is_none());
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub enum Command {
     Open(Tab),
     /// Enlarge or restore the front window.
     Zoom,
+    /// Hide the front window without closing it.
+    Minimise,
     /// Stack the windows.
     Cascade,
     /// Tile the windows.
@@ -92,6 +94,8 @@ pub struct MenuBar {
     /// The item the pointer is over in the open menu.
     pub hover: Option<usize>,
     width: i32,
+    height: i32,
+    anchor: (i32, i32),
 }
 
 impl MenuBar {
@@ -155,6 +159,7 @@ impl MenuBar {
                 Menu {
                     title: "Window",
                     items: vec![
+                        item("Minimise", "", Command::Minimise),
                         item("Zoom Window", "", Command::Zoom),
                         item("Cascade", "", Command::Cascade),
                         item("Tile", "", Command::Tile),
@@ -164,10 +169,17 @@ impl MenuBar {
                     title: "Help",
                     items: vec![item("MOULI Help", "", Command::Help)],
                 },
+                // The right-click menu: no title in the bar; its lines are set when it opens.
+                Menu {
+                    title: "",
+                    items: Vec::new(),
+                },
             ],
             open: None,
             hover: None,
             width,
+            height: 768,
+            anchor: (0, 0),
         }
     }
 
@@ -177,6 +189,7 @@ impl MenuBar {
             Command::Nothing => false,
             Command::CloseWindow
             | Command::Zoom
+            | Command::Minimise
             | Command::Cascade
             | Command::Tile
             | Command::Cut
@@ -192,6 +205,9 @@ impl MenuBar {
         self.menus
             .iter()
             .map(|m| {
+                if m.title.is_empty() {
+                    return Rect::new(x, 0, 0, 0);
+                }
                 let w = text_width(ui_medium(), m.title) + 28;
                 let r = Rect::new(x, 0, w, MENU_H - 1);
                 x += w;
@@ -224,8 +240,86 @@ impl MenuBar {
             .unwrap_or(120)
             .max(200);
         let h: i32 = menu.items.iter().map(Self::item_height).sum::<i32>() + 4;
+        if menu.title.is_empty() {
+            let (ax, ay) = self.anchor;
+            let x = ax.min((self.width - label_w - 4).max(0));
+            let y = ay.min((self.height - h).max(MENU_H));
+            return Rect::new(x, y, label_w + 4, h);
+        }
         let x = title.x.min((self.width - label_w - 4).max(0));
         Rect::new(x, MENU_H - 1, label_w + 4, h)
+    }
+
+    /// The screen is `width` by `height` pixels; any open menu is closed.
+    pub fn set_size(&mut self, width: i32, height: i32) {
+        self.height = height;
+        self.set_width(width);
+    }
+
+    /// Rebuilds the Window menu: the fixed commands, then one line per open window (minimised
+    /// ones say so) that brings it to the front.
+    pub fn set_windows(&mut self, windows: &[(Tab, bool)]) {
+        let Some(menu) = self.menus.iter_mut().find(|m| m.title == "Window") else {
+            return;
+        };
+        menu.items = vec![
+            item("Minimise", "", Command::Minimise),
+            item("Zoom Window", "", Command::Zoom),
+            item("Cascade", "", Command::Cascade),
+            item("Tile", "", Command::Tile),
+        ];
+        if !windows.is_empty() {
+            menu.items.push(SEP);
+        }
+        for &(tab, hidden) in windows {
+            menu.items.push(item(
+                tab.label(),
+                if hidden { "minimised" } else { "" },
+                Command::Open(tab),
+            ));
+        }
+    }
+
+    /// The right-click menu over a window: the Edit commands, then minimise, zoom and close.
+    pub fn open_window_popup(&mut self, x: i32, y: i32) {
+        self.open_popup(
+            x,
+            y,
+            vec![
+                item("Cut", "", Command::Cut),
+                item("Copy", "", Command::Copy),
+                item("Paste", "", Command::Paste),
+                SEP,
+                item("Minimise", "", Command::Minimise),
+                item("Zoom Window", "", Command::Zoom),
+                item("Close Window", "^W", Command::CloseWindow),
+            ],
+        );
+    }
+
+    /// The right-click menu over the bare desktop.
+    pub fn open_desktop_popup(&mut self, x: i32, y: i32) {
+        self.open_popup(
+            x,
+            y,
+            vec![
+                item("Apps...", "F13", Command::Open(Tab::Apps)),
+                SEP,
+                item("Cascade", "", Command::Cascade),
+                item("Tile", "", Command::Tile),
+            ],
+        );
+    }
+
+    /// Opens the right-click menu at (`x`, `y`) with `items`.
+    fn open_popup(&mut self, x: i32, y: i32, items: Vec<Item>) {
+        let Some(i) = self.menus.iter().position(|m| m.title.is_empty()) else {
+            return;
+        };
+        self.menus[i].items = items;
+        self.anchor = (x, y);
+        self.open = Some(i);
+        self.hover = None;
     }
 
     /// The area of each item of menu `i`.
@@ -261,6 +355,9 @@ impl MenuBar {
         let face = ui_medium();
         let y = (MENU_H - face.line_height) / 2;
         for (i, (m, r)) in self.menus.iter().zip(self.title_rects()).enumerate() {
+            if m.title.is_empty() {
+                continue;
+            }
             let open = self.open == Some(i);
             if open {
                 fill(c, r, hover());
@@ -359,6 +456,56 @@ mod tests {
         );
         assert_eq!(bar.item_at(rects[2].x + 4, rects[2].y + 4), Some(2));
         assert_eq!(bar.item_at(2000, 2000), None);
+    }
+
+    #[test]
+    fn the_window_menu_lists_open_windows_and_marks_minimised_ones() {
+        let mut bar = MenuBar::standard(1024);
+        let menu = |bar: &MenuBar| {
+            bar.menus
+                .iter()
+                .find(|m| m.title == "Window")
+                .unwrap()
+                .items
+                .clone()
+        };
+        assert_eq!(
+            menu(&bar).len(),
+            4,
+            "fixed commands before any window opens"
+        );
+        bar.set_windows(&[(Tab::Chat, false), (Tab::Storage, true)]);
+        let items = menu(&bar);
+        let last = items.last().unwrap();
+        assert_eq!((last.label, last.shortcut), ("Storage", "minimised"));
+        assert_eq!(last.command, Some(Command::Open(Tab::Storage)));
+        assert!(items.iter().any(|i| i.command == Some(Command::Minimise)));
+        bar.set_windows(&[]);
+        assert_eq!(
+            menu(&bar).len(),
+            4,
+            "no separator when there are no windows"
+        );
+    }
+
+    #[test]
+    fn the_right_click_menu_opens_at_the_pointer_and_stays_on_the_screen() {
+        let mut bar = MenuBar::standard(1024);
+        bar.set_size(1024, 768);
+        bar.open_window_popup(100, 200);
+        let i = bar.open.unwrap();
+        assert!(bar.menus[i].title.is_empty(), "it has no title in the bar");
+        let d = bar.dropdown_rect(i);
+        assert_eq!((d.x, d.y), (100, 200));
+        // Near the bottom-right corner it is pushed back onto the screen.
+        bar.open_desktop_popup(1020, 760);
+        let d = bar.dropdown_rect(bar.open.unwrap());
+        assert!(d.right() <= 1024 + 4 && d.bottom() <= 768, "{d:?}");
+        assert_eq!(bar.title_at(20, 5), Some(0), "bar titles still work");
+        assert!(
+            MenuBar::enabled(Command::Minimise, true)
+                && !MenuBar::enabled(Command::Minimise, false)
+        );
     }
 
     #[test]
