@@ -87,6 +87,15 @@ pub struct Output {
     pub artifacts: Vec<String>,
 }
 
+/// Who a call is made for. A shared application uses this to keep tenants apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller<'a> {
+    /// The tenant of the session the call comes from.
+    pub tenant: &'a str,
+    /// The person the call is for (the requester, also when an approver released it).
+    pub user: &'a str,
+}
+
 /// An application exposed through the interface.
 pub trait Application {
     /// Short name; every capability must start with `name.`.
@@ -98,6 +107,15 @@ pub trait Application {
     /// # Errors
     /// Return [`Error::Handler`] when the work fails.
     fn invoke(&mut self, call: &Call) -> Result<Output>;
+    /// Run one capability for a known caller. The workspace always calls this one. The default
+    /// ignores the caller and runs [`Application::invoke`]; an application that holds per-tenant
+    /// data overrides it.
+    ///
+    /// # Errors
+    /// As [`Application::invoke`].
+    fn invoke_as(&mut self, _who: &Caller<'_>, call: &Call) -> Result<Output> {
+        self.invoke(call)
+    }
 }
 
 /// Registry of applications and their capabilities.
@@ -176,6 +194,18 @@ impl Registry {
     /// [`Error::NotFound`], [`Error::Invalid`] for a missing required argument, or whatever the
     /// application returns.
     pub fn dispatch(&mut self, call: &Call) -> Result<Output> {
+        self.dispatch_inner(None, call)
+    }
+
+    /// Like [`Registry::dispatch`], for a known caller.
+    ///
+    /// # Errors
+    /// As [`Registry::dispatch`].
+    pub fn dispatch_as(&mut self, who: &Caller<'_>, call: &Call) -> Result<Output> {
+        self.dispatch_inner(Some(who), call)
+    }
+
+    fn dispatch_inner(&mut self, who: Option<&Caller<'_>>, call: &Call) -> Result<Output> {
         let (spec, idx) = self
             .specs
             .get(&call.capability)
@@ -187,7 +217,10 @@ impl Registry {
             )));
         }
         let idx = *idx;
-        self.apps[idx].invoke(call)
+        match who {
+            Some(w) => self.apps[idx].invoke_as(w, call),
+            None => self.apps[idx].invoke(call),
+        }
     }
 }
 
