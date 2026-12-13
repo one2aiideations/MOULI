@@ -427,6 +427,8 @@ impl Desktop {
             Key::F(13) => Some(Command::Open(Tab::Apps)),
             Key::F(14) => Some(Command::Open(Tab::Calculator)),
             Key::F(15) => Some(Command::Open(Tab::Timer)),
+            Key::F(16) => Some(Command::Open(Tab::Notes)),
+            Key::F(17) => Some(Command::Open(Tab::Todo)),
             Key::F(n @ 1..=12) => Tab::ALL
                 .get(usize::from(n) - 1)
                 .filter(|t| !MOVED_OUT.contains(t))

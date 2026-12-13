@@ -1598,6 +1598,7 @@ where
     apply_theme(&view);
     let mut idle_min = load_idle(settings.as_ref());
     let mut idle = IdleBlank::new(idle_min, Instant::now());
+    load_lists(&mut device.shell, settings.as_ref());
     let mut wanted_scale = view.scale;
     let scale = usable_scale(view.scale, w, h);
     view.scale = scale;
@@ -2175,9 +2176,38 @@ where
             device.user(),
             idle_min,
         ));
+        save_lists(&mut device.shell, settings.as_ref());
         if !idle.blanked {
             display.present(&shape(desktop.render(&device.shell), view))?;
         }
+    }
+}
+
+/// Loads the notes and the to-do list from the data disk, and tells their screens whether a disk
+/// is there to keep them.
+fn load_lists(shell: &mut Shell, store: Option<&crate::persist::Store>) {
+    let Some(store) = store else { return };
+    shell.notes.kept = true;
+    shell.todo.kept = true;
+    if let Some(text) = store.read_text("notes") {
+        shell.notes.load(&text);
+    }
+    if let Some(text) = store.read_text("todo") {
+        shell.todo.load(&text);
+    }
+}
+
+/// Keeps the notes and the to-do list on the data disk after they change. A failure is shown on
+/// the screen that could not be saved; without a disk nothing is written.
+fn save_lists(shell: &mut Shell, store: Option<&crate::persist::Store>) {
+    let notes = shell.notes.take_dirty();
+    let todo = shell.todo.take_dirty();
+    let Some(store) = store else { return };
+    if notes && store.write_text("notes", &shell.notes.to_text()).is_err() {
+        shell.notes.message = "Could not save the notes to the data disk.".into();
+    }
+    if todo && store.write_text("todo", &shell.todo.to_text()).is_err() {
+        shell.todo.message = "Could not save the list to the data disk.".into();
     }
 }
 
@@ -2271,6 +2301,54 @@ fn on_reply(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_notes_and_the_list_are_kept_on_the_disk_and_come_back_after_a_restart() {
+        use mouli_screen::key::Key;
+        use mouli_screen::screen::Screen;
+        let dir = std::env::temp_dir().join(format!("moulid-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::persist::Store::open(&dir).unwrap();
+        let mut shell = Shell::new();
+        load_lists(&mut shell, Some(&store));
+        assert!(shell.notes.kept && shell.todo.kept);
+        for c in "buy milk".chars() {
+            shell.todo.on_key(Key::Char(c));
+        }
+        shell.todo.on_key(Key::Enter);
+        shell.notes.on_key(Key::Char('n'));
+        for c in "Plan".chars() {
+            shell.notes.on_key(Key::Char(c));
+        }
+        shell.notes.on_key(Key::Enter);
+        shell.notes.on_key(Key::Char('x'));
+        shell.notes.on_key(Key::Esc);
+        save_lists(&mut shell, Some(&store));
+        assert_eq!(store.read_text("todo").as_deref(), Some("[ ] buy milk\n"));
+        assert_eq!(store.read_text("notes").as_deref(), Some("Plan\\nx\n"));
+        // Nothing changed, so nothing is written again.
+        std::fs::remove_file(dir.join("todo")).unwrap();
+        save_lists(&mut shell, Some(&store));
+        assert!(!dir.join("todo").exists());
+        // A restart: a fresh shell reads them back.
+        let mut again = Shell::new();
+        load_lists(&mut again, Some(&store));
+        assert_eq!(again.notes.notes, vec!["Plan\nx"]);
+        // Without a disk the lists work, say so, and nothing is written.
+        let mut bare = Shell::new();
+        load_lists(&mut bare, None);
+        assert!(!bare.todo.kept && !bare.notes.kept);
+        bare.todo.on_key(Key::Char('a'));
+        bare.todo.on_key(Key::Enter);
+        save_lists(&mut bare, None);
+        assert_eq!(bare.todo.items.len(), 1);
+        // A disk that cannot be written to is reported on the screen.
+        std::fs::remove_dir_all(&dir).unwrap();
+        shell.todo.on_key(Key::Char('b'));
+        shell.todo.on_key(Key::Enter);
+        save_lists(&mut shell, Some(&store));
+        assert!(shell.todo.message.contains("Could not save"));
+    }
+
     use super::*;
     use std::io::Cursor;
 

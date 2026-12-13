@@ -242,7 +242,9 @@ fn draw_icons(c: &mut Canvas, d: &Desktop) {
             | Some(Tab::Wifi)
             | Some(Tab::Apps)
             | Some(Tab::Calculator)
-            | Some(Tab::Timer) => &CODE,
+            | Some(Tab::Timer)
+            | Some(Tab::Notes)
+            | Some(Tab::Todo) => &CODE,
         };
         let selected = d.selected_icon == Some(i);
         let ix = r.x + (r.w - 32) / 2;

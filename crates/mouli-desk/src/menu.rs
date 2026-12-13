@@ -118,6 +118,8 @@ impl MenuBar {
                         item("Apps...", "F13", Command::Open(Tab::Apps)),
                         item("Calculator", "F14", Command::Open(Tab::Calculator)),
                         item("Timer", "F15", Command::Open(Tab::Timer)),
+                        item("Notes", "F16", Command::Open(Tab::Notes)),
+                        item("To-do", "F17", Command::Open(Tab::Todo)),
                         item("Switch User", "", Command::SwitchUser),
                     ],
                 },
