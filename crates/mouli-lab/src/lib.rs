@@ -18,5 +18,7 @@ pub mod experiments;
 pub mod linalg;
 pub mod report;
 pub mod rng;
+pub mod robustness;
 pub mod stats;
 pub mod temporal;
+pub mod theory;
