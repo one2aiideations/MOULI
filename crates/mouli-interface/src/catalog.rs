@@ -386,10 +386,11 @@ const BUILTIN: &[Entry] = &[
         "timer",
         "Timer",
         "utility",
-        "Stopwatch and countdown",
+        "Stopwatch with laps, and a countdown",
         &["start a timer for ten minutes", "stopwatch"],
-        Status::Planned,
-    ),
+        Status::Untested,
+    )
+    .opens("timer"),
 ];
 
 /// The list of applications and tools.

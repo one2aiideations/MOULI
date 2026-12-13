@@ -234,7 +234,8 @@ impl Desktop {
         (d, rects)
     }
 
-    fn show_alert(&mut self, lines: &[&str]) {
+    /// Shows a dialog with `lines` and one OK button.
+    pub fn show_alert(&mut self, lines: &[&str]) {
         self.alert = Some(Alert {
             lines: lines.iter().map(|s| (*s).to_string()).collect(),
             buttons: vec![AlertButton {
@@ -425,6 +426,7 @@ impl Desktop {
             Key::Ctrl('e') => Some(Command::Open(Tab::Wifi)),
             Key::F(13) => Some(Command::Open(Tab::Apps)),
             Key::F(14) => Some(Command::Open(Tab::Calculator)),
+            Key::F(15) => Some(Command::Open(Tab::Timer)),
             Key::F(n @ 1..=12) => Tab::ALL
                 .get(usize::from(n) - 1)
                 .filter(|t| !MOVED_OUT.contains(t))

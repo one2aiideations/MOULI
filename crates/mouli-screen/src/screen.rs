@@ -180,11 +180,13 @@ pub enum Tab {
     Apps,
     /// Sums.
     Calculator,
+    /// Stopwatch and countdown.
+    Timer,
 }
 
 impl Tab {
     /// All tabs in display order.
-    pub const ALL: [Tab; 17] = [
+    pub const ALL: [Tab; 18] = [
         Tab::Chat,
         Tab::Models,
         Tab::Approvals,
@@ -202,6 +204,7 @@ impl Tab {
         Tab::Wifi,
         Tab::Apps,
         Tab::Calculator,
+        Tab::Timer,
     ];
 
     /// The name shown in the tab bar.
@@ -224,6 +227,7 @@ impl Tab {
             Tab::Wifi => "Wi-Fi",
             Tab::Apps => "Apps",
             Tab::Calculator => "Calculator",
+            Tab::Timer => "Timer",
         }
     }
 
@@ -235,6 +239,7 @@ impl Tab {
             Tab::Wifi => Key::Ctrl('e'),
             Tab::Apps => Key::F(13),
             Tab::Calculator => Key::F(14),
+            Tab::Timer => Key::F(15),
             t => Key::F(t as u8 + 1),
         }
     }
@@ -247,6 +252,7 @@ impl Tab {
             Tab::Wifi => "^E".into(),
             Tab::Apps => "F13".into(),
             Tab::Calculator => "F14".into(),
+            Tab::Timer => "F15".into(),
             t => format!("F{}", t as u8 + 1),
         }
     }
@@ -342,7 +348,7 @@ mod tests {
         assert_eq!(Tab::Chat.key(), Key::F(1));
         assert_eq!(Tab::Review.key(), Key::F(6));
         assert_eq!(Tab::Studio.key(), Key::F(8));
-        assert_eq!(Tab::ALL.len(), 17);
+        assert_eq!(Tab::ALL.len(), 18);
         assert_eq!(Tab::Apps.key(), Key::F(13));
         assert_eq!(Tab::Wifi.key(), Key::Ctrl('e'));
         assert_eq!(Tab::Settings.key(), Key::Ctrl('o'));
@@ -373,7 +379,8 @@ mod tests {
                 "Settings",
                 "Wi-Fi",
                 "Apps",
-                "Calculator"
+                "Calculator",
+                "Timer"
             ]
         );
     }

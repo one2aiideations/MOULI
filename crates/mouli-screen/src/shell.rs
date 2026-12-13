@@ -6,7 +6,7 @@ use crate::screen::{Action, Screen, Tab};
 use crate::screens::{
     Approvals, AppsScreen, Audit, BrowserScreen, CalculatorScreen, Chat, EditorScreen, ModelPicker,
     PlayerScreen, PreviewScreen, Review, SecurityScreen, SettingsScreen, SheetScreen,
-    StorageScreen, StudioScreen, WifiScreen,
+    StorageScreen, StudioScreen, TimerScreen, WifiScreen,
 };
 
 /// The whole interface.
@@ -46,6 +46,8 @@ pub struct Shell {
     pub apps: AppsScreen,
     /// Sums.
     pub calculator: CalculatorScreen,
+    /// Stopwatch and countdown.
+    pub timer: TimerScreen,
     /// What Copy and Cut last took, for Paste. Kept in memory only, never written to disk.
     pub clipboard: String,
     /// Which screen is showing.
@@ -74,6 +76,7 @@ impl Default for Shell {
             wifi: WifiScreen::default(),
             apps: AppsScreen::default(),
             calculator: CalculatorScreen::default(),
+            timer: TimerScreen::default(),
             clipboard: String::new(),
             active: Tab::Models,
             status: String::new(),
@@ -107,6 +110,7 @@ impl Shell {
             Tab::Wifi => &self.wifi,
             Tab::Apps => &self.apps,
             Tab::Calculator => &self.calculator,
+            Tab::Timer => &self.timer,
         }
     }
 
@@ -130,6 +134,7 @@ impl Shell {
             Tab::Wifi => &mut self.wifi,
             Tab::Apps => &mut self.apps,
             Tab::Calculator => &mut self.calculator,
+            Tab::Timer => &mut self.timer,
         }
     }
 
@@ -249,7 +254,7 @@ mod tests {
     fn the_header_lists_every_screen_and_the_footer_shows_hints() {
         let mut s = Shell::new();
         s.status = "wlan0 connected".into();
-        let t = drawn(&s, 280, 20);
+        let t = drawn(&s, 300, 20);
         let header = t.lines().next().unwrap();
         for tab in Tab::ALL {
             assert!(header.contains(tab.label()), "{header}");
@@ -261,7 +266,7 @@ mod tests {
         let footer = t.lines().nth(19).unwrap();
         assert!(footer.contains("Enter load"), "{footer}");
         s.on_key(Key::F(1));
-        assert!(drawn(&s, 280, 20)
+        assert!(drawn(&s, 300, 20)
             .lines()
             .nth(19)
             .unwrap()
@@ -302,7 +307,7 @@ mod tests {
             !narrow.lines().next().unwrap().contains(".."),
             "no stray dots"
         );
-        assert!(drawn(&s, 280, 20)
+        assert!(drawn(&s, 300, 20)
             .lines()
             .next()
             .unwrap()

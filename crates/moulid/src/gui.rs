@@ -1704,14 +1704,21 @@ where
     display.present(&shape(desktop.render(&device.shell), view))?;
     loop {
         let mut batch = Vec::new();
-        if device.shell.preview.wants_ticks() || device.shell.browser.view.wants_ticks() {
+        if device.shell.preview.wants_ticks()
+            || device.shell.browser.view.wants_ticks()
+            || device.shell.timer.wants_ticks()
+        {
             // A page with timers: wake up often enough to run them.
             match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(first) => batch.push(first),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let a = device.shell.preview.tick();
                     let b = device.shell.browser.view.tick();
-                    if (a || b) && !idle.blanked {
+                    let c = device.shell.timer.tick(now_ms());
+                    if device.shell.timer.take_alarm() {
+                        desktop.show_alert(&["Time is up."]);
+                    }
+                    if (a || b || c) && !idle.blanked {
                         display.present(&shape(desktop.render(&device.shell), view))?;
                     }
                     continue;
@@ -1759,6 +1766,12 @@ where
             if batch.len() >= 256 {
                 break;
             }
+        }
+        // The timer's clock moves on before any key is handled, and a finished countdown is
+        // announced even while input keeps the loop from timing out.
+        device.shell.timer.tick(now_ms());
+        if device.shell.timer.take_alarm() {
+            desktop.show_alert(&["Time is up."]);
         }
         for ev in batch {
             if matches!(ev, Ev::Key(_) | Ev::Mouse(_)) && idle.input(Instant::now()) {
