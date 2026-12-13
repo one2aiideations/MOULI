@@ -212,6 +212,16 @@ impl Screen for AppsScreen {
     fn hints(&self) -> String {
         "type to search  Up/Down choose  Enter open  Esc clear".into()
     }
+
+    fn paste_text(&mut self, text: &str) {
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if self.query.chars().count() >= 40 {
+                break;
+            }
+            self.query.push(c);
+        }
+        self.cursor = Cursor::default();
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +275,15 @@ mod tests {
         assert!(s.matching().is_empty() && s.selected().is_none());
         s.on_key(Key::Esc);
         assert_eq!(s.matching().len(), 3);
+    }
+
+    #[test]
+    fn paste_fills_the_search_line_on_one_line_up_to_its_limit() {
+        let mut s = screen();
+        s.paste_text("spread\nsheet");
+        assert_eq!(s.query, "spreadsheet");
+        s.paste_text(&"x".repeat(100));
+        assert_eq!(s.query.chars().count(), 40);
     }
 
     #[test]

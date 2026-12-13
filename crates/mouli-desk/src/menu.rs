@@ -40,6 +40,12 @@ pub enum Command {
     Tile,
     /// Show the key help.
     Help,
+    /// Take the selection out of the front window and keep it.
+    Cut,
+    /// Keep a copy of the selection of the front window.
+    Copy,
+    /// Put what was kept into the front window.
+    Paste,
 }
 
 /// One line of a menu.
@@ -122,9 +128,9 @@ impl MenuBar {
                 Menu {
                     title: "Edit",
                     items: vec![
-                        item("Cut", "", Command::Nothing),
-                        item("Copy", "", Command::Nothing),
-                        item("Paste", "", Command::Nothing),
+                        item("Cut", "", Command::Cut),
+                        item("Copy", "", Command::Copy),
+                        item("Paste", "", Command::Paste),
                     ],
                 },
                 Menu {
@@ -165,12 +171,17 @@ impl MenuBar {
         }
     }
 
-    /// Whether `cmd` can be chosen now. Closing and zooming need a window; the Edit items are not
-    /// connected to anything yet.
+    /// Whether `cmd` can be chosen now. Closing, zooming and the Edit items need a window.
     pub fn enabled(cmd: Command, has_window: bool) -> bool {
         match cmd {
             Command::Nothing => false,
-            Command::CloseWindow | Command::Zoom | Command::Cascade | Command::Tile => has_window,
+            Command::CloseWindow
+            | Command::Zoom
+            | Command::Cascade
+            | Command::Tile
+            | Command::Cut
+            | Command::Copy
+            | Command::Paste => has_window,
             _ => true,
         }
     }

@@ -90,6 +90,9 @@ pub struct Desktop {
     last_icon_click: Option<(usize, u64)>,
 }
 
+/// The most the clipboard holds, in bytes.
+pub const CLIPBOARD_MAX: usize = 256 * 1024;
+
 /// Applications taken out of this version of the desktop (their code is kept for later versions):
 /// no icon, no menu entry and no function key.
 pub const MOVED_OUT: [Tab; 3] = [Tab::Sheet, Tab::Studio, Tab::Player];
@@ -304,6 +307,35 @@ impl Desktop {
                     "",
                     concat!("Desktop version ", env!("CARGO_PKG_VERSION")),
                 ]);
+                Action::None
+            }
+            Command::Copy | Command::Cut | Command::Paste => {
+                let Some(tab) = self.wm.top().map(|w| w.tab) else {
+                    return Action::None;
+                };
+                match cmd {
+                    Command::Copy | Command::Cut => {
+                        let screen = shell.screen_mut(tab);
+                        let taken = if cmd == Command::Cut {
+                            screen.cut_text()
+                        } else {
+                            screen.copy_text()
+                        };
+                        if let Some(text) = taken {
+                            if text.len() <= CLIPBOARD_MAX {
+                                shell.clipboard = text;
+                            } else {
+                                self.show_alert(&["That is too much to copy."]);
+                            }
+                        }
+                    }
+                    _ => {
+                        let text = shell.clipboard.clone();
+                        if !text.is_empty() {
+                            shell.screen_mut(tab).paste_text(&text);
+                        }
+                    }
+                }
                 Action::None
             }
             Command::Help => {
@@ -1266,6 +1298,35 @@ mod tests {
         assert_eq!(s.apps.query, "c");
         let c = d.render(&s);
         assert!(c.width > 0);
+    }
+
+    #[test]
+    fn the_edit_menu_copies_cuts_and_pastes_in_the_front_window() {
+        let mut d = Desktop::new(1024, 768);
+        let mut s = Shell::new();
+        // Nothing open: the Edit items are greyed out and doing them changes nothing.
+        assert!(!crate::menu::MenuBar::enabled(Command::Copy, false));
+        assert_eq!(d.execute(&mut s, Command::Paste), Action::None);
+
+        d.open(&mut s, Tab::Chat);
+        s.chat.set_input("hello world");
+        d.execute(&mut s, Command::Copy);
+        assert_eq!(s.clipboard, "hello world");
+        assert_eq!(s.chat.input(), "hello world", "copy leaves the text");
+        d.execute(&mut s, Command::Cut);
+        assert_eq!(s.chat.input(), "");
+        d.execute(&mut s, Command::Paste);
+        d.execute(&mut s, Command::Paste);
+        assert_eq!(s.chat.input(), "hello worldhello world");
+
+        // A hidden entry is never copied or cut, and pasting into it still works.
+        s.clipboard = "kept".into();
+        s.chat.begin_secret("token", "Passphrase");
+        mouli_screen::screen::Screen::paste_text(&mut s.chat, "pass");
+        d.execute(&mut s, Command::Copy);
+        d.execute(&mut s, Command::Cut);
+        assert_eq!(s.clipboard, "kept");
+        assert!(s.chat.is_secret() && s.clipboard == "kept");
     }
 
     #[test]

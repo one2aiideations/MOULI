@@ -44,6 +44,8 @@ pub struct Shell {
     pub wifi: WifiScreen,
     /// Everything MOULI has.
     pub apps: AppsScreen,
+    /// What Copy and Cut last took, for Paste. Kept in memory only, never written to disk.
+    pub clipboard: String,
     /// Which screen is showing.
     pub active: Tab,
     /// Text on the right of the header (for example the clock or the network name).
@@ -69,6 +71,7 @@ impl Default for Shell {
             settings: SettingsScreen::default(),
             wifi: WifiScreen::default(),
             apps: AppsScreen::default(),
+            clipboard: String::new(),
             active: Tab::Models,
             status: String::new(),
         }

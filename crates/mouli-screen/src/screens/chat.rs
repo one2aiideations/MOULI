@@ -368,6 +368,40 @@ impl Screen for Chat {
         }
         "Enter send  Up/PgUp scroll  Ctrl-L new chat  F2 models".into()
     }
+
+    fn copy_text(&self) -> Option<String> {
+        if self.secret.is_some() {
+            return None;
+        }
+        if !self.input.is_empty() {
+            return Some(self.input.iter().collect());
+        }
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .map(|m| m.text.clone())
+    }
+
+    fn cut_text(&mut self) -> Option<String> {
+        if self.secret.is_some() || self.input.is_empty() {
+            return None;
+        }
+        let text: String = self.input.drain(..).collect();
+        self.cursor = 0;
+        Some(text)
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let c = if c.is_control() { ' ' } else { c };
+            if self.input.len() >= MAX_INPUT {
+                break;
+            }
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
 }
 
 /// For an input of `len` characters with the cursor at `cursor`, shown in `width` cells:
@@ -734,5 +768,37 @@ mod tests {
         assert_eq!(window(10, 10, 10), (1, 9));
         assert_eq!(window(100, 100, 10), (91, 9));
         assert_eq!(window(5, 100, 0), (0, 0));
+    }
+
+    #[test]
+    fn copy_takes_the_draft_or_else_the_last_answer_and_never_a_passphrase() {
+        let mut c = Chat::default();
+        assert_eq!(c.copy_text(), None);
+        c.messages.push(Message {
+            role: Role::Assistant,
+            text: "the answer".into(),
+        });
+        c.messages.push(Message {
+            role: Role::Notice,
+            text: "a notice".into(),
+        });
+        assert_eq!(c.copy_text().as_deref(), Some("the answer"));
+        c.set_input("draft");
+        assert_eq!(c.copy_text().as_deref(), Some("draft"));
+        assert_eq!(c.cut_text().as_deref(), Some("draft"));
+        assert_eq!(c.input(), "");
+        assert_eq!(c.cut_text(), None);
+        c.paste_text("a\nb");
+        assert_eq!(c.input(), "a b", "line breaks become spaces");
+        c.begin_secret("token", "Passphrase");
+        assert_eq!(c.copy_text(), None);
+        assert_eq!(c.cut_text(), None);
+    }
+
+    #[test]
+    fn paste_stops_at_the_input_limit() {
+        let mut c = Chat::default();
+        c.paste_text(&"x".repeat(MAX_INPUT + 50));
+        assert_eq!(c.input().chars().count(), MAX_INPUT);
     }
 }
