@@ -1,0 +1,19 @@
+# HTTPS in front of mouli-serve. Caddy gets and renews the certificate by itself.
+# Replace the name with your own domain (its DNS must point at this server).
+# Not validated with `caddy validate` yet: check it on your server before relying on it.
+api.example.com {
+	request_body {
+		max_size 2MB
+	}
+	# Only the paths the server has; everything else is answered here.
+	@known path /health /v1/*
+	handle @known {
+		# Streaming answers (server-sent events) must not be held back.
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

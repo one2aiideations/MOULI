@@ -1,0 +1,46 @@
+# /etc/systemd/system/mouli-serve.service
+#
+# MOULI Server on a plain Linux VPS. It listens on loopback only; put Caddy or nginx in
+# front for HTTPS (see Caddyfile.example). Models, keys and files:
+#   /var/lib/mouli-serve/models/*.gguf   the models (read only to the service)
+#   /etc/mouli-serve/keys                the key file (see README.md)
+#   /var/lib/mouli-serve/files/<tenant>  per-tenant files (created by the service)
+[Unit]
+Description=MOULI Server (model API and agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mouli-serve
+Group=mouli-serve
+StateDirectory=mouli-serve
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/mouli-serve serve \
+  --models /var/lib/mouli-serve/models \
+  --keys /etc/mouli-serve/keys \
+  --bind 127.0.0.1:8080 \
+  --agent --files /var/lib/mouli-serve/files
+Restart=on-failure
+RestartSec=3
+
+# Contain it: it needs to read models and keys, write its own files, and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/mouli-serve/files
+ReadOnlyPaths=/var/lib/mouli-serve/models /etc/mouli-serve
+
+[Install]
+WantedBy=multi-user.target
