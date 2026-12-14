@@ -72,6 +72,16 @@ fn serve(args: &[String]) -> Result<(), String> {
     if let Some(p) = flag(args, "--per-minute") {
         cfg.per_minute = p.parse().map_err(|_| "--per-minute must be a number")?;
     }
+    if let Some(v) = flag(args, "--queue-wait") {
+        let secs: u64 = v.parse().map_err(|_| "--queue-wait must be seconds")?;
+        cfg.queue.wait = std::time::Duration::from_secs(secs);
+    }
+    if let Some(v) = flag(args, "--queue-per-key") {
+        cfg.queue.per_key = v.parse().map_err(|_| "--queue-per-key must be a number")?;
+    }
+    if let Some(v) = flag(args, "--queue-total") {
+        cfg.queue.total = v.parse().map_err(|_| "--queue-total must be a number")?;
+    }
     let keys = KeyStore::parse(
         &std::fs::read_to_string(&keys_path).map_err(|e| format!("{keys_path}: {e}"))?,
     )?;

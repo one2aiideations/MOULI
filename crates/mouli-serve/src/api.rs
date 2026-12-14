@@ -7,7 +7,9 @@
 
 use crate::agent::{Agent, AgentConfig};
 use crate::auth::{bearer, KeyStore};
+use crate::gate::{Gate, Refused};
 use crate::http::{self, ReadError};
+use crate::metrics::Metrics;
 use mouli_systems::gateway::json::{self, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -85,6 +87,8 @@ pub struct Config {
     pub max_messages: usize,
     /// Largest total message text, in bytes.
     pub max_chars: usize,
+    /// How long and how many requests may wait for the model.
+    pub queue: crate::gate::Limits,
 }
 
 impl Default for Config {
@@ -95,6 +99,7 @@ impl Default for Config {
             default_max_tokens: 256,
             max_messages: 64,
             max_chars: 256 * 1024,
+            queue: crate::gate::Limits::default(),
         }
     }
 }
@@ -104,6 +109,8 @@ pub struct Server<B: Backend> {
     keys: KeyStore,
     cfg: Config,
     backend: Arc<Mutex<B>>,
+    gate: Arc<Gate>,
+    metrics: Arc<Metrics>,
     agent: Option<Agent>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
@@ -214,6 +221,8 @@ impl<B: Backend> Server<B> {
     pub fn new(keys: KeyStore, cfg: Config, backend: B) -> Self {
         Server {
             keys,
+            gate: Arc::new(Gate::new(cfg.queue)),
+            metrics: Arc::new(Metrics::default()),
             cfg,
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
@@ -233,7 +242,12 @@ impl<B: Backend> Server<B> {
         B: 'static,
     {
         let models = self.backend.lock().map(|b| b.models()).unwrap_or_default();
-        self.agent = Some(Agent::start(Arc::clone(&self.backend), &models, cfg)?);
+        self.agent = Some(Agent::start(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.gate),
+            &models,
+            cfg,
+        )?);
         Ok(())
     }
 
@@ -294,13 +308,18 @@ impl<B: Backend> Server<B> {
             return http::write_response(w, 200, json_type, br#"{"status":"ok"}"#, &[]);
         }
         let agent_path = req.path.starts_with("/v1/agent/");
-        let known =
-            agent_path || matches!(req.path.as_str(), "/v1/models" | "/v1/chat/completions");
+        let known = agent_path
+            || matches!(
+                req.path.as_str(),
+                "/v1/models" | "/v1/chat/completions" | "/metrics"
+            );
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
         }
+        Metrics::add(&self.metrics.requests, 1);
         let Some(entry) = bearer(req.header("authorization")).and_then(|t| self.keys.lookup(t))
         else {
+            Metrics::add(&self.metrics.unauthorized, 1);
             return reply(
                 w,
                 401,
@@ -311,6 +330,7 @@ impl<B: Backend> Server<B> {
         };
         let key = entry.name.as_str();
         if !self.allow(key, now) {
+            Metrics::add(&self.metrics.rate_limited, 1);
             return reply(
                 w,
                 429,
@@ -359,13 +379,47 @@ impl<B: Backend> Server<B> {
                 ]);
                 http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
             }
-            ("POST", "/v1/chat/completions") => self.chat(w, req, now),
+            ("GET", "/metrics") => {
+                let models = self.backend.lock().map_or(0, |b| b.models().len());
+                let text = self.metrics.render(self.gate.waiting(), models);
+                http::write_response(
+                    w,
+                    200,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    text.as_bytes(),
+                    &[],
+                )
+            }
+            (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
+            ("POST", "/v1/chat/completions") => self.chat(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             _ => reply(w, 405, "invalid_request", "use POST", &[("Allow", "POST")]),
         }
     }
 
-    fn chat<S: Write>(&self, w: &mut S, req: &http::Request, now: u64) -> std::io::Result<()> {
+    /// Counts a finished generation.
+    fn record(&self, result: &Result<Finish, String>, started: std::time::Instant) {
+        Metrics::add(
+            &self.metrics.generation_ms,
+            started.elapsed().as_millis() as u64,
+        );
+        match result {
+            Ok(f) => {
+                Metrics::add(&self.metrics.chats_ok, 1);
+                Metrics::add(&self.metrics.prompt_tokens, f.prompt_tokens as u64);
+                Metrics::add(&self.metrics.completion_tokens, f.completion_tokens as u64);
+            }
+            Err(_) => Metrics::add(&self.metrics.chats_failed, 1),
+        }
+    }
+
+    fn chat<S: Write>(
+        &self,
+        w: &mut S,
+        req: &http::Request,
+        now: u64,
+        key: &str,
+    ) -> std::io::Result<()> {
         let json_type = "application/json";
         let chat = match parse_chat(&req.body, &self.cfg) {
             Ok(c) => c,
@@ -379,6 +433,26 @@ impl<B: Backend> Server<B> {
                 )
             }
         };
+        // Wait for a turn: keys are served in turn, and a long wait is refused.
+        let turn = match self.gate.enter(key) {
+            Ok(t) => t,
+            Err(why) => {
+                Metrics::add(&self.metrics.busy, 1);
+                let msg = match why {
+                    Refused::Full => "too many requests are waiting; try again shortly",
+                    Refused::Timeout => "the model stayed busy; try again shortly",
+                };
+                return http::write_response(
+                    w,
+                    503,
+                    json_type,
+                    &err_body("server_busy", msg),
+                    &[("Retry-After", "5")],
+                );
+            }
+        };
+        Metrics::add(&self.metrics.queue_wait_ms, turn.waited.as_millis() as u64);
+        let started = std::time::Instant::now();
         let Ok(mut backend) = self.backend.lock() else {
             return http::write_response(
                 w,
@@ -448,6 +522,7 @@ impl<B: Backend> Server<B> {
                 gone |= !ok;
                 ok
             });
+            self.record(&result, started);
             if gone {
                 return Ok(());
             }
@@ -467,6 +542,7 @@ impl<B: Backend> Server<B> {
             text.push_str(piece);
             true
         });
+        self.record(&result, started);
         match result {
             Ok(f) => {
                 let body = json::obj(vec![
@@ -646,6 +722,53 @@ mod tests {
         };
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].str("id"), Some("tiny"));
+    }
+
+    #[test]
+    fn metrics_need_a_key_and_count_what_happened() {
+        let s = server(60);
+        assert_eq!(call(&s, "GET", "/metrics", None, "", 0).0, 401);
+        assert_eq!(call(&s, "POST", "/metrics", Some("sk-a"), "", 0).0, 405);
+        assert_eq!(
+            call(&s, "POST", "/v1/chat/completions", Some("sk-a"), CHAT, 0).0,
+            200
+        );
+        let (st, t) = call(&s, "GET", "/metrics", Some("sk-a"), "", 0);
+        assert_eq!(st, 200);
+        assert!(t.contains("text/plain"), "{t}");
+        assert!(t.contains("mouli_chats_ok_total 1\n"), "{t}");
+        assert!(t.contains("mouli_unauthorized_total 1\n"), "{t}");
+        assert!(t.contains("mouli_models 2\n"), "{t}");
+    }
+
+    #[test]
+    fn a_busy_model_gives_a_503_with_retry_after_and_is_counted() {
+        let keys = KeyStore::parse(&format!("{}\n", key_line("alice", "sk-a"))).unwrap();
+        let s = Server::new(
+            keys,
+            Config {
+                queue: crate::gate::Limits {
+                    wait: std::time::Duration::from_millis(40),
+                    per_key: 1,
+                    total: 2,
+                },
+                ..Config::default()
+            },
+            Echo,
+        );
+        let held = s.gate.enter("someone else").unwrap();
+        let (st, t) = call(&s, "POST", "/v1/chat/completions", Some("sk-a"), CHAT, 0);
+        assert_eq!(st, 503);
+        assert!(t.contains("Retry-After: 5"), "{t}");
+        assert!(t.contains("server_busy"), "{t}");
+        drop(held);
+        assert_eq!(
+            call(&s, "POST", "/v1/chat/completions", Some("sk-a"), CHAT, 0).0,
+            200,
+            "the next request gets its turn"
+        );
+        let (_, m) = call(&s, "GET", "/metrics", Some("sk-a"), "", 0);
+        assert!(m.contains("mouli_busy_total 1\n"), "{m}");
     }
 
     #[test]

@@ -74,6 +74,16 @@ curl -X DELETE -H "Authorization: Bearer $KEY" https://api.example.com/v1/agent/
 Ten jobs per person. A job pauses itself after five failures in a row. Jobs wait behind people's
 requests, and a job holds the model while it runs. With `--state`, jobs survive a restart.
 
+## Queue and metrics
+
+One model answers one request at a time. Waiting requests are served key by key in turn, so a
+busy key cannot starve another. A request that cannot get a turn within `--queue-wait` seconds
+(default 60), or that finds `--queue-per-key` (8) or `--queue-total` (64) already waiting, gets
+`503` with `Retry-After: 5`.
+
+`GET /metrics` (needs a key; Prometheus can send it as a bearer token) returns request,
+refusal, token and timing counters and the number of requests waiting.
+
 ## What to know
 
 - The engine has not yet been run on a real model in CI. Test with your own model before relying
