@@ -60,10 +60,9 @@ runs `moulid`'s own console.
 
 ## Product specifications (no code yet)
 
-`mouli-architecture`, `mouli-chemistry`, `mouli-cloud`, `mouli-commerce`, `mouli-compliance`, `mouli-connect`,
-`mouli-drug`, `mouli-edu`, `mouli-finance`, `mouli-health`, `mouli-insure`, `mouli-intelligence`,
-`mouli-legal`, `mouli-logistics`, `mouli-master-prompts`, `mouli-materials`, `mouli-quantum`, `mouli-solver` and
-`mouli-work` are specification folders only.
+`specs/` holds 19 specification folders (architecture, chemistry, cloud, commerce, compliance, connect, drug,
+edu, finance, health, insure, intelligence, legal, logistics, master-prompts, materials, quantum, solver, work).
+They are plans, not crates, and are not built.
 
 ## Build and test
 
@@ -73,3 +72,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 os/build.sh        # the boot image (needs Buildroot and the musl target; see os/README.md)
 ```
+
+## Licence
+
+Dual-licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+The boot image bundles other software under its own licences (`os/release/LICENSE.txt`).

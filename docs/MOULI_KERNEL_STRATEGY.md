@@ -1,6 +1,6 @@
 # MOULI kernel strategy
 
-Status: plan only. Nothing here is implemented or verified. The repository LICENSE is undecided.
+Status: plan only. Nothing here is implemented or verified. The repository is dual-licensed MIT or Apache-2.0.
 
 ## Decision
 

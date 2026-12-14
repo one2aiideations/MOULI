@@ -4,7 +4,7 @@ members = ["crates/moulid", "crates/mouli-neuro", "crates/mouli-web", "crates/mo
 
 [workspace.package]
 edition = "2021"
-license = "LicenseRef-MOULI-undecided"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]

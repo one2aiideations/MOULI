@@ -186,7 +186,7 @@ from CI alone.
 4. How `moulid` is split: which parts become services, which stay one process (the portable interface rule
    says files, sockets, memory mapping and device nodes; those become user-mode libraries here).
 5. Whether the Linux guest uses the same kernel build as K0 (yes proposed, to share the driver testing).
-6. Licence of MOULI's own kernel code: free for distribution, formal licence undecided.
+6. Licence of MOULI's own kernel code: MIT or Apache-2.0, as the rest of the repository.
 7. Staffing and time: not estimated here. Estimate K1 after K1a is working; compare Zircon, seL4 and
    Redox timelines before committing to K2 and K3.
 
