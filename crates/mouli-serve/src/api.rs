@@ -1627,6 +1627,18 @@ mod tests {
     }
 
     #[test]
+    fn fit_needs_a_key_and_is_absent_until_set() {
+        let mut s = server(60);
+        assert_eq!(call(&s, "GET", "/v1/fit", Some("sk-a"), "", 0).0, 404);
+        s.set_fit(Arc::new(|| r#"{"object":"list","data":[]}"#.to_string()));
+        assert_eq!(call(&s, "GET", "/v1/fit", None, "", 0).0, 401);
+        let (st, t) = call(&s, "GET", "/v1/fit", Some("sk-a"), "", 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains("\"object\":\"list\""), "{t}");
+        assert_eq!(call(&s, "POST", "/v1/fit", Some("sk-a"), "{}", 0).0, 405);
+    }
+
+    #[test]
     fn jobs_are_private_checked_limited_and_removable() {
         let s = agent_server();
         let make = |key: &str, body: &str| call(&s, "POST", "/v1/agent/jobs", Some(key), body, 0);

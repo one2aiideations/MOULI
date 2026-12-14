@@ -90,3 +90,7 @@ refusal, token and timing counters and the number of requests waiting.
   on it.
 - Requests to the model run one at a time. Per-key rate limit: `--per-minute` (default 60).
 - Back up `/etc/mouli-serve/keys` and `/var/lib/mouli-serve/files`. Models can be downloaded again.
+
+## Will it fit? (`fit` and `/v1/fit`)
+
+`mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.
