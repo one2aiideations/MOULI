@@ -2680,6 +2680,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-gpu"
+version = "0.1.0"
+dependencies = [
+ "mouli-llm",
+ "wgpu",
+]
+
+[[package]]
 name = "mouli-hosted"
 version = "0.1.0"
 dependencies = [
