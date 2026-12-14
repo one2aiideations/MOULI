@@ -8,6 +8,7 @@
 //! | `pending.txt` | approvals waiting for a decision | replaced atomically |
 //! | `sessions.txt` | each session's conversation | replaced atomically |
 //! | `owners.txt` | which key (tenant, user) owns which session | replaced atomically |
+//! | `jobs.txt` | scheduled agent jobs and their last results | replaced atomically |
 //! | `checkpoint.txt` | how many audit records exist and the last one's hash, signed | replaced atomically |
 //! | `checkpoint.key` | the secret that signs the checkpoint | made once |
 //!
@@ -22,6 +23,7 @@
 //! with another, or an audit chain that does not verify is an error naming the file, and the
 //! server does not start. Nothing on disk is changed by a failed load.
 
+use crate::jobs::Jobs;
 use mouli_interface::persist::{
     owner_line, parse_owner, parse_pending, parse_record, parse_sessions, pending_line,
     record_line, sessions_text,
@@ -37,6 +39,7 @@ const AUDIT: &str = "audit.log";
 const PENDING: &str = "pending.txt";
 const SESSIONS: &str = "sessions.txt";
 const OWNERS: &str = "owners.txt";
+const JOBS: &str = "jobs.txt";
 const CHECKPOINT: &str = "checkpoint.txt";
 const KEY_FILE: &str = "checkpoint.key";
 
@@ -57,6 +60,7 @@ pub struct Store {
     saved_pending: String,
     saved_sessions: String,
     saved_owners: String,
+    saved_jobs: String,
     key: [u8; 32],
     had_key: bool,
     saved_checkpoint: usize,
@@ -114,6 +118,7 @@ impl Store {
             saved_pending: String::new(),
             saved_sessions: String::new(),
             saved_owners: String::new(),
+            saved_jobs: String::new(),
             key,
             had_key,
             saved_checkpoint: 0,
@@ -245,6 +250,30 @@ impl Store {
         if owners_text != self.saved_owners {
             self.replace(OWNERS, &owners_text)?;
             self.saved_owners = owners_text;
+        }
+        Ok(())
+    }
+
+    /// Loads the saved jobs (none on a first start). `now` is when repeating jobs run next.
+    ///
+    /// # Errors
+    /// A message when the file is too large or damaged.
+    pub fn restore_jobs(&mut self, now: u64) -> Result<Jobs, String> {
+        let text = read_limited(&self.dir.join(JOBS), MAX_SMALL)?;
+        let jobs = Jobs::from_text(&text, now)?;
+        self.saved_jobs = text;
+        Ok(jobs)
+    }
+
+    /// Writes the jobs when they changed.
+    ///
+    /// # Errors
+    /// A message when the file cannot be written; the next save tries again.
+    pub fn save_jobs(&mut self, jobs: &Jobs) -> Result<(), String> {
+        let text = jobs.to_text();
+        if text != self.saved_jobs {
+            self.replace(JOBS, &text)?;
+            self.saved_jobs = text;
         }
         Ok(())
     }

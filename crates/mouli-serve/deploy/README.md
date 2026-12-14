@@ -55,6 +55,25 @@ curl -H "Authorization: Bearer $KEY" -d '{"messages":[{"role":"user","content":"
      https://api.example.com/v1/chat/completions
 ```
 
+## Scheduled jobs
+
+With `--agent`, a key that acts as a person can ask the agent to do something on a schedule. The
+job runs as that person, with their role: the same permissions, approvals and audit as if they
+had typed it. Anything consequential waits for someone else to approve it, and the job's result
+tells the owner which approval to chase.
+
+```sh
+# every hour (at least 60 seconds); or "daily_at":"09:30" with "utc_offset_minutes":330;
+# or "at": <unix seconds in the future>
+curl -H "Authorization: Bearer $KEY" -d '{"text":"List my files","every_seconds":3600}' \
+     https://api.example.com/v1/agent/jobs
+curl -H "Authorization: Bearer $KEY" https://api.example.com/v1/agent/jobs      # status and last result
+curl -X DELETE -H "Authorization: Bearer $KEY" https://api.example.com/v1/agent/jobs/1
+```
+
+Ten jobs per person. A job pauses itself after five failures in a row. Jobs wait behind people's
+requests, and a job holds the model while it runs. With `--state`, jobs survive a restart.
+
 ## What to know
 
 - The engine has not yet been run on a real model in CI. Test with your own model before relying
