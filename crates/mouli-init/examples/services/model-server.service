@@ -1,0 +1,5 @@
+# MOULI's own model server, for this computer only (no key needed on 127.0.0.1).
+exec = /usr/bin/mouli-serve serve --models /srv/models --no-auth --bind 127.0.0.1:8080
+after = network
+restart = on-failure
+env = RUST_BACKTRACE=1
