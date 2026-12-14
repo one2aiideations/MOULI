@@ -23,6 +23,7 @@
 
 use crate::api::{Backend, ChatRequest, Role};
 use crate::auth::Identity;
+use crate::gate::Gate;
 use crate::http::{self, Request};
 use crate::jobs::{Jobs, Outcome, MAX_RESULT};
 use crate::store::{Owners, Store};
@@ -78,6 +79,7 @@ impl Default for AgentConfig {
 /// Lets the gateway use the server's model backend.
 struct Bridge<B: Backend> {
     shared: Arc<Mutex<B>>,
+    gate: Arc<Gate>,
     max_tokens: usize,
 }
 
@@ -108,6 +110,11 @@ impl<B: Backend> GatewayBackend for Bridge<B> {
             seed: 0,
             stream: true,
         };
+        // The agent waits its turn like any other client.
+        let _turn = self
+            .gate
+            .enter("agent")
+            .map_err(|_| "the model is busy".to_string())?;
         let mut backend = self
             .shared
             .lock()
@@ -194,6 +201,7 @@ impl Agent {
     /// broken audit chain). Nothing is started and nothing on disk is changed.
     pub fn start<B: Backend + 'static>(
         shared: Arc<Mutex<B>>,
+        gate: Arc<Gate>,
         models: &[String],
         cfg: &AgentConfig,
     ) -> Result<Agent, String> {
@@ -247,6 +255,7 @@ impl Agent {
                 ws,
                 Bridge {
                     shared,
+                    gate,
                     max_tokens: cfg.max_tokens,
                 },
             );
