@@ -18,6 +18,7 @@
 use crate::api::{Backend, ChatRequest, Finish, Role};
 use mouli_llm::chat::{Message, Role as ChatRole, Template};
 use mouli_llm::gguf::parse_header_only;
+use mouli_llm::plan::{plan, Budget, Request, Verdict};
 use mouli_llm::tokenizer::Tokenizer;
 use mouli_llm::{Model, Sampler, Session};
 use std::io::Read;
@@ -140,6 +141,8 @@ pub struct Engine {
     dir: PathBuf,
     names: Vec<String>,
     cache_tokens: usize,
+    memory: Option<Budget>,
+    stream: bool,
     worker: Option<Worker>,
 }
 
@@ -157,6 +160,8 @@ impl Engine {
             dir: dir.to_path_buf(),
             names,
             cache_tokens: DEFAULT_CACHE_TOKENS,
+            memory: None,
+            stream: false,
             worker: None,
         })
     }
@@ -170,6 +175,21 @@ impl Engine {
         self.worker = None;
     }
 
+    /// Sets the memory the models may use. Without this the RAM the machine reports as
+    /// available is used. A model that does not fit is refused, and a cache that would not fit
+    /// is made shorter. The loaded model is reloaded on the next request.
+    pub fn set_memory(&mut self, budget: Budget) {
+        self.memory = Some(budget);
+        self.worker = None;
+    }
+
+    /// Lets a model that does not fit in RAM run by reading layers from its file as needed
+    /// (slow, but it runs). Off by default. The loaded model is reloaded on the next request.
+    pub fn allow_streaming(&mut self, on: bool) {
+        self.stream = on;
+        self.worker = None;
+    }
+
     fn load(&mut self, name: &str) -> Result<(), String> {
         if self.worker.as_ref().is_some_and(|w| w.name == name) {
             return Ok(());
@@ -179,9 +199,17 @@ impl Engine {
         let (jobs, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let (label, cache_tokens) = (name.to_string(), self.cache_tokens);
+        let memory = self
+            .memory
+            .clone()
+            .or_else(Budget::detect_ram)
+            .map(|b| Budget {
+                stream_from_disk: self.stream,
+                ..b
+            });
         let thread = std::thread::Builder::new()
             .name(format!("mouli-model-{name}"))
-            .spawn(move || run_worker(&path, &label, cache_tokens, &rx, &ready_tx))
+            .spawn(move || run_worker(&path, &label, cache_tokens, memory, &rx, &ready_tx))
             .map_err(|e| format!("starting the model thread: {e}"))?;
         let worker = Worker {
             name: name.to_string(),
@@ -202,15 +230,23 @@ fn run_worker(
     path: &Path,
     name: &str,
     cache_tokens: usize,
+    memory: Option<Budget>,
     jobs: &Receiver<Job>,
     ready: &Sender<Result<(), String>>,
 ) {
+    let mut cache_tokens = cache_tokens;
     let loaded = (|| {
+        let mut stream_budget = None;
         let mut head = Vec::new();
         std::fs::File::open(path)
             .and_then(|f| f.take(HEADER_BYTES).read_to_end(&mut head))
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
         let g = parse_header_only(&head).map_err(|e| format!("{name}: header: {e:?}"))?;
+        if let Some(budget) = &memory {
+            let fit = fit_memory(name, &g, budget, cache_tokens)?;
+            cache_tokens = fit.cache_tokens;
+            stream_budget = fit.stream_budget;
+        }
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("{name}: tokenizer: {e:?}"))?;
         let chat_template = g.get_str("tokenizer.chat_template").ok().map(str::to_owned);
         let template = Template::detect(chat_template.as_deref(), g.architecture().unwrap_or(""));
@@ -221,7 +257,11 @@ fn run_worker(
                 stops.push(one);
             }
         }
-        let model = Model::open(path).map_err(|e| format!("{name}: model: {e:?}"))?;
+        let model = match stream_budget {
+            Some(bytes) => Model::open_streamed(path, bytes),
+            None => Model::open(path),
+        }
+        .map_err(|e| format!("{name}: model: {e:?}"))?;
         Ok::<_, String>((model, tok, template, stops))
     })();
     let (model, tok, template, stops) = match loaded {
@@ -243,6 +283,56 @@ fn run_worker(
         }
         let _ = job.reply.send(Event::Done(result));
     }
+}
+
+/// How to load a model that fits.
+#[derive(Debug)]
+struct Fit {
+    /// Cache length to use: the wanted one, or a shorter one when the whole cache would not fit.
+    cache_tokens: usize,
+    /// When the weights do not all fit in RAM: the bytes of them to keep resident while the
+    /// rest is read from the file as needed.
+    stream_budget: Option<usize>,
+}
+
+/// Checks that the model fits the memory on offer and says how to load it. A plan that needs
+/// layers read from disk is refused unless the budget allows streaming.
+fn fit_memory(
+    name: &str,
+    g: &mouli_llm::gguf::Gguf,
+    budget: &Budget,
+    wanted: usize,
+) -> Result<Fit, String> {
+    let request = Request {
+        context: Some(wanted.max(1)),
+        ..Request::default()
+    };
+    let p = plan(g, budget, &request).map_err(|e| format!("{name}: {e}"))?;
+    if p.context < wanted {
+        eprintln!(
+            "mouli-serve: {name}: cache shortened from {wanted} to {} tokens to fit memory",
+            p.context
+        );
+    }
+    let stream_budget = (p.verdict == Verdict::Streamed).then(|| {
+        let kv: u64 = p.layers.iter().map(|l| l.kv).sum();
+        let room = budget
+            .ram
+            .saturating_sub(budget.ram_reserve)
+            .saturating_sub(kv)
+            .saturating_sub(p.global_weights);
+        usize::try_from(room).unwrap_or(usize::MAX)
+    });
+    if stream_budget.is_some() {
+        eprintln!(
+            "mouli-serve: {name}: {} MiB of weights are read from disk as needed",
+            p.disk_bytes >> 20
+        );
+    }
+    Ok(Fit {
+        cache_tokens: wanted.min(p.context),
+        stream_budget,
+    })
 }
 
 /// How many tokens of conversation may be kept between requests: the wanted number, but no
@@ -430,14 +520,83 @@ impl Backend for Engine {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn tiny() -> mouli_llm::gguf::Gguf {
+        use mouli_llm::gguf::{GgmlType, GgufWriter, Value};
+        let mut w = GgufWriter::new();
+        w.add_metadata("general.architecture", Value::String("llama".into()));
+        for (k, v) in [
+            ("block_count", 4),
+            ("embedding_length", 64),
+            ("attention.head_count", 4),
+            ("attention.head_count_kv", 2),
+            ("context_length", 1024),
+        ] {
+            w.add_metadata(&format!("llama.{k}"), Value::U32(v));
+        }
+        w.add_tensor("token_embd.weight", &[64], GgmlType::F32, vec![0; 256])
+            .unwrap();
+        for l in 0..4 {
+            w.add_tensor(
+                &format!("blk.{l}.ffn_up.weight"),
+                &[1000],
+                GgmlType::F32,
+                vec![0; 4000],
+            )
+            .unwrap();
+        }
+        parse_header_only(&w.finish().unwrap()).unwrap()
+    }
+
+    fn ram(bytes: u64) -> Budget {
+        Budget {
+            ram_reserve: 0,
+            gpu_reserve: 0,
+            ..Budget::ram_only(bytes)
+        }
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_is_refused() {
+        let e = fit_memory("t", &tiny(), &ram(5_000), 1024).unwrap_err();
+        assert!(e.contains("more memory"), "{e}");
+    }
+
+    #[test]
+    fn streaming_is_used_only_when_allowed_and_needed() {
+        // Cache for 512 tokens costs 524288; the head 256; each layer's weights 4000. Room for
+        // the caches, the head, the two-layer buffer (8000) and one layer: not all four.
+        let tight = Budget {
+            stream_from_disk: true,
+            ..ram(524_288 + 256 + 8000 + 4000)
+        };
+        let f = fit_memory("t", &tiny(), &tight, 512).unwrap();
+        assert!(f.stream_budget.is_some());
+        assert_eq!(f.cache_tokens, 512);
+        let no = Budget {
+            stream_from_disk: false,
+            ..tight
+        };
+        assert!(fit_memory("t", &tiny(), &no, 512).is_err());
+    }
+
+    #[test]
+    fn a_cache_that_does_not_fit_is_shortened() {
+        // Weights 16256 bytes (embedding 256 is also the tied head); cache 1024 bytes per token.
+        let n = fit_memory("t", &tiny(), &ram(16_256 + 1024 * 600), 1024).unwrap();
+        assert_eq!(n.cache_tokens, 512);
+        let n = fit_memory("t", &tiny(), &ram(1 << 30), 1024).unwrap();
+        assert_eq!(n.cache_tokens, 1024);
+        assert!(n.stream_budget.is_none());
+    }
+
     #[test]
     fn prefix_reuse_is_bounded_by_the_context() {
         assert_eq!(cache_cap(4096, 8192), 4096);
         assert_eq!(cache_cap(4096, 2048), 2048);
         assert_eq!(cache_cap(0, 2048), 0, "reuse can still be turned off");
     }
-
-    use super::*;
 
     #[test]
     fn utf8_split_across_tokens_is_sent_whole() {
