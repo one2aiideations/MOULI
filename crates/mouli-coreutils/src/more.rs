@@ -2,7 +2,7 @@
 
 use crate::{code, inputs, Applet, Io, Opts};
 
-pub(crate) const TABLE: [(&str, Applet); 13] = [
+pub(crate) const TABLE: [(&str, Applet); 15] = [
     ("yes", yes),
     ("tac", tac),
     ("rev", rev),
@@ -16,6 +16,8 @@ pub(crate) const TABLE: [(&str, Applet); 13] = [
     ("whoami", whoami),
     ("du", du),
     ("diff", diff),
+    ("expr", expr),
+    ("cal", cal),
 ];
 
 fn lines_of(b: &[u8]) -> Vec<&[u8]> {
@@ -673,6 +675,158 @@ fn diff(args: &[String], io: &mut Io) -> i32 {
     1
 }
 
+/// `expr A OP B`: `+ - * / %`, the comparisons `< <= = != >= >`, `length S`, `substr S POS LEN`.
+/// Prints the result; exit 0 unless it is 0 or empty (so `expr` works in `if`), 2 for a bad
+/// expression.
+fn expr(args: &[String], io: &mut Io) -> i32 {
+    let n = |s: &str| s.parse::<i64>().ok();
+    let out: Result<String, String> = match args {
+        [a] => Ok(a.clone()),
+        [f, s] if f == "length" => Ok(s.chars().count().to_string()),
+        [f, s, p, l] if f == "substr" => match (n(p), n(l)) {
+            (Some(p), Some(l)) if p >= 1 && l >= 0 => {
+                Ok(s.chars().skip(p as usize - 1).take(l as usize).collect())
+            }
+            _ => Err("substr needs a position from 1 and a length".into()),
+        },
+        [a, op, b] => match (op.as_str(), n(a), n(b)) {
+            ("+", Some(x), Some(y)) => x
+                .checked_add(y)
+                .map(|v| v.to_string())
+                .ok_or("overflow".into()),
+            ("-", Some(x), Some(y)) => x
+                .checked_sub(y)
+                .map(|v| v.to_string())
+                .ok_or("overflow".into()),
+            ("*", Some(x), Some(y)) => x
+                .checked_mul(y)
+                .map(|v| v.to_string())
+                .ok_or("overflow".into()),
+            ("/" | "%", Some(_), Some(0)) => Err("division by zero".into()),
+            ("/", Some(x), Some(y)) => x
+                .checked_div(y)
+                .map(|v| v.to_string())
+                .ok_or("overflow".into()),
+            ("%", Some(x), Some(y)) => x
+                .checked_rem(y)
+                .map(|v| v.to_string())
+                .ok_or("overflow".into()),
+            ("<" | "<=" | "=" | "!=" | ">=" | ">", _, _) => {
+                let ord = match (n(a), n(b)) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    _ => a.cmp(b),
+                };
+                let yes = match op.as_str() {
+                    "<" => ord.is_lt(),
+                    "<=" => ord.is_le(),
+                    "=" => ord.is_eq(),
+                    "!=" => ord.is_ne(),
+                    ">=" => ord.is_ge(),
+                    _ => ord.is_gt(),
+                };
+                Ok(u8::from(yes).to_string())
+            }
+            _ => Err("syntax error".into()),
+        },
+        _ => Err("syntax error".into()),
+    };
+    match out {
+        Ok(v) => {
+            let _ = writeln!(io.out, "{v}");
+            i32::from(v.is_empty() || v == "0")
+        }
+        Err(e) => {
+            let _ = writeln!(io.err, "expr: {e}");
+            2
+        }
+    }
+}
+
+/// `cal [MONTH YEAR]`: a month calendar, weeks starting on Sunday (this month, in UTC, with no
+/// arguments).
+fn cal(args: &[String], io: &mut Io) -> i32 {
+    let (m, y) = match args {
+        [] => {
+            let days = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| (d.as_secs() / 86400) as i64);
+            let (y, m, _) = civil(days);
+            (m, y)
+        }
+        [m, y] => match (m.parse::<i64>(), y.parse::<i64>()) {
+            (Ok(m), Ok(y)) if (1..=12).contains(&m) && (1..=9999).contains(&y) => (m, y),
+            _ => {
+                let _ = writeln!(io.err, "cal: month 1-12 and year 1-9999");
+                return 2;
+            }
+        },
+        _ => {
+            let _ = writeln!(io.err, "usage: cal [MONTH YEAR]");
+            return 2;
+        }
+    };
+    const NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let len = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let first = (days_from_civil(y, m, 1) + 4).rem_euclid(7); // 1970-01-01 was a Thursday; 0 = Sunday
+    let title = format!("{} {y}", NAMES[(m - 1) as usize]);
+    let _ = writeln!(io.out, "{}", format!("{title:^20}").trim_end());
+    let _ = writeln!(io.out, "Su Mo Tu We Th Fr Sa");
+    let mut line = "   ".repeat(first as usize);
+    for d in 1..=len {
+        line.push_str(&format!("{d:>2} "));
+        if (first + d) % 7 == 0 {
+            let _ = writeln!(io.out, "{}", line.trim_end());
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        let _ = writeln!(io.out, "{}", line.trim_end());
+    }
+    0
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date of a day count since 1970-01-01.
+fn civil(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,5 +968,32 @@ mod tests {
         let (st, out, _) = sh(&format!("diff -q {} {}", a.display(), b.display()), "");
         assert_eq!((st, out.starts_with("Files")), (1, true));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn expr_computes_and_compares() {
+        assert_eq!(sh("expr 2 + 3", "").1, "5\n");
+        assert_eq!(sh("expr 7 % 4", "").1, "3\n");
+        assert_eq!(sh("expr 10 / 3", "").1, "3\n");
+        assert_eq!(sh("expr 2 < 10", "").1, "1\n");
+        assert_eq!(sh("expr abc < abd", "").1, "1\n");
+        assert_eq!(sh("expr length hello", "").1, "5\n");
+        assert_eq!(sh("expr substr hello 2 3", "").1, "ell\n");
+        assert_eq!(sh("expr 1 - 1", "").0, 1, "a zero result is exit 1");
+        assert_eq!(sh("expr 1 / 0", "").0, 2);
+        assert_eq!(sh("expr 1 +", "").0, 2);
+        assert_eq!(sh("expr 9223372036854775807 + 1", "").0, 2);
+    }
+
+    #[test]
+    fn cal_draws_a_month() {
+        let (_, out, _) = sh("cal 2 2024", "");
+        assert_eq!(
+            out,
+            "   February 2024\nSu Mo Tu We Th Fr Sa\n             1  2  3\n 4  5  6  7  8  9 10\n11 12 13 14 15 16 17\n18 19 20 21 22 23 24\n25 26 27 28 29\n"
+        );
+        assert!(sh("cal 12 2026", "").1.contains("December 2026"));
+        assert_eq!(sh("cal 13 2026", "").0, 2);
+        assert_eq!(civil(days_from_civil(2026, 12, 15)), (2026, 12, 15));
     }
 }
