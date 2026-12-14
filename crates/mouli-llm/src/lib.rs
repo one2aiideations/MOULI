@@ -3947,8 +3947,8 @@ pub mod quant {
             1
         };
         let per = rows.div_ceil(threads);
-        let acts: Option<Vec<int8::Pair>> = int8::supports(ty, cols)
-            .then(|| xs.chunks_exact(cols).map(int8::quantize_pair).collect());
+        let acts: Option<Vec<int8::Pair>> =
+            int8::supports(ty, cols).then(|| quantize_inputs(xs, cols, threads));
         let acts = acts.as_deref();
         let part = |start: usize, end: usize| -> Result<Vec<f32>, QuantError> {
             let mut tmp = vec![0.0f32; cols];
@@ -4003,6 +4003,42 @@ pub mod quant {
             }
         }
         Ok(())
+    }
+
+    /// Rounds each of the input vectors (`cols` long, back to back in `xs`) to 8 bits, sharing
+    /// the vectors among up to `threads` threads. The result is the same as doing them in order.
+    fn quantize_inputs(xs: &[f32], cols: usize, threads: usize) -> Vec<int8::Pair> {
+        let n = xs.len() / cols;
+        let threads = threads.min(n / 8).max(1);
+        if threads == 1 {
+            return xs.chunks_exact(cols).map(int8::quantize_pair).collect();
+        }
+        let per = n.div_ceil(threads);
+        let mut out: Vec<int8::Pair> = Vec::with_capacity(n);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = xs
+                .chunks(per * cols)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.chunks_exact(cols)
+                            .map(int8::quantize_pair)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(v) => out.extend(v),
+                    // A thread cannot fail here; if one somehow did, do the work again in order.
+                    Err(_) => {
+                        out.clear();
+                        out.extend(xs.chunks_exact(cols).map(int8::quantize_pair));
+                        break;
+                    }
+                }
+            }
+        });
+        out
     }
 
     /// Work (rows times columns) below which threads are not worth starting.
@@ -4306,6 +4342,53 @@ pub mod quant {
             s32: Vec<i32>,
         }
 
+        /// `r.round().clamp(-127.0, 127.0) as i8` (halves away from zero), written with only
+        /// operations the compiler can do several at a time without special CPU features.
+        #[inline(always)]
+        fn round_to_i8(r: f32) -> i8 {
+            let t = r as i32;
+            let f = r - t as f32;
+            let up = i32::from(f >= 0.5) - i32::from(f <= -0.5);
+            (t + up).clamp(-127, 127) as i8
+        }
+
+        #[cfg(test)]
+        mod round_tests {
+            use super::round_to_i8;
+
+            #[test]
+            fn rounding_matches_the_plain_definition() {
+                let plain = |r: f32| r.round().clamp(-127.0, 127.0) as i8;
+                let mut state = 7u32;
+                let mut cases: Vec<f32> = vec![
+                    0.0,
+                    -0.0,
+                    0.5,
+                    -0.5,
+                    1.5,
+                    -1.5,
+                    126.5,
+                    -126.5,
+                    127.0,
+                    127.5,
+                    300.0,
+                    -300.0,
+                    0.49999997,
+                    -0.49999997,
+                    2.5,
+                    1e9,
+                    -1e9,
+                ];
+                for _ in 0..200_000 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    cases.push((state >> 8) as f32 / 65_536.0 - 128.0);
+                }
+                for r in cases {
+                    assert_eq!(round_to_i8(r), plain(r), "{r}");
+                }
+            }
+        }
+
         pub(super) fn quantize(x: &[f32]) -> Acts {
             let blocks = x.len() / BLOCK;
             let mut a = Acts {
@@ -4323,7 +4406,7 @@ pub mod quant {
                 let inv = 127.0 / amax;
                 a.d.push(amax / 127.0);
                 for (o, v) in a.q[b * BLOCK..(b + 1) * BLOCK].iter_mut().zip(xb) {
-                    *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    *o = round_to_i8(v * inv);
                 }
                 for g in 0..16 {
                     a.sums[b * 16 + g] = a.q[b * BLOCK + g * 16..b * BLOCK + g * 16 + 16]
@@ -4565,12 +4648,14 @@ pub mod quant {
             use std::arch::x86_64::{
                 __m128, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
                 _mm256_broadcast_ss, _mm256_castps256_ps128, _mm256_cvtepi32_ps,
-                _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_si256,
-                _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mul_ps, _mm256_mullo_epi32,
-                _mm256_or_si256, _mm256_set1_epi16, _mm256_set1_epi8, _mm256_set1_ps,
-                _mm256_set_m128i, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_slli_epi16,
-                _mm256_srli_epi16, _mm256_sub_ps, _mm_add_ps, _mm_cvtss_f32, _mm_movehl_ps,
-                _mm_set1_epi16, _mm_shuffle_ps,
+                _mm256_cvtepi8_epi16, _mm256_cvtepi8_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps,
+                _mm256_fnmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+                _mm256_mul_ps, _mm256_mullo_epi32, _mm256_or_si256, _mm256_permute2x128_si256,
+                _mm256_set1_epi16, _mm256_set1_epi8, _mm256_set1_ps, _mm256_set_m128i,
+                _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
+                _mm256_srli_epi16, _mm256_sub_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadl_epi64,
+                _mm_loadu_si128, _mm_movehl_ps, _mm_prefetch, _mm_set1_epi16, _mm_shuffle_ps,
+                _MM_HINT_T0,
             };
 
             pub(super) fn available() -> bool {
@@ -4691,6 +4776,8 @@ pub mod quant {
                     let mut facc = [_mm256_setzero_ps(); G];
                     for bi in 0..nb {
                         let at = r * row_bytes + bi * 144;
+                        // Ask for the weights a few blocks ahead (a hint: it never faults).
+                        _mm_prefetch::<_MM_HINT_T0>(raw.as_ptr().wrapping_add(at + 576).cast());
                         let Ok(b) = <&[u8; 144]>::try_from(&raw[at..at + 144]) else {
                             continue;
                         };
@@ -4729,6 +4816,26 @@ pub mod quant {
                 }
             }
 
+            /// Byte selectors that spread a scale pair over a vector: for pair `j` of a half, the
+            /// low 128 bits get scale `2j` and the high 128 bits scale `2j + 1`, each as eight
+            /// 16-bit lanes.
+            const fn pair_masks() -> [[u8; 32]; 4] {
+                let mut m = [[0u8; 32]; 4];
+                let mut j = 0;
+                while j < 4 {
+                    let mut i = 0;
+                    while i < 16 {
+                        m[j][i] = (4 * j + i % 2) as u8;
+                        m[j][16 + i] = (4 * j + 2 + i % 2) as u8;
+                        i += 1;
+                    }
+                    j += 1;
+                }
+                m
+            }
+
+            const PAIR_MASKS: [[u8; 32]; 4] = pair_masks();
+
             /// A Q6_K block's weights as eight 32-byte vectors of 6-bit values (before the -32
             /// offset), with each vector's scale pair, and the sixteen scales as integers.
             #[target_feature(enable = "avx2")]
@@ -4737,6 +4844,8 @@ pub mod quant {
                 let m30 = _mm256_set1_epi8(0x30);
                 let mut w = [_mm256_setzero_si256(); 8];
                 let mut scv = [_mm256_setzero_si256(); 8];
+                // All sixteen scales as 16-bit numbers, once per block.
+                let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(192).cast()));
                 for half in 0..2 {
                     let ql0 = _mm256_loadu_si256(b.as_ptr().add(half * 64).cast());
                     let ql1 = _mm256_loadu_si256(b.as_ptr().add(half * 64 + 32).cast());
@@ -4759,21 +4868,25 @@ pub mod quant {
                             _mm256_and_si256(_mm256_srli_epi16::<2>(qh), m30),
                         ),
                     ];
+                    // This half's eight scales (as 16-bit numbers) in both 128-bit halves; each
+                    // vector then takes its pair with one byte shuffle.
+                    let src = if half == 0 {
+                        _mm256_permute2x128_si256::<0x00>(sc16, sc16)
+                    } else {
+                        _mm256_permute2x128_si256::<0x11>(sc16, sc16)
+                    };
                     for (k, vv) in v.into_iter().enumerate() {
-                        let g = half * 8 + 2 * k;
-                        let (sa, sb) = (i16::from(b[192 + g] as i8), i16::from(b[193 + g] as i8));
                         w[half * 4 + k] = vv;
-                        scv[half * 4 + k] =
-                            _mm256_set_m128i(_mm_set1_epi16(sb), _mm_set1_epi16(sa));
+                        let mask = _mm256_loadu_si256(PAIR_MASKS[k].as_ptr().cast());
+                        scv[half * 4 + k] = _mm256_shuffle_epi8(src, mask);
                     }
                 }
-                let sc: [i32; 16] = std::array::from_fn(|g| i32::from(b[192 + g] as i8));
                 (
                     w,
                     scv,
                     [
-                        _mm256_loadu_si256(sc.as_ptr().cast()),
-                        _mm256_loadu_si256(sc.as_ptr().add(8).cast()),
+                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(b.as_ptr().add(192).cast())),
+                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(b.as_ptr().add(200).cast())),
                     ],
                 )
             }
@@ -4796,6 +4909,10 @@ pub mod quant {
                         for bi in 0..nb {
                             for r in 0..rn {
                                 let at = (rb + r) * row_bytes + bi * 210;
+                                // Ask for the weights a few blocks ahead (a hint: it never faults).
+                                _mm_prefetch::<_MM_HINT_T0>(
+                                    raw.as_ptr().wrapping_add(at + 768).cast(),
+                                );
                                 let Ok(b) = <&[u8; 210]>::try_from(&raw[at..at + 210]) else {
                                     continue;
                                 };
