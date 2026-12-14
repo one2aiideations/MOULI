@@ -86,6 +86,7 @@ refusal, token and timing counters and the number of requests waiting.
 
 ## What to know
 
+- SIGTERM and SIGINT (`systemctl stop`, `docker stop`, Ctrl-C) stop the server politely: it takes no new connections, lets answers in progress finish (up to 30 seconds), then exits. Set `TimeoutStopSec=40` in the unit if you changed it.
 - CI tests the engine on a tiny model only; the real-model checks (`tests/real_model.rs`, `tests/openai_compat.py`) run on a developer's machine. Test with your own model before relying on it.
 - Requests to the model run one at a time. Per-key rate limit: `--per-minute` (default 60).
 - Back up `/etc/mouli-serve/keys` and `/var/lib/mouli-serve/files`. Models can be downloaded again.
