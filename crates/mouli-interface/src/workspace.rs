@@ -258,6 +258,25 @@ impl Workspace {
         Ok(())
     }
 
+    /// Ends a session and forgets its messages. A session with an approval still waiting on
+    /// it cannot be closed, because deciding the approval needs the person who asked.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] for an unknown session or another tenant's; [`Error::Invalid`]
+    /// while an approval for it is pending.
+    pub fn close_session(&mut self, tenant: &str, id: &str) -> Result<()> {
+        let user = self.session(tenant, id)?.user.clone();
+        if self.held.values().any(|h| h.session == id) {
+            return Err(Error::Invalid(format!(
+                "session {id} has an approval pending"
+            )));
+        }
+        self.sessions.remove(id);
+        let t = self.now();
+        self.audit.append(t, &user, "session.close", id, "ok");
+        Ok(())
+    }
+
     /// A session, if it belongs to `tenant`. Another tenant's session looks like a missing one.
     ///
     /// # Errors
@@ -811,6 +830,25 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_closed_session_is_gone_only_for_its_tenant_and_is_audited() {
+        let mut w = Workspace::new(Policy::default(), Limits::default()).unwrap();
+        w.add_role(Permissions::new("user", &["chat"]));
+        let id = w.open_session("acme", "ann", "user").unwrap();
+        assert!(
+            w.close_session("other", &id).is_err(),
+            "another tenant cannot close it"
+        );
+        assert!(w.session("acme", &id).is_ok());
+        assert!(w.close_session("acme", "ses-nope").is_err());
+        w.close_session("acme", &id).unwrap();
+        assert!(w.session("acme", &id).is_err());
+        assert!(w.close_session("acme", &id).is_err(), "closing twice fails");
+        let last = w.audit().records().last().unwrap();
+        assert_eq!(last.action, "session.close");
+        assert_eq!(w.sessions().count(), 0);
+    }
+
     #[test]
     fn a_saved_session_comes_back_with_its_chat_and_new_ids_do_not_collide() {
         use crate::persist::SavedMessage;
