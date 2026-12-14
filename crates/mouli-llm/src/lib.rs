@@ -13140,6 +13140,115 @@ pub mod plan {
         pub fn gpu_layers(&self) -> usize {
             self.layers.iter().filter(|l| l.place == Place::Gpu).count()
         }
+
+        /// A rough ceiling for generation speed, in tokens per second.
+        ///
+        /// Producing one token reads every weight once, so the time per token is the bytes
+        /// each place holds divided by that place's read speed, and the speed is the inverse
+        /// scaled by `efficiency` (what real kernels reach of the raw bandwidth; 0.55 is a
+        /// fair default for a good implementation). The key/value cache read for a conversation
+        /// of [`TYPICAL_FILL`] tokens is added (a 64k-token context is rarely full). It is an estimate for planning, not a promise: compute-bound
+        /// kernels and small models fall short of it, and for Mixture-of-Experts models it
+        /// is pessimistic because only some experts are read.
+        #[must_use]
+        pub fn decode_tokens_per_second(&self, speed: &Speed) -> f64 {
+            let gb = 1e9;
+            let mut seconds = 0.0;
+            let mut add = |bytes: u64, gbps: f64| seconds += bytes as f64 / (gbps.max(0.01) * gb);
+            let head = self.global_weights;
+            let filled = self.context.min(TYPICAL_FILL) as u64;
+            let kv = self.kv_bytes_per_token.saturating_mul(filled);
+            for l in &self.layers {
+                let b = l.weights.saturating_add(l.kv_read(kv, self.layers.len()));
+                add(
+                    b,
+                    match l.place {
+                        Place::Gpu => speed.gpu_gbps.unwrap_or(speed.ram_gbps),
+                        Place::Ram => speed.ram_gbps,
+                        Place::Disk => speed.disk_gbps,
+                    },
+                );
+            }
+            add(
+                head,
+                match self.head_place {
+                    Place::Gpu => speed.gpu_gbps.unwrap_or(speed.ram_gbps),
+                    Place::Ram => speed.ram_gbps,
+                    Place::Disk => speed.disk_gbps,
+                },
+            );
+            if seconds <= 0.0 {
+                return 0.0;
+            }
+            speed.efficiency.clamp(0.01, 1.0) / seconds
+        }
+    }
+
+    impl LayerPlan {
+        /// This layer's share of a key/value cache read of `total` bytes over `layers` layers.
+        fn kv_read(&self, total: u64, layers: usize) -> u64 {
+            total / layers.max(1) as u64
+        }
+    }
+
+    /// Tokens of cache assumed to be in use when estimating speed.
+    pub const TYPICAL_FILL: usize = 2048;
+
+    /// How fast each place can be read, in gigabytes per second.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Speed {
+        /// System memory.
+        pub ram_gbps: f64,
+        /// Graphics memory, if there is a GPU.
+        pub gpu_gbps: Option<f64>,
+        /// The disk a streamed model is read from.
+        pub disk_gbps: f64,
+        /// What share of the raw speed the kernels reach.
+        pub efficiency: f64,
+    }
+
+    impl Default for Speed {
+        /// Conservative figures for a small server: 20 GB/s RAM, no GPU, 0.5 GB/s disk.
+        fn default() -> Self {
+            Self {
+                ram_gbps: 20.0,
+                gpu_gbps: None,
+                disk_gbps: 0.5,
+                efficiency: 0.55,
+            }
+        }
+    }
+
+    /// Measures how fast this machine reads memory, in gigabytes per second, by summing a
+    /// buffer of about 256 MiB from every available core at once. Takes well under a second.
+    #[must_use]
+    pub fn measure_ram_bandwidth() -> f64 {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(16);
+        let words_each = (256usize << 20) / 8 / threads;
+        let bufs: Vec<Vec<u64>> = (0..threads)
+            .map(|t| (0..words_each as u64).map(|i| i ^ t as u64).collect())
+            .collect();
+        let pass = |bufs: &[Vec<u64>]| {
+            std::thread::scope(|s| {
+                let hs: Vec<_> = bufs
+                    .iter()
+                    .map(|b| s.spawn(move || b.iter().fold(0u64, |a, v| a.wrapping_add(*v))))
+                    .collect();
+                hs.into_iter()
+                    .fold(0u64, |a, h| a.wrapping_add(h.join().unwrap_or(0)))
+            })
+        };
+        std::hint::black_box(pass(&bufs)); // warm the pages
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(pass(&bufs));
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let bytes = (words_each * threads * 8) as f64;
+        bytes / best.max(1e-9) / 1e9
     }
 
     /// Why no plan exists.
@@ -13439,6 +13548,59 @@ pub mod plan {
 
         // Each layer: 4000 weight bytes; its cache is 2 heads * (16 + 16) * 4 = 256 bytes per token.
         const LAYER: u64 = 1000;
+
+        #[test]
+        fn the_speed_ceiling_follows_the_bytes_read_and_where_they_live() {
+            let g = model(4, LAYER, false);
+            let p = plan(&g, &b(1 << 30, None, false), &Request::default()).unwrap();
+            let slow = Speed {
+                ram_gbps: 10.0,
+                efficiency: 1.0,
+                ..Speed::default()
+            };
+            let fast = Speed {
+                ram_gbps: 20.0,
+                ..slow.clone()
+            };
+            let (a, c) = (
+                p.decode_tokens_per_second(&slow),
+                p.decode_tokens_per_second(&fast),
+            );
+            assert!(
+                a > 0.0 && (c / a - 2.0).abs() < 1e-9,
+                "twice the bandwidth, twice the speed"
+            );
+            // Exactly: weights of every layer plus the head, plus the typical cache.
+            let bytes: u64 = p.layers.iter().map(|l| l.weights).sum::<u64>()
+                + p.global_weights
+                + p.kv_bytes_per_token * (p.context.min(TYPICAL_FILL) as u64) / 4 * 4;
+            let want = 10e9 / bytes as f64;
+            assert!((a / want - 1.0).abs() < 0.01, "{a} vs {want}");
+            // Half the efficiency, half the speed; a GPU layer is read faster; disk slower.
+            let half = Speed {
+                efficiency: 0.5,
+                ..slow.clone()
+            };
+            assert!((p.decode_tokens_per_second(&half) / a - 0.5).abs() < 1e-9);
+            let gpu = plan(&g, &b(1 << 20, Some(1 << 30), false), &Request::default()).unwrap();
+            let on_gpu = Speed {
+                gpu_gbps: Some(100.0),
+                ..slow.clone()
+            };
+            assert!(gpu.decode_tokens_per_second(&on_gpu) > 5.0 * a);
+            let streamed = plan(&g, &b(6000, None, true), &Request::default());
+            if let Ok(s) = streamed {
+                if s.disk_bytes > 0 {
+                    assert!(s.decode_tokens_per_second(&slow) < a);
+                }
+            }
+        }
+
+        #[test]
+        fn memory_bandwidth_measures_something_plausible() {
+            let gbps = measure_ram_bandwidth();
+            assert!(gbps > 0.05 && gbps < 5000.0, "{gbps}");
+        }
 
         #[test]
         fn everything_in_ram_when_it_fits() {
