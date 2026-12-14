@@ -13,7 +13,7 @@
 use mouli_llm::plan::Budget;
 use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
-use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
+use mouli_serve::auth::{hex, key_line, key_line_for, with_expiry, Identity, KeyStore};
 use mouli_serve::engine::Engine;
 use mouli_serve::tools::Files;
 use mouli_serve::web::Web;
@@ -52,6 +52,16 @@ fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
         }
         _ => return Err("give --tenant, --user and --role together, or none of them".into()),
     };
+    let line = match flag(args, "--days") {
+        Some(d) => {
+            let days: u64 = d.parse().map_err(|_| "--days must be a whole number")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_secs());
+            with_expiry(&line, now + days.saturating_mul(86_400))
+        }
+        None => line,
+    };
     // Check the name before touching the file.
     let existing = std::fs::read_to_string(file).unwrap_or_default();
     KeyStore::parse(&format!("{existing}\n{line}\n"))?;
@@ -67,6 +77,18 @@ fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `revoke NAME KEYFILE`: removes a key. A running server notices within a couple of seconds.
+fn revoke(name: &str, file: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let left = KeyStore::without(&text, name)
+        .ok_or_else(|| format!("no key called '{name}' in {file}"))?;
+    let tmp = format!("{file}.tmp");
+    std::fs::write(&tmp, left).map_err(|e| format!("{tmp}: {e}"))?;
+    std::fs::rename(&tmp, file).map_err(|e| format!("{file}: {e}"))?;
+    eprintln!("Key '{name}' removed from {file}.");
+    Ok(())
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
     let keys_path = flag(args, "--keys").ok_or("--keys KEYFILE is required")?;
@@ -74,6 +96,11 @@ fn serve(args: &[String]) -> Result<(), String> {
     let mut cfg = Config::default();
     if let Some(p) = flag(args, "--per-minute") {
         cfg.per_minute = p.parse().map_err(|_| "--per-minute must be a number")?;
+    }
+    if let Some(v) = flag(args, "--daily-tokens") {
+        cfg.daily_tokens = v
+            .parse()
+            .map_err(|_| "--daily-tokens must be a whole number")?;
     }
     if let Some(v) = flag(args, "--queue-wait") {
         let secs: u64 = v.parse().map_err(|_| "--queue-wait must be seconds")?;
@@ -111,6 +138,12 @@ fn serve(args: &[String]) -> Result<(), String> {
         keys.len()
     );
     let mut server = Server::new(keys, cfg, engine);
+    server.watch_keys(PathBuf::from(&keys_path));
+    if let Some(log) = flag(args, "--log") {
+        server
+            .set_log(std::path::Path::new(&log))
+            .map_err(|e| format!("{log}: {e}"))?;
+    }
     if agent {
         let mut cfg = AgentConfig::default();
         let files = flag(args, "--files");
@@ -195,7 +228,11 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]".into()),
+        Some("revoke") => match (args.get(1), args.get(2)) {
+            (Some(n), Some(f)) => revoke(n, f),
+            _ => Err("usage: mouli-serve revoke NAME KEYFILE".into()),
+        },
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");

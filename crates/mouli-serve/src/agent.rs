@@ -151,6 +151,7 @@ struct Job {
 
 /// The running agent: a thread that owns the gateway, and the record of who owns which session.
 pub struct Agent {
+    guards: crate::guard::Guards,
     tx: Mutex<Sender<Msg>>,
     owners: Arc<Mutex<Owners>>,
     jobs: Arc<Mutex<Jobs>>,
@@ -333,6 +334,7 @@ impl Agent {
         });
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Agent {
+                guards: crate::guard::Guards::default(),
                 tx: Mutex::new(tx),
                 owners,
                 jobs,
@@ -432,6 +434,13 @@ impl Agent {
                     return fail(w, "invalid", "text is required");
                 };
                 let stream = v.bool("stream").unwrap_or(false);
+                if self.guards.observe(sid, text) == crate::guard::Verdict::Stop {
+                    return fail(
+                        w,
+                        "limit",
+                        "this session keeps repeating the same call; ask for something different",
+                    );
+                }
                 let line = json::obj(vec![
                     ("op", json::s("say")),
                     ("tenant", json::s(&who.tenant)),

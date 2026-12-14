@@ -97,3 +97,10 @@ Off by default. Start with `--agent --web-allow FILE`, where each line of FILE i
 ## Works with the OpenAI client
 
 `crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list, a chat answer, token usage, streaming, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all 11 checks with Llama-3.2-1B (openai 3.68.0).
+
+## Running it for other people (keys, allowances, log, loops)
+
+- **Keys that can be taken back.** `mouli-serve keygen NAME KEYFILE --days 30` makes a key that stops working after 30 days. `mouli-serve revoke NAME KEYFILE` removes one. The server re-reads the key file within two seconds of a change, so a revoked key stops working without a restart. A key file that no longer parses is ignored (the old keys stay and a message is printed), so a typo cannot lock everyone out.
+- **A daily allowance.** `--daily-tokens N` limits each key to N tokens (prompt plus generated) per UTC day. A key that has used its allowance gets 429 `quota_exceeded` with `Retry-After` until the day rolls over; a request that starts under the limit may finish over it. `GET /v1/usage` shows a key its own use, and `/metrics` counts the refusals. Counts are in memory: a restart gives everyone a fresh day.
+- **A request log.** `--log FILE` appends one JSON line per request: time, key name, method, path, status, milliseconds. It never contains request or answer text or the key itself. The file is private to the owner (mode 600).
+- **Stuck agents.** In an agent session, a capability call (a message starting with `/`) repeated five times in a row, or a cycle of two or three different calls repeated three times, is refused with 429 until the session asks for something different. A third repeat in a row only warns. Ordinary chat is never counted.

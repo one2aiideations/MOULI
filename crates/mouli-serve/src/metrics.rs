@@ -13,6 +13,8 @@ pub struct Metrics {
     pub rate_limited: AtomicU64,
     /// Chat requests refused because too many were waiting, or the wait ran out.
     pub busy: AtomicU64,
+    /// Chat requests refused because the key had used its daily token allowance.
+    pub quota_refused: AtomicU64,
     /// Chat generations that finished.
     pub chats_ok: AtomicU64,
     /// Chat generations that failed.
@@ -54,6 +56,11 @@ impl Metrics {
                 "mouli_unauthorized_total",
                 "Requests refused for a bad key.",
                 &self.unauthorized,
+            ),
+            c(
+                "mouli_quota_refused_total",
+                "Chat requests refused for a used-up daily token allowance.",
+                &self.quota_refused,
             ),
             c(
                 "mouli_rate_limited_total",
@@ -120,6 +127,6 @@ mod tests {
         assert!(t.contains("mouli_completion_tokens_total 40\n"));
         assert!(t.contains("mouli_queue_waiting 2\n"));
         assert!(t.contains("# TYPE mouli_models gauge\n"));
-        assert!(t.lines().filter(|l| !l.starts_with('#')).count() == 12);
+        assert!(t.lines().filter(|l| !l.starts_with('#')).count() == 13);
     }
 }
