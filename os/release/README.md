@@ -32,6 +32,6 @@ To check a release, from the release folder: `sha256sum -c 03-Verification/SHA25
 CI builds the folder from the release ISO and uploads it as the `MOULI-OS-Release-v<version>`
 artifact. The version is `MOULI_RELEASE_VERSION` in `.github/workflows/os-image.yml`.
 
-Licence: MOULI's own code is free for distribution (section 1 of `LICENSE.txt`). That says nothing
-about modifying or selling it. If a standard licence such as MIT or Apache-2.0 is wanted, replace
-section 1 and the workspace `license` field (`LicenseRef-MOULI-undecided` in `Cargo.toml`).
+Licence: the repository is AGPL-3.0-or-later (`LICENSE`), with commercial licences available. Section 1
+of this folder's `LICENSE.txt` still carries the older "free for distribution" wording and should be
+brought in line with it before the next release.

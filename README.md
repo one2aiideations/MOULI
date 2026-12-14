@@ -92,10 +92,9 @@ Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-ser
 
 ## Product specifications (no code yet)
 
-`mouli-architecture`, `mouli-chemistry`, `mouli-cloud`, `mouli-commerce`, `mouli-compliance`, `mouli-connect`,
-`mouli-drug`, `mouli-edu`, `mouli-finance`, `mouli-health`, `mouli-insure`, `mouli-intelligence`,
-`mouli-legal`, `mouli-logistics`, `mouli-master-prompts`, `mouli-materials`, `mouli-quantum`, `mouli-solver` and
-`mouli-work` are specification folders only.
+`specs/` holds 19 specification folders (architecture, chemistry, cloud, commerce, compliance, connect, drug,
+edu, finance, health, insure, intelligence, legal, logistics, master-prompts, materials, quantum, solver, work).
+They are plans, not crates, and are not built.
 
 ## Build and test
 
@@ -105,3 +104,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 os/build.sh        # the boot image (needs Buildroot and the musl target; see os/README.md)
 ```
+
+## Licence
+
+MOULI is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). You may use, study and
+change it freely. If you distribute it, sell it, or let others use a modified version over a network (for example
+as a hosted service), you must offer them the complete source of your version under the same licence.
+
+**Commercial licence.** If you want to sell or host MOULI without publishing your changes, a commercial licence is
+available: open an issue titled "Commercial licence" in this repository. Contributions are accepted on the terms
+in [CONTRIBUTING.md](CONTRIBUTING.md), which is what allows the project to offer such licences.
+
+The boot image bundles other software under its own licences (`os/release/LICENSE.txt`).

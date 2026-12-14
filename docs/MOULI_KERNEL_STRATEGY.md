@@ -1,6 +1,6 @@
 # MOULI kernel strategy
 
-Status: plan only. Nothing here is implemented or verified. The repository LICENSE is undecided.
+Status: plan only. Nothing here is implemented or verified. The repository is licensed AGPL-3.0-or-later, with commercial licences available.
 
 ## Decision
 
