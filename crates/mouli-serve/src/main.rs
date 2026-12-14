@@ -155,8 +155,21 @@ fn pull_command(args: &[String]) -> Result<(), String> {
 
 fn serve(args: &[String]) -> Result<(), String> {
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
-    let keys_path = flag(args, "--keys").ok_or("--keys KEYFILE is required")?;
+    let no_auth = args.iter().any(|a| a == "--no-auth");
+    let keys_path = flag(args, "--keys");
+    if keys_path.is_none() && !no_auth {
+        return Err("--keys KEYFILE is required (or --no-auth, for this computer only)".into());
+    }
     let bind = flag(args, "--bind").unwrap_or_else(|| "127.0.0.1:8080".into());
+    if no_auth {
+        let loopback =
+            bind.starts_with("127.") || bind.starts_with("[::1]") || bind.starts_with("localhost:");
+        if !loopback && !args.iter().any(|a| a == "--allow-open-network") {
+            return Err(format!(
+                "--no-auth lets anyone who can reach {bind} use the model; bind to 127.0.0.1, or add --allow-open-network if the network itself is trusted"
+            ));
+        }
+    }
     let mut cfg = Config::default();
     if let Some(p) = flag(args, "--per-minute") {
         cfg.per_minute = p.parse().map_err(|_| "--per-minute must be a number")?;
@@ -177,14 +190,20 @@ fn serve(args: &[String]) -> Result<(), String> {
     if let Some(v) = flag(args, "--queue-total") {
         cfg.queue.total = v.parse().map_err(|_| "--queue-total must be a number")?;
     }
-    let keys = KeyStore::parse(
-        &std::fs::read_to_string(&keys_path).map_err(|e| format!("{keys_path}: {e}"))?,
-    )?;
-    if keys.is_empty() {
-        return Err(format!(
-            "{keys_path} has no keys; make one with `mouli-serve keygen NAME {keys_path}`"
-        ));
-    }
+    let keys = match &keys_path {
+        Some(keys_path) => {
+            let k = KeyStore::parse(
+                &std::fs::read_to_string(keys_path).map_err(|e| format!("{keys_path}: {e}"))?,
+            )?;
+            if k.is_empty() && !no_auth {
+                return Err(format!(
+                    "{keys_path} has no keys; make one with `mouli-serve keygen NAME {keys_path}`"
+                ));
+            }
+            k
+        }
+        None => KeyStore::parse("")?,
+    };
     let mut engine = Engine::open(&PathBuf::from(&models))?;
     if let Some(gb) = flag(args, "--ram-gb") {
         let gb: f64 = gb.parse().map_err(|_| "--ram-gb must be a number")?;
@@ -212,7 +231,13 @@ fn serve(args: &[String]) -> Result<(), String> {
         keys.len()
     );
     let mut server = Server::new(keys, cfg, engine);
-    server.watch_keys(PathBuf::from(&keys_path));
+    if let Some(p) = &keys_path {
+        server.watch_keys(PathBuf::from(p));
+    }
+    if no_auth {
+        server.allow_without_key();
+        eprintln!("mouli-serve: --no-auth: no key is needed; everyone who can reach {bind} uses the model as 'local'");
+    }
     if let Some(log) = flag(args, "--log") {
         server
             .set_log(std::path::Path::new(&log))
@@ -333,4 +358,4 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
+const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR (--keys KEYFILE | --no-auth) [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";

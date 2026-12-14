@@ -107,4 +107,4 @@ box.addEventListener("keydown", (e) => {
 });
 $("connect").onclick = loadModels;
 $("clear").onclick = () => { history = []; log.textContent = ""; note(""); };
-if (keyIn.value) loadModels();
+loadModels(); // with --no-auth no key is needed

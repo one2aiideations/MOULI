@@ -172,6 +172,8 @@ pub struct Server<B: Backend> {
     usage: crate::usage::Usage,
     agent: Option<Agent>,
     fit: Option<FitReport>,
+    /// Who a request with no valid key is, when the server runs without keys (`--no-auth`).
+    open: Option<crate::auth::Entry>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
 }
@@ -356,6 +358,7 @@ impl<B: Backend> Server<B> {
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
             fit: None,
+            open: None,
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
@@ -401,6 +404,20 @@ impl<B: Backend> Server<B> {
             }
             Err(e) => eprintln!("mouli-serve: key file changed but not reloaded: {e}"),
         }
+    }
+
+    /// Lets requests without a valid key in, as the person `local` (tenant `local`, role `user`).
+    /// For a server that only this computer can reach.
+    pub fn allow_without_key(&mut self) {
+        self.open = Some(crate::auth::Entry {
+            name: "local".into(),
+            identity: Some(crate::auth::Identity {
+                tenant: "local".into(),
+                user: "local".into(),
+                role: "user".into(),
+            }),
+            expires: None,
+        });
     }
 
     /// Sets what `GET /v1/fit` answers with (it answers 404 until this is called).
@@ -565,9 +582,14 @@ impl<B: Backend> Server<B> {
         }
         Metrics::add(&self.metrics.requests, 1);
         self.reload_keys();
-        let entry = self.keys.read().ok().and_then(|k| {
-            bearer(req.header("authorization")).and_then(|t| k.lookup_at(t, now).cloned())
-        });
+        let entry = self
+            .keys
+            .read()
+            .ok()
+            .and_then(|k| {
+                bearer(req.header("authorization")).and_then(|t| k.lookup_at(t, now).cloned())
+            })
+            .or_else(|| self.open.clone());
         let Some(entry) = entry else {
             Metrics::add(&self.metrics.unauthorized, 1);
             return reply(
@@ -2484,5 +2506,22 @@ mod tests {
             Echo,
         );
         assert_eq!(call(&off, "GET", "/", None, "", 0).0, 404);
+    }
+
+    #[test]
+    fn without_keys_a_local_server_lets_anyone_in_as_local() {
+        let keys = KeyStore::parse("").unwrap();
+        let mut s = Server::new(keys, Config::default(), Echo);
+        assert_eq!(call(&s, "GET", "/v1/models", None, "", 0).0, 401);
+        s.allow_without_key();
+        assert_eq!(call(&s, "GET", "/v1/models", None, "", 0).0, 200);
+        assert_eq!(
+            call(&s, "GET", "/v1/models", Some("sk-anything"), "", 0).0,
+            200
+        );
+        let (st, t) = call(&s, "POST", "/v1/chat/completions", None, CHAT, 0);
+        assert_eq!(st, 200, "{t}");
+        let (_, u) = call(&s, "GET", "/v1/usage", None, "", 0);
+        assert!(u.contains("tokens_today"), "{u}");
     }
 }
