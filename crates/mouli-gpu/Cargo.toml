@@ -1,0 +1,18 @@
+[package]
+name = "mouli-gpu"
+version = "0.1.0"
+description = "GPU backend for the MOULI engine: weight-matrix products as compute shaders (Vulkan, Metal, DX12)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mouli_gpu"
+path = "src/lib.rs"
+
+[dependencies]
+mouli-llm = { path = "../mouli-llm" }
+wgpu = { version = "22.1", default-features = false, features = ["wgsl"] }
+
+[lints]
+workspace = true
