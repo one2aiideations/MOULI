@@ -3022,6 +3022,78 @@ pub mod quant {
             f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
         }
 
+        /// Q2_K: 16 groups of 16 two-bit values, each group with a 4-bit scale and 4-bit minimum.
+        pub(crate) fn q2_k(bytes: &[u8], out: &mut [f32]) {
+            for (b, y) in bytes
+                .chunks_exact(sz(84))
+                .zip(out.chunks_exact_mut(sz(256)))
+            {
+                let (d, dmin) = (h(b, 80), h(b, 82));
+                let (scales, qs) = (&b[0..16], &b[16..80]);
+                let mut is = 0;
+                let mut at = 0;
+                for half in 0..2 {
+                    let q = &qs[half * 32..half * 32 + 32];
+                    for shift in [0, 2, 4, 6] {
+                        for part in 0..2 {
+                            let sc = scales[is];
+                            is += 1;
+                            let (dl, ml) = (d * f32::from(sc & 0xf), dmin * f32::from(sc >> 4));
+                            for l in 0..16 {
+                                let v = (q[part * 16 + l] >> shift) & 3;
+                                y[at] = dl * f32::from(v) - ml;
+                                at += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Q3_K: 16 groups of 16 three-bit values (two bits plus a high-bit mask), each group
+        /// with a signed 6-bit scale.
+        pub(crate) fn q3_k(bytes: &[u8], out: &mut [f32]) {
+            for (b, y) in bytes
+                .chunks_exact(sz(110))
+                .zip(out.chunks_exact_mut(sz(256)))
+            {
+                let d_all = h(b, 108);
+                let (hmask, qs, packed) = (&b[0..32], &b[32..96], &b[96..108]);
+                // Sixteen 6-bit scales, packed as low four bits in the first eight bytes and
+                // high two bits in the last four.
+                let mut sc = [0i32; 16];
+                for (j, s) in sc.iter_mut().enumerate() {
+                    let low = if j < 8 {
+                        packed[j] & 0xf
+                    } else {
+                        packed[j - 8] >> 4
+                    };
+                    let high = (packed[8 + j % 4] >> (2 * (j / 4))) & 3;
+                    *s = i32::from(low | (high << 4)) - 32;
+                }
+                let mut is = 0;
+                let mut at = 0;
+                let mut mask = 1u8;
+                for half in 0..2 {
+                    let q = &qs[half * 32..half * 32 + 32];
+                    for shift in [0, 2, 4, 6] {
+                        for part in 0..2 {
+                            let dl = d_all * sc[is] as f32;
+                            is += 1;
+                            for l in 0..16 {
+                                let i = part * 16 + l;
+                                let low = i32::from((q[i] >> shift) & 3);
+                                let off = if hmask[i] & mask != 0 { 0 } else { 4 };
+                                y[at] = dl * (low - off) as f32;
+                                at += 1;
+                            }
+                        }
+                        mask <<= 1;
+                    }
+                }
+            }
+        }
+
         pub(crate) fn q4_k(bytes: &[u8], out: &mut [f32]) {
             for (b, y) in bytes
                 .chunks_exact(sz(144))
@@ -3113,6 +3185,46 @@ pub mod quant {
                     b[8 + j] = (sc[j + 4] & 0xf) | ((m[j + 4] & 0xf) << 4);
                 }
                 b
+            }
+
+            #[test]
+            fn q2_k_blocks_follow_the_documented_layout() {
+                let mut b = [0u8; 84];
+                b[0..16].fill(0x31); // scale 1, minimum 3
+                b[16..80].fill(0b1110_0100); // the values 0, 1, 2, 3 at shifts 0, 2, 4, 6
+                b[80..82].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+                b[82..84].copy_from_slice(&0x3c00u16.to_le_bytes()); // dmin = 1
+                let mut y = [0.0f32; 256];
+                q2_k(&b, &mut y);
+                for half in 0..2 {
+                    for (k, want) in [-3.0, -2.0, -1.0, 0.0].into_iter().enumerate() {
+                        let at = half * 128 + k * 32;
+                        assert!(y[at..at + 32].iter().all(|v| *v == want), "{half} {k}");
+                    }
+                }
+            }
+
+            #[test]
+            fn q3_k_blocks_follow_the_documented_layout() {
+                let mut b = [0u8; 110];
+                b[32..96].fill(0b1110_0100);
+                b[96..104].fill(0x22); // low four bits of every scale: 2
+                b[104..108].fill(0xaa); // high two bits of every scale: 2, so 34 - 32 = 2
+                b[108..110].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+                let mut y = [0.0f32; 256];
+                b[0..32].fill(0xff); // every high bit set: no offset
+                q3_k(&b, &mut y);
+                for half in 0..2 {
+                    for (k, want) in [0.0, 2.0, 4.0, 6.0].into_iter().enumerate() {
+                        let at = half * 128 + k * 32;
+                        assert!(y[at..at + 32].iter().all(|v| *v == want), "{half} {k}");
+                    }
+                }
+                b[0..32].fill(0); // no high bits: each value is 4 lower
+                q3_k(&b, &mut y);
+                assert_eq!(y[0], -8.0);
+                assert_eq!(y[32], -6.0);
+                assert_eq!(y[96], -2.0);
             }
 
             #[test]
@@ -3531,6 +3643,8 @@ pub mod quant {
                 | GgmlType::Q5_0
                 | GgmlType::Q5_1
                 | GgmlType::Q8_0
+                | GgmlType::Q2_K
+                | GgmlType::Q3_K
                 | GgmlType::Q4_K
                 | GgmlType::Q5_K
                 | GgmlType::Q6_K
@@ -3570,6 +3684,8 @@ pub mod quant {
             GgmlType::Q5_0 => legacy::q5_0(bytes, out),
             GgmlType::Q5_1 => legacy::q5_1(bytes, out),
             GgmlType::Q8_0 => legacy::q8_0(bytes, out),
+            GgmlType::Q2_K => kquant::q2_k(bytes, out),
+            GgmlType::Q3_K => kquant::q3_k(bytes, out),
             GgmlType::Q4_K => kquant::q4_k(bytes, out),
             GgmlType::Q5_K => kquant::q5_k(bytes, out),
             GgmlType::Q6_K => kquant::q6_k(bytes, out),
@@ -5041,12 +5157,13 @@ pub mod quant {
         #[test]
         fn support_table() {
             assert!(is_supported(GgmlType::Q4_K));
-            assert!(!is_supported(GgmlType::Q2_K));
+            assert!(is_supported(GgmlType::Q2_K));
+            assert!(is_supported(GgmlType::Q3_K));
             assert!(!is_supported(GgmlType::I32));
             let mut out = [0.0f32; 256];
             assert_eq!(
-                dequantize(GgmlType::Q2_K, &[0; 84], &mut out),
-                Err(QuantError::Unsupported(GgmlType::Q2_K))
+                dequantize(GgmlType::Q8_K, &[0; 292], &mut out),
+                Err(QuantError::Unsupported(GgmlType::Q8_K))
             );
         }
 
