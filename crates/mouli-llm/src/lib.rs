@@ -3841,14 +3841,7 @@ pub mod quant {
         out: &mut [f32],
     ) -> Result<(), QuantError> {
         if let Some(a) = acts {
-            for (r, o) in out.iter_mut().enumerate() {
-                int8::row_dots(
-                    ty,
-                    &bytes[r * row_bytes..(r + 1) * row_bytes],
-                    std::slice::from_ref(a),
-                    std::slice::from_mut(o),
-                );
-            }
+            int8::rows_dots(ty, bytes, row_bytes, std::slice::from_ref(a), out);
             return Ok(());
         }
         // The common formats are multiplied straight from their packed form; the rest are
@@ -4308,7 +4301,6 @@ pub mod quant {
         #[cfg(target_arch = "x86_64")]
         #[allow(unsafe_code)]
         mod simd {
-            use super::super::kquant::scale_min;
             use super::{h, Acts, BLOCK};
             use std::arch::x86_64::{
                 __m128, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
@@ -4334,11 +4326,18 @@ pub mod quant {
                 if nb == 0 || !available() {
                     return false;
                 }
+                // The Q4_K kernel reads each input's blocks through raw pointers.
+                if acts
+                    .iter()
+                    .any(|a| a.q.len() < nb * BLOCK || a.s32.len() < nb * 8)
+                {
+                    return false;
+                }
                 // SAFETY: AVX2 was just confirmed; the pointers below stay inside `raw` and
                 // the blocks of each input vector.
                 unsafe {
                     if q4 {
-                        row_q4_k(raw, acts, out);
+                        rows_q4_k(raw, raw.len(), 1, acts, out);
                     } else {
                         row_q6_k(raw, acts, out);
                     }
@@ -4396,21 +4395,18 @@ pub mod quant {
                 let na = acts.len();
                 let mut col = 0;
                 while col < na {
-                    let left = na - col;
-                    if left >= TILE {
-                        q4_k_tile::<TILE>(
-                            raw,
-                            row_bytes,
-                            nrows,
-                            &acts[col..col + TILE],
-                            out,
-                            na,
-                            col,
-                        );
-                        col += TILE;
-                    } else {
-                        q4_k_tile::<1>(raw, row_bytes, nrows, &acts[col..=col], out, na, col);
-                        col += 1;
+                    macro_rules! tile {
+                        ($g:literal) => {{
+                            let end = col + $g;
+                            q4_k_tile::<$g>(raw, row_bytes, nrows, &acts[col..end], out, na, col);
+                            col = end;
+                        }};
+                    }
+                    match na - col {
+                        n if n >= TILE => tile!(8),
+                        4..=7 => tile!(4),
+                        2..=3 => tile!(2),
+                        _ => tile!(1),
                     }
                 }
             }
@@ -4634,6 +4630,7 @@ pub mod quant {
             }
 
             /// Integer sum of `scale * q * x` over a Q4_K block, as eight lanes still to be added.
+            #[cfg(test)]
             #[target_feature(enable = "avx2")]
             unsafe fn q4_k_lanes_with(
                 w: &[__m256i; 8],
@@ -4659,58 +4656,25 @@ pub mod quant {
                 q4_k_lanes_with(&w, q, &scv)
             }
 
-            /// Q4_K scales and minimums of block `b`, per 32-value run.
+            /// Q4_K scales and minimums of block `b`, per 32-value run. The twelve packed bytes
+            /// are unpacked four at a time with masks (the same arithmetic as `scale_min`).
             fn q4_scales(b: &[u8; 144]) -> ([i16; 8], [i32; 8]) {
-                let mut sc = [0i16; 8];
-                let mut mn = [0i32; 8];
-                for j in 0..8 {
-                    let (s, m) = scale_min(j, &b[4..16]);
-                    sc[j] = i16::from(s);
-                    mn[j] = i32::from(m);
-                }
+                const K1: u32 = 0x3f3f_3f3f;
+                const K2: u32 = 0x0f0f_0f0f;
+                const K3: u32 = 0x0303_0303;
+                let rd = |i: usize| {
+                    u32::from_le_bytes([b[4 + 4 * i], b[5 + 4 * i], b[6 + 4 * i], b[7 + 4 * i]])
+                };
+                let (u0, u1, u2) = (rd(0), rd(1), rd(2));
+                let scales = [u0 & K1, (u2 & K2) | (((u0 >> 6) & K3) << 4)];
+                let mins = [u1 & K1, ((u2 >> 4) & K2) | (((u1 >> 6) & K3) << 4)];
+                let sc = std::array::from_fn(|j| i16::from(scales[j / 4].to_le_bytes()[j % 4]));
+                let mn = std::array::from_fn(|j| i32::from(mins[j / 4].to_le_bytes()[j % 4]));
                 (sc, mn)
             }
 
             /// Inputs handled together, so a block's scales are decoded once for all of them.
             const GROUP: usize = 8;
-
-            #[target_feature(enable = "avx2")]
-            unsafe fn row_q4_k(raw: &[u8], acts: &[&Acts], out: &mut [f32]) {
-                for (group, outs) in acts.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-                    let mut facc = [_mm256_setzero_ps(); GROUP];
-                    let mut mtot = [0.0f32; GROUP];
-                    for (bi, b) in raw.as_chunks::<144>().0.iter().enumerate() {
-                        let (sc, mn) = q4_scales(b);
-                        let (d, dmin) = (h(b, 0), h(b, 2));
-                        let w = q4_k_unpack(b);
-                        let scv: [__m256i; 8] = std::array::from_fn(|j| _mm256_set1_epi16(sc[j]));
-                        for (k, a) in group.iter().enumerate() {
-                            let Ok(q) =
-                                <&[i8; BLOCK]>::try_from(&a.q[bi * BLOCK..(bi + 1) * BLOCK])
-                            else {
-                                continue;
-                            };
-                            let lanes = q4_k_lanes_with(&w, q, &scv);
-                            facc[k] = _mm256_add_ps(
-                                facc[k],
-                                _mm256_mul_ps(
-                                    _mm256_cvtepi32_ps(lanes),
-                                    _mm256_set1_ps(a.d[bi] * d),
-                                ),
-                            );
-                            let sums = &a.sums[bi * 16..bi * 16 + 16];
-                            let mut msum = 0i32;
-                            for j in 0..8 {
-                                msum += mn[j] * (sums[2 * j] + sums[2 * j + 1]);
-                            }
-                            mtot[k] += a.d[bi] * dmin * msum as f32;
-                        }
-                    }
-                    for (k, o) in outs.iter_mut().enumerate() {
-                        *o = hsum_f(facc[k]) - mtot[k];
-                    }
-                }
-            }
 
             /// Integer sum of `q * x` (with scales) over a Q6_K block, before the -32 offset
             /// is removed, as eight lanes; and the integer amount to take off.
@@ -4811,6 +4775,24 @@ pub mod quant {
                 fn rand(state: &mut u32) -> u8 {
                     *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                     (*state >> 24) as u8
+                }
+
+                #[test]
+                fn masked_scale_decoding_matches_scale_min() {
+                    use super::super::super::kquant::scale_min;
+                    let mut seed = 7u32;
+                    for _ in 0..500 {
+                        let mut b = [0u8; 144];
+                        for x in b.iter_mut() {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            *x = (seed >> 24) as u8;
+                        }
+                        let (sc, mn) = q4_scales(&b);
+                        for j in 0..8 {
+                            let (s, m) = scale_min(j, &b[4..16]);
+                            assert_eq!((sc[j], mn[j]), (i16::from(s), i32::from(m)));
+                        }
+                    }
                 }
 
                 #[test]
