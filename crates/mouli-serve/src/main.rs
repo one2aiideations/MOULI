@@ -6,7 +6,7 @@
 //!                                          With tenant, user and role the key may also use /v1/agent/
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
-//!                   [--ram-gb N] [--context N]
+//!                   [--ram-gb N] [--context N] [--stream]
 //!                   [--agent [--files DIR] [--state DIR]]
 //! ```
 
@@ -87,6 +87,9 @@ fn serve(args: &[String]) -> Result<(), String> {
         let gb: f64 = gb.parse().map_err(|_| "--ram-gb must be a number")?;
         engine.set_memory(Budget::ram_only((gb * (1u64 << 30) as f64) as u64));
     }
+    if args.iter().any(|a| a == "--stream") {
+        engine.allow_streaming(true);
+    }
     if let Some(n) = flag(args, "--context") {
         engine.set_cache_tokens(n.parse().map_err(|_| "--context must be a whole number")?);
     }
@@ -156,7 +159,7 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--agent [--files DIR] [--state DIR]]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");
