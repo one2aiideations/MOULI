@@ -68,6 +68,7 @@ pub struct Entry {
 fn plain(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
+        && !s.starts_with('.')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
@@ -233,6 +234,9 @@ mod tests {
             format!("a {h} t u\n"),
             format!("a {h} t u r x\n"),
             format!("a {h} t u bad/role\n"),
+            format!("a {h} .. u r\n"),
+            format!("a {h} t .hidden r\n"),
+            format!(".dot {h}\n"),
         ] {
             assert!(KeyStore::parse(&bad).is_err(), "{bad}");
         }

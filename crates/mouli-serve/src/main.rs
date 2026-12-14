@@ -5,13 +5,15 @@
 //!                                          print a new key once; add its hash to KEYFILE.
 //!                                          With tenant, user and role the key may also use /v1/agent/
 //!                                          as that person
-//! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60] [--agent]
+//! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
+//!                   [--agent [--files DIR]]
 //! ```
 
 use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
 use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
 use mouli_serve::engine::Engine;
+use mouli_serve::tools::Files;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
@@ -87,10 +89,18 @@ fn serve(args: &[String]) -> Result<(), String> {
     );
     let mut server = Server::new(keys, cfg, engine);
     if agent {
-        server.enable_agent(&AgentConfig::default());
-        eprintln!(
-            "mouli-serve: agent endpoints on (roles user, approver, admin; no tools installed yet)"
-        );
+        let mut cfg = AgentConfig::default();
+        let files = flag(args, "--files");
+        if let Some(dir) = files.clone() {
+            // Everyone who may chat may also use files; approvers keep only `approve`.
+            for (_, perms) in cfg.roles.iter_mut().filter(|(r, _)| r != "approver") {
+                perms.push("files.*".into());
+            }
+            cfg.apps = Arc::new(move || vec![Box::new(Files::new(PathBuf::from(&dir)))]);
+        }
+        server.enable_agent(&cfg);
+        let tools = if files.is_some() { "files" } else { "none" };
+        eprintln!("mouli-serve: agent endpoints on (roles user, approver, admin; tools: {tools})");
     }
     let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
@@ -130,7 +140,7 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent [--files DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");

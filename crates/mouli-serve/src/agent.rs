@@ -47,7 +47,7 @@ pub struct AgentConfig {
     /// application capabilities.
     pub roles: Vec<(String, Vec<String>)>,
     /// Builds the applications (tools) the agent may call. None are built in.
-    pub apps: fn() -> Vec<Box<dyn Application>>,
+    pub apps: Arc<dyn Fn() -> Vec<Box<dyn Application>> + Send + Sync>,
     /// Longest answer the model is asked for in a chat turn.
     pub max_tokens: usize,
 }
@@ -62,7 +62,7 @@ impl Default for AgentConfig {
                 own("approver", &["approve"]),
                 own("admin", &["chat", "approve"]),
             ],
-            apps: Vec::new,
+            apps: Arc::new(Vec::new),
             max_tokens: 512,
         }
     }
@@ -181,7 +181,7 @@ impl Agent {
             for n in &names {
                 ws.add_model(ModelEntry::new(n, "local", true, &["text"], 4096, 0, 50));
             }
-            for app in (cfg.apps)() {
+            for app in (cfg.apps.as_ref())() {
                 if let Err(e) = ws.register_app(app) {
                     eprintln!("mouli-serve: an application was refused: {e}");
                 }

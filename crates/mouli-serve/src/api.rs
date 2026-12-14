@@ -866,7 +866,7 @@ mod tests {
                     vec!["chat".into(), "notes.*".into(), "approve".into()],
                 ),
             ],
-            apps: || vec![Box::new(Notes)],
+            apps: Arc::new(|| vec![Box::new(Notes)]),
             max_tokens: 64,
         });
         s
@@ -1123,6 +1123,84 @@ mod tests {
             st == 502 && t.contains("Bad Gateway") && t.contains("the model failed"),
             "{st} {t}"
         );
+    }
+
+    #[test]
+    fn files_work_through_the_agent_with_tenants_apart_and_delete_needing_approval() {
+        use crate::auth::{key_line_for, Identity};
+        let root = std::env::temp_dir().join(format!("mouli-serve-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let who = |t: &str, u: &str, r: &str| Identity {
+            tenant: t.into(),
+            user: u.into(),
+            role: r.into(),
+        };
+        let keys = [
+            key_line_for("ann", "sk-ann", &who("acme", "ann", "user")),
+            key_line_for("bob", "sk-bob", &who("acme", "bob", "approver")),
+            key_line_for("dan", "sk-dan", &who("other", "dan", "user")),
+        ]
+        .join("\n");
+        let mut s = Server::new(KeyStore::parse(&keys).unwrap(), Config::default(), Echo);
+        let dir = root.clone();
+        s.enable_agent(&AgentConfig {
+            roles: vec![
+                ("user".into(), vec!["chat".into(), "files.*".into()]),
+                ("approver".into(), vec!["approve".into()]),
+            ],
+            apps: Arc::new(move || vec![Box::new(crate::tools::Files::new(&dir))]),
+            max_tokens: 64,
+        });
+        let say = |key: &str, sid: &str, text: &str| {
+            let body = json::obj(vec![("text", json::s(text))]).to_json();
+            call(
+                &s,
+                "POST",
+                &format!("/v1/agent/sessions/{sid}/messages"),
+                Some(key),
+                &body,
+                0,
+            )
+        };
+        let ann = open_session(&s, "sk-ann");
+        let dan = open_session(&s, "sk-dan");
+        let (st, t) = say(
+            "sk-ann",
+            &ann,
+            "/files.write path=plan.txt text=\"launch on friday\"",
+        );
+        assert!(st == 200 && t.contains("wrote plan.txt (16 bytes)"), "{t}");
+        let (_, t) = say("sk-ann", &ann, "/files.read path=plan.txt");
+        assert!(t.contains("launch on friday"), "{t}");
+        // Another tenant sees nothing, and cannot reach it by name or by a path trick.
+        let (_, t) = say("sk-dan", &dan, "/files.list");
+        assert!(t.contains("(no files)"), "{t}");
+        let (st, t) = say("sk-dan", &dan, "/files.read path=plan.txt");
+        assert_eq!(st, 404, "{t}");
+        let (st, t) = say("sk-ann", &ann, "/files.read path=../other/x");
+        assert_eq!(st, 400, "{t}");
+        // Delete waits for another person; the file is still there until bob says yes.
+        let (_, t) = say("sk-ann", &ann, "/files.delete path=plan.txt");
+        let v = json::parse(body_of(&t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        assert_eq!(ev[0].str("event"), Some("approval"), "{t}");
+        let aid = ev[0].str("approval").unwrap();
+        assert!(say("sk-ann", &ann, "/files.read path=plan.txt")
+            .1
+            .contains("launch on friday"));
+        let (st, t) = call(
+            &s,
+            "POST",
+            &format!("/v1/agent/approvals/{aid}/decision"),
+            Some("sk-bob"),
+            r#"{"approve":true}"#,
+            0,
+        );
+        assert!(st == 200 && t.contains("deleted plan.txt"), "{t}");
+        assert_eq!(say("sk-ann", &ann, "/files.read path=plan.txt").0, 404);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
