@@ -104,6 +104,9 @@ impl Default for Config {
     }
 }
 
+/// Produces the JSON body of `GET /v1/fit`.
+pub type FitReport = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// The server: keys, limits and one backend. Share it between connection threads.
 pub struct Server<B: Backend> {
     keys: KeyStore,
@@ -112,6 +115,7 @@ pub struct Server<B: Backend> {
     gate: Arc<Gate>,
     metrics: Arc<Metrics>,
     agent: Option<Agent>,
+    fit: Option<FitReport>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
 }
@@ -226,9 +230,15 @@ impl<B: Backend> Server<B> {
             cfg,
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
+            fit: None,
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Sets what `GET /v1/fit` answers with (it answers 404 until this is called).
+    pub fn set_fit(&mut self, report: FitReport) {
+        self.fit = Some(report);
     }
 
     /// Turns on the agent endpoints (`/v1/agent/...`), using this server's model backend. When
@@ -311,7 +321,7 @@ impl<B: Backend> Server<B> {
         let known = agent_path
             || matches!(
                 req.path.as_str(),
-                "/v1/models" | "/v1/chat/completions" | "/metrics"
+                "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/fit"
             );
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
@@ -379,6 +389,10 @@ impl<B: Backend> Server<B> {
                 ]);
                 http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
             }
+            ("GET", "/v1/fit") => match self.fit.as_ref() {
+                Some(f) => http::write_response(w, 200, json_type, f().as_bytes(), &[]),
+                None => reply(w, 404, "not_found", "this server does not report fit", &[]),
+            },
             ("GET", "/metrics") => {
                 let models = self.backend.lock().map_or(0, |b| b.models().len());
                 let text = self.metrics.render(self.gate.waiting(), models);
@@ -390,6 +404,7 @@ impl<B: Backend> Server<B> {
                     &[],
                 )
             }
+            (_, "/v1/fit") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             ("POST", "/v1/chat/completions") => self.chat(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),

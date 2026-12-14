@@ -15,6 +15,7 @@ use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
 use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
 use mouli_serve::engine::Engine;
+use mouli_serve::fit;
 use mouli_serve::tools::Files;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -66,6 +67,38 @@ fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream]`: will it run here?
+fn fit_command(args: &[String]) -> Result<(), String> {
+    let target = args
+        .first()
+        .ok_or("fit needs a .gguf file or a folder of them")?;
+    let gib = |v: f64| (v * (1u64 << 30) as f64) as u64;
+    let num = |name: &str| -> Result<Option<f64>, String> {
+        flag(args, name)
+            .map(|v| {
+                v.parse::<f64>()
+                    .map_err(|_| format!("{name} must be a number"))
+            })
+            .transpose()
+    };
+    let mut budget = match num("--ram-gb")? {
+        Some(gb) => Budget::ram_only(gib(gb)),
+        None => Budget::detect_ram().ok_or("cannot read this machine's memory; give --ram-gb")?,
+    };
+    if let Some(gb) = num("--gpu-gb")? {
+        budget.gpu = Some(gib(gb));
+    }
+    budget.stream_from_disk = args.iter().any(|a| a == "--stream");
+    let context = num("--context")?.map(|c| c as usize);
+    let mut speed = fit::measured_speed();
+    if let Some(g) = num("--gpu-gbps")? {
+        speed.gpu_gbps = Some(g);
+    }
+    let rows = fit::check_all(&PathBuf::from(target), &budget, &speed, context)?;
+    print!("{}", fit::table(&rows, &budget, &speed));
+    Ok(())
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
     let keys_path = flag(args, "--keys").ok_or("--keys KEYFILE is required")?;
@@ -100,6 +133,15 @@ fn serve(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--stream") {
         engine.allow_streaming(true);
     }
+    let fit_budget = match flag(args, "--ram-gb") {
+        Some(gb) => {
+            Budget::ram_only((gb.parse::<f64>().unwrap_or(0.0) * (1u64 << 30) as f64) as u64)
+        }
+        None => Budget::detect_ram().unwrap_or_else(|| Budget::ram_only(8 << 30)),
+    };
+    let fit_dir = PathBuf::from(&models);
+    let fit_stream = args.iter().any(|a| a == "--stream");
+    let fit_context = flag(args, "--context").and_then(|c| c.parse::<usize>().ok());
     if let Some(n) = flag(args, "--context") {
         engine.set_cache_tokens(n.parse().map_err(|_| "--context must be a whole number")?);
     }
@@ -110,6 +152,23 @@ fn serve(args: &[String]) -> Result<(), String> {
         keys.len()
     );
     let mut server = Server::new(keys, cfg, engine);
+    // Planned once, on the first request: reading headers and timing memory takes under a second.
+    let cached: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+    server.set_fit(Arc::new(move || {
+        cached
+            .get_or_init(|| {
+                let speed = fit::measured_speed();
+                let mut budget = fit_budget.clone();
+                budget.stream_from_disk = fit_stream;
+                match fit::check_all(&fit_dir, &budget, &speed, fit_context) {
+                    Ok(rows) => fit::to_json(&rows, &budget, &speed),
+                    Err(e) => {
+                        format!("{{\"error\":{{\"type\":\"server_error\",\"message\":{e:?}}}}}")
+                    }
+                }
+            })
+            .clone()
+    }));
     if agent {
         let mut cfg = AgentConfig::default();
         let files = flag(args, "--files");
@@ -166,10 +225,11 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("keygen") => match (args.get(1), args.get(2)) {
             (Some(n), Some(f)) => keygen(n, f, &args[3..]),
-            _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
+            _ => Err("usage: mouli-serve fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--state DIR]]".into()),
+        Some("fit") => fit_command(&args[1..]),
+        _ => Err("usage: mouli-serve fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");
