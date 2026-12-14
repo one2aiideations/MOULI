@@ -24,7 +24,9 @@
 use crate::api::{Backend, ChatRequest, Role};
 use crate::auth::Identity;
 use crate::http::{self, Request};
+use crate::jobs::{Jobs, Outcome, MAX_RESULT};
 use crate::store::{Owners, Store};
+use mouli_agentic::jobs::schedule::Schedule;
 use mouli_interface::capability::Application;
 use mouli_interface::routing::{ModelEntry, Route};
 use mouli_interface::workflow::Limits;
@@ -35,7 +37,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long to wait for the next event before giving up on a request.
 const EVENT_WAIT: Duration = Duration::from_secs(600);
@@ -125,6 +127,14 @@ impl<B: Backend> GatewayBackend for Bridge<B> {
     }
 }
 
+/// What the agent thread is told.
+enum Msg {
+    /// A line for the gateway.
+    Line(Job),
+    /// The job table changed: write it to disk.
+    SaveJobs,
+}
+
 struct Job {
     line: String,
     out: Sender<String>,
@@ -134,8 +144,15 @@ struct Job {
 
 /// The running agent: a thread that owns the gateway, and the record of who owns which session.
 pub struct Agent {
-    tx: Mutex<Sender<Job>>,
+    tx: Mutex<Sender<Msg>>,
     owners: Arc<Mutex<Owners>>,
+    jobs: Arc<Mutex<Jobs>>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Session and approval ids in a path: plain characters only, so they can never alter a request.
@@ -180,10 +197,12 @@ impl Agent {
         models: &[String],
         cfg: &AgentConfig,
     ) -> Result<Agent, String> {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let owners: Arc<Mutex<Owners>> = Arc::new(Mutex::new(Owners::new()));
+        let jobs: Arc<Mutex<Jobs>> = Arc::new(Mutex::new(Jobs::new()));
         let (cfg, names, shared_owners) = (cfg.clone(), models.to_vec(), Arc::clone(&owners));
+        let shared_jobs = Arc::clone(&jobs);
         std::thread::spawn(move || {
             let built = (|| {
                 let mut ws = Workspace::new(Policy::default(), Limits::default())
@@ -206,6 +225,10 @@ impl Agent {
                         let loaded = store.restore(&mut ws)?;
                         if let Ok(mut o) = shared_owners.lock() {
                             *o = loaded;
+                        }
+                        let saved = store.restore_jobs(unix_now())?;
+                        if let Ok(mut j) = shared_jobs.lock() {
+                            *j = saved;
                         }
                         Some(store)
                     }
@@ -243,31 +266,67 @@ impl Agent {
                     return;
                 }
             }
-            let _ = ready_tx.send(Ok(()));
-            for job in rx {
-                let mut session = None;
-                gw.handle(&job.line, &mut |l| {
-                    if job.owner.is_some() && session.is_none() {
-                        session = json::parse(&l)
-                            .ok()
-                            .and_then(|v| v.str("session").map(str::to_string));
-                    }
-                    let _ = job.out.send(l);
-                });
-                // The owner is recorded here, before the reply is complete, so a saved session
-                // never lacks its owner.
-                if let (Some(sid), Some(who)) = (session, job.owner) {
-                    if let Ok(mut o) = shared_owners.lock() {
-                        o.insert(sid, who);
+            let save_jobs = |store: &mut Option<Store>| {
+                if let (Some(st), Ok(j)) = (store, shared_jobs.lock()) {
+                    if let Err(e) = st.save_jobs(&j) {
+                        eprintln!("mouli-serve: could not save the jobs: {e}");
                     }
                 }
-                save(&mut store, &gw);
+            };
+            save_jobs(&mut store);
+            let _ = ready_tx.send(Ok(()));
+            loop {
+                // A person's request always goes before a scheduled job.
+                let now = unix_now();
+                let next = shared_jobs.lock().ok().and_then(|j| j.next_wake());
+                let wait = match next {
+                    Some(t) => Duration::from_secs(t.saturating_sub(now).min(60)),
+                    None => Duration::from_secs(60),
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(Msg::Line(job)) => {
+                        let mut session = None;
+                        gw.handle(&job.line, &mut |l| {
+                            if job.owner.is_some() && session.is_none() {
+                                session = json::parse(&l)
+                                    .ok()
+                                    .and_then(|v| v.str("session").map(str::to_string));
+                            }
+                            let _ = job.out.send(l);
+                        });
+                        // The owner is recorded here, before the reply is complete, so a saved
+                        // session never lacks its owner.
+                        if let (Some(sid), Some(who)) = (session, job.owner) {
+                            if let Ok(mut o) = shared_owners.lock() {
+                                o.insert(sid, who);
+                            }
+                        }
+                        save(&mut store, &gw);
+                    }
+                    Ok(Msg::SaveJobs) => save_jobs(&mut store),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let due = shared_jobs
+                            .lock()
+                            .ok()
+                            .and_then(|mut j| j.take_due(unix_now()));
+                        if let Some(due) = due {
+                            let (outcome, text) = run_job(&mut gw, &due);
+                            if let Ok(mut j) = shared_jobs.lock() {
+                                j.finish(due.id, unix_now(), outcome, &text);
+                            }
+                            save(&mut store, &gw);
+                            save_jobs(&mut store);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Agent {
                 tx: Mutex::new(tx),
                 owners,
+                jobs,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the agent thread stopped while starting".into()),
@@ -276,8 +335,18 @@ impl Agent {
 
     fn submit(&self, line: String, owner: Option<(String, String)>) -> Option<Receiver<String>> {
         let (out, rx) = mpsc::channel();
-        self.tx.lock().ok()?.send(Job { line, out, owner }).ok()?;
+        self.tx
+            .lock()
+            .ok()?
+            .send(Msg::Line(Job { line, out, owner }))
+            .ok()?;
         Some(rx)
+    }
+
+    fn save_jobs(&self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(Msg::SaveJobs);
+        }
     }
 
     fn owns(&self, sid: &str, who: &Identity) -> bool {
@@ -388,6 +457,78 @@ impl Agent {
                 };
                 respond(w, &collect(&rx))
             }
+            ["jobs"] => match req.method.as_str() {
+                "POST" => {
+                    let v = match body() {
+                        Ok(v) => v,
+                        Err(m) => return fail(w, "invalid", &m),
+                    };
+                    let now = unix_now();
+                    let schedule = match schedule_from(&v, now) {
+                        Ok(s) => s,
+                        Err(m) => return fail(w, "invalid", &m),
+                    };
+                    let text = v.str("text").unwrap_or("");
+                    let added =
+                        self.jobs
+                            .lock()
+                            .map_err(|_| "busy".to_string())
+                            .and_then(|mut j| {
+                                j.add((&who.tenant, &who.user, &who.role), text, schedule, now)
+                            });
+                    match added {
+                        Ok(id) => {
+                            self.save_jobs();
+                            http::write_response(
+                                w,
+                                201,
+                                "application/json",
+                                json::obj(vec![("id", Value::Num(id as f64))])
+                                    .to_json()
+                                    .as_bytes(),
+                                &[],
+                            )
+                        }
+                        Err(m) => fail(w, "limit", &m),
+                    }
+                }
+                "GET" => {
+                    let list: Vec<Value> = self.jobs.lock().map_or_else(
+                        |_| Vec::new(),
+                        |j| {
+                            j.list(&who.tenant, &who.user)
+                                .into_iter()
+                                .map(job_json)
+                                .collect()
+                        },
+                    );
+                    http::write_response(
+                        w,
+                        200,
+                        "application/json",
+                        json::obj(vec![("jobs", Value::Arr(list))])
+                            .to_json()
+                            .as_bytes(),
+                        &[],
+                    )
+                }
+                _ => wrong_method(w, "GET, POST"),
+            },
+            ["jobs", id] => {
+                if req.method != "DELETE" {
+                    return wrong_method(w, "DELETE");
+                }
+                let removed = id.parse::<u64>().is_ok_and(|id| {
+                    self.jobs
+                        .lock()
+                        .is_ok_and(|mut j| j.remove(id, &who.tenant, &who.user))
+                });
+                if !removed {
+                    return fail(w, "not_found", "no such job");
+                }
+                self.save_jobs();
+                http::write_response(w, 200, "application/json", b"{\"removed\":true}", &[])
+            }
             ["approvals", aid, "decision"] => {
                 if req.method != "POST" {
                     return wrong_method(w, "POST");
@@ -420,6 +561,143 @@ impl Agent {
             _ => fail(w, "not_found", "no such endpoint"),
         }
     }
+}
+
+fn number(v: &Value, key: &str) -> Option<f64> {
+    match v.get(key) {
+        Some(Value::Num(n)) if n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
+/// The schedule a request asks for: exactly one of `every_seconds`, `daily_at` ("HH:MM", with an
+/// optional `utc_offset_minutes`) or `at` (Unix seconds).
+fn schedule_from(v: &Value, now: u64) -> Result<Schedule, String> {
+    let every = number(v, "every_seconds");
+    let daily = v.str("daily_at");
+    let once = number(v, "at");
+    match (every, daily, once) {
+        (Some(p), None, None) => {
+            if p < 1.0 || p > 31_536_000.0 {
+                return Err("every_seconds is out of range".into());
+            }
+            let period = p as u64;
+            Ok(Schedule::Every {
+                start: now + period,
+                period,
+            })
+        }
+        (None, Some(t), None) => {
+            let (h, m) = t.split_once(':').ok_or("daily_at must look like 09:30")?;
+            let (h, m) = (
+                h.parse::<u32>()
+                    .map_err(|_| "daily_at must look like 09:30")?,
+                m.parse::<u32>()
+                    .map_err(|_| "daily_at must look like 09:30")?,
+            );
+            if h > 23 || m > 59 {
+                return Err("daily_at must look like 09:30".into());
+            }
+            let off = number(v, "utc_offset_minutes").unwrap_or(0.0);
+            if !(-1440.0..=1440.0).contains(&off) {
+                return Err("utc_offset_minutes is out of range".into());
+            }
+            Ok(Schedule::Daily {
+                second_of_day: h * 3600 + m * 60,
+                utc_offset: (off as i32) * 60,
+            })
+        }
+        (None, None, Some(at)) => {
+            if at < now as f64 || at > 4_102_444_800.0 {
+                return Err("at must be a time in the future (Unix seconds)".into());
+            }
+            Ok(Schedule::Once { at: at as u64 })
+        }
+        _ => Err("give exactly one of every_seconds, daily_at or at".into()),
+    }
+}
+
+fn job_json(r: &crate::jobs::Record) -> Value {
+    let when = match r.schedule {
+        Schedule::Once { at } => format!("once at {at}"),
+        Schedule::Every { period, .. } => format!("every {period} seconds"),
+        Schedule::Daily {
+            second_of_day,
+            utc_offset,
+        } => format!(
+            "daily at {:02}:{:02} (UTC{:+} min)",
+            second_of_day / 3600,
+            second_of_day % 3600 / 60,
+            utc_offset / 60
+        ),
+    };
+    json::obj(vec![
+        ("id", Value::Num(r.id as f64)),
+        ("text", json::s(&r.text)),
+        ("schedule", json::s(&when)),
+        ("status", json::s(&r.status)),
+        (
+            "last_run",
+            r.last_run.map_or(Value::Null, |t| Value::Num(t as f64)),
+        ),
+        ("result", json::s(&r.result)),
+        ("failures", Value::Num(f64::from(r.failures))),
+        ("paused", Value::Bool(r.paused)),
+    ])
+}
+
+/// Runs one due job as its owner: a fresh session, one message, and what came back.
+fn run_job<G: GatewayBackend>(gw: &mut Gateway<G>, due: &crate::jobs::Due) -> (Outcome, String) {
+    let mut events = Vec::new();
+    let open = json::obj(vec![
+        ("op", json::s("open")),
+        ("tenant", json::s(&due.tenant)),
+        ("user", json::s(&due.user)),
+        ("role", json::s(&due.role)),
+    ])
+    .to_json();
+    gw.handle(&open, &mut |l| events.push(l));
+    let parsed: Vec<Value> = events.iter().filter_map(|l| json::parse(l).ok()).collect();
+    let Some(session) = parsed
+        .iter()
+        .find_map(|v| v.str("session"))
+        .map(str::to_string)
+    else {
+        return (Outcome::Failed, failure_text(&parsed));
+    };
+    events.clear();
+    let say = json::obj(vec![
+        ("op", json::s("say")),
+        ("tenant", json::s(&due.tenant)),
+        ("session", json::s(&session)),
+        ("text", json::s(&due.text)),
+    ])
+    .to_json();
+    gw.handle(&say, &mut |l| events.push(l));
+    let parsed: Vec<Value> = events.iter().filter_map(|l| json::parse(l).ok()).collect();
+    for v in &parsed {
+        match v.str("event") {
+            Some("done" | "output") => {
+                return (Outcome::Ok, v.str("text").unwrap_or("").to_string());
+            }
+            Some("approval") => {
+                let id = v.str("approval").unwrap_or("?");
+                return (Outcome::Waiting, format!("waiting for approval {id}"));
+            }
+            _ => {}
+        }
+    }
+    (Outcome::Failed, failure_text(&parsed))
+}
+
+fn failure_text(events: &[Value]) -> String {
+    let text = events
+        .iter()
+        .find(|v| v.str("event") == Some("error") || v.str("event") == Some("refused"))
+        .map_or("no answer", |v| {
+            v.str("message").or(v.str("by")).unwrap_or("refused")
+        });
+    text.chars().take(MAX_RESULT).collect()
 }
 
 fn collect(rx: &Receiver<String>) -> Vec<String> {

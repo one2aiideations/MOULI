@@ -1471,4 +1471,155 @@ mod tests {
             404
         );
     }
+
+    fn unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn jobs_of(s: &Server<Echo>, key: &str) -> Vec<Value> {
+        let (st, t) = call(s, "GET", "/v1/agent/jobs", Some(key), "", 0);
+        assert_eq!(st, 200, "{t}");
+        match json::parse(body_of(&t)).unwrap().get("jobs") {
+            Some(Value::Arr(a)) => a.clone(),
+            _ => panic!("{t}"),
+        }
+    }
+
+    #[test]
+    fn jobs_are_private_checked_limited_and_removable() {
+        let s = agent_server();
+        let make = |key: &str, body: &str| call(&s, "POST", "/v1/agent/jobs", Some(key), body, 0);
+        let (st, t) = make("sk-ann", r#"{"text":"say hello","every_seconds":3600}"#);
+        assert_eq!(st, 201, "{t}");
+        // Nobody else sees it, and nobody else can remove it.
+        assert!(jobs_of(&s, "sk-bob").is_empty());
+        assert!(jobs_of(&s, "sk-dan").is_empty());
+        let id = match json::parse(body_of(&t)).unwrap().get("id") {
+            Some(Value::Num(n)) => *n as u64,
+            _ => panic!("{t}"),
+        };
+        let path = format!("/v1/agent/jobs/{id}");
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-dan"), "", 0).0, 404);
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-bob"), "", 0).0, 404);
+        assert_eq!(jobs_of(&s, "sk-ann").len(), 1);
+        // Bad requests.
+        for bad in [
+            r#"{"every_seconds":3600}"#,
+            r#"{"text":"x"}"#,
+            r#"{"text":"x","every_seconds":3600,"daily_at":"09:00"}"#,
+            r#"{"text":"x","daily_at":"25:00"}"#,
+            r#"{"text":"x","daily_at":"nine"}"#,
+            r#"{"text":"x","at":1}"#,
+            r#"{"text":"x","every_seconds":-5}"#,
+            "not json",
+        ] {
+            let (st, t) = make("sk-ann", bad);
+            assert!(st == 400 || st == 429, "{bad}: {st} {t}");
+            assert_eq!(jobs_of(&s, "sk-ann").len(), 1, "{bad} must add nothing");
+        }
+        // Too fast is refused with the limit status.
+        assert_eq!(make("sk-ann", r#"{"text":"x","every_seconds":5}"#).0, 429);
+        // Ten per person.
+        for _ in 1..crate::jobs::MAX_PER_USER {
+            assert_eq!(make("sk-ann", r#"{"text":"x","daily_at":"09:00"}"#).0, 201);
+        }
+        assert_eq!(make("sk-ann", r#"{"text":"x","daily_at":"09:00"}"#).0, 429);
+        // Another person is not held back by ann's count.
+        assert_eq!(make("sk-bob", r#"{"text":"x","daily_at":"09:00"}"#).0, 201);
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-ann"), "", 0).0, 200);
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-ann"), "", 0).0, 404);
+        assert_eq!(call(&s, "GET", "/v1/agent/jobs", None, "", 0).0, 401);
+    }
+
+    #[test]
+    fn a_due_job_runs_as_its_owner_and_keeps_the_rules() {
+        let s = agent_server();
+        let at = unix() + 2;
+        let chat = format!(r#"{{"text":"say hello","at":{at}}}"#);
+        let held = format!(r#"{{"text":"/notes.delete","at":{at}}}"#);
+        assert_eq!(
+            call(&s, "POST", "/v1/agent/jobs", Some("sk-ann"), &chat, 0).0,
+            201
+        );
+        assert_eq!(
+            call(&s, "POST", "/v1/agent/jobs", Some("sk-ann"), &held, 0).0,
+            201
+        );
+        let mut done = Vec::new();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            done = jobs_of(&s, "sk-ann");
+            if done
+                .iter()
+                .all(|j| j.str("status").is_some_and(|s| !s.is_empty()))
+            {
+                break;
+            }
+        }
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].str("status"), Some("ok"), "{done:?}");
+        assert!(!done[0].str("result").unwrap_or("").is_empty());
+        // A consequential action waits for someone else; the job does not count it as a failure.
+        assert_eq!(
+            done[1].str("status"),
+            Some("waiting for approval"),
+            "{done:?}"
+        );
+        assert!(done[1].str("result").unwrap_or("").contains("apr-"));
+        // Bob (not the job's owner) sees none of it.
+        assert!(jobs_of(&s, "sk-bob").is_empty());
+    }
+
+    #[test]
+    fn jobs_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("mouli-serve-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let s = agent_server_at(Some(dir.clone())).unwrap();
+            let b = r#"{"text":"weekly\tsummary","daily_at":"09:30","utc_offset_minutes":330}"#;
+            assert_eq!(
+                call(&s, "POST", "/v1/agent/jobs", Some("sk-ann"), b, 0).0,
+                201
+            );
+            // Saving happens on the agent thread; wait for the file.
+            for _ in 0..40 {
+                if std::fs::read_to_string(dir.join("jobs.txt"))
+                    .is_ok_and(|t| t.contains("summary"))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let s = agent_server_at(Some(dir.clone())).unwrap();
+        let jobs = jobs_of(&s, "sk-ann");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].str("text"), Some("weekly\tsummary"));
+        assert_eq!(
+            jobs[0].str("schedule"),
+            Some("daily at 09:30 (UTC+330 min)")
+        );
+        assert!(jobs_of(&s, "sk-bob").is_empty());
+        // The next job gets a new number, not the old one again.
+        let (_, t) = call(
+            &s,
+            "POST",
+            "/v1/agent/jobs",
+            Some("sk-ann"),
+            r#"{"text":"b","daily_at":"10:00"}"#,
+            0,
+        );
+        assert!(t.contains(r#""id":2"#), "{t}");
+        let mode = std::fs::metadata(dir.join("jobs.txt"))
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
