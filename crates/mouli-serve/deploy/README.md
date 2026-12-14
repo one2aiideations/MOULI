@@ -111,6 +111,10 @@ What the chat endpoint understands beyond plain messages:
 - **A daily allowance.** `--daily-tokens N` limits each key to N tokens (prompt plus generated) per UTC day. A key that has used its allowance gets 429 `quota_exceeded` with `Retry-After` until the day rolls over; a request that starts under the limit may finish over it. `GET /v1/usage` shows a key its own use, and `/metrics` counts the refusals. Counts are in memory: a restart gives everyone a fresh day.
 - **A request log.** `--log FILE` appends one JSON line per request: time, key name, method, path, status, milliseconds. It never contains request or answer text or the key itself. The file is private to the owner (mode 600).
 - **Stuck agents.** In an agent session, a capability call (a message starting with `/`) repeated five times in a row, or a cycle of two or three different calls repeated three times, is refused with 429 until the session asks for something different. A third repeat in a row only warns. Ordinary chat is never counted.
+## The chat page
+
+`GET /` serves a single self-contained page: paste an API key, pick a model, chat with streaming answers, stop a long one, see the token counts. The key stays in that tab's session storage and is sent only to this server; model text is shown as text, never as HTML; a Content-Security-Policy allows only the page's own script and style (by hash) and connections back to the same server. It needs no key to load (it is only the page); every call it makes needs one. Start the server with `--no-ui` to serve nothing at `/`.
+
 ## Getting a model (`pull`)
 
 ```

@@ -39,7 +39,7 @@ mouli-serve serve --models ./models --keys keys.txt                  # a folder 
 cargo run --release -p mouli-llm --example plan -- ./models/model.gguf --measure   # will it fit? how fast?
 ```
 
-Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-serve/deploy/README.md`.
+Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers stream in). Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-serve/deploy/README.md`.
 
 ## Operating system and hardware
 

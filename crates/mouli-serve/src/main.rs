@@ -166,6 +166,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             .parse()
             .map_err(|_| "--daily-tokens must be a whole number")?;
     }
+    cfg.ui = !args.iter().any(|a| a == "--no-ui");
     if let Some(v) = flag(args, "--queue-wait") {
         let secs: u64 = v.parse().map_err(|_| "--queue-wait must be seconds")?;
         cfg.queue.wait = std::time::Duration::from_secs(secs);
@@ -332,4 +333,4 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
+const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
