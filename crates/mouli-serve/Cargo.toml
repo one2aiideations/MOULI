@@ -12,6 +12,7 @@ mouli-systems = { path = "../mouli-systems", default-features = false }
 mouli-agentic = { path = "../mouli-agentic" }
 mouli-crypto = { path = "../mouli-crypto" }
 mouli-interface = { path = "../mouli-interface" }
+mouli-http = { path = "../mouli-http" }
 sha2 = "0.10"
 
 [lints]

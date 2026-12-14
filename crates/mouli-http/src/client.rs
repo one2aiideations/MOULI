@@ -6,7 +6,7 @@ use crate::Error;
 use mouli_pki::verify::{Host, TrustStore};
 use mouli_tls::{os_random, Config, Connection};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default location of the CA bundle in the MOULI image.
@@ -98,10 +98,32 @@ impl Client {
                 "plain http is only allowed to loopback addresses",
             ));
         }
+        let addrs: Vec<SocketAddr> = (url.host.as_str(), url.port).to_socket_addrs()?.collect();
+        self.request_to(req, &addrs)
+    }
+
+    /// Like [`Client::request`], but connects to the given addresses (tried in order) instead
+    /// of resolving the host again. The host name is still used for the `Host` header and
+    /// for checking the certificate. A caller that has vetted the addresses uses this so the
+    /// name cannot resolve somewhere else between the check and the connection.
+    ///
+    /// # Errors
+    /// As [`Client::request`]; also when `addrs` is empty.
+    pub fn request_to(
+        &self,
+        req: &Request,
+        addrs: &[SocketAddr],
+    ) -> Result<Response<Transport>, Error> {
+        let url = &req.url;
+        if url.scheme == Scheme::Http && !url.is_loopback() {
+            return Err(Error::Url(
+                "plain http is only allowed to loopback addresses",
+            ));
+        }
         let mut last = None;
         let mut tcp = None;
-        for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, self.connect_timeout) {
+        for addr in addrs {
+            match TcpStream::connect_timeout(addr, self.connect_timeout) {
                 Ok(s) => {
                     tcp = Some(s);
                     break;
