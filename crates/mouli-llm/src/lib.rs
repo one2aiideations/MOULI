@@ -12856,6 +12856,560 @@ pub mod chat {
     }
 }
 
+pub mod plan {
+    //! Memory planning: where each part of a model goes, given the RAM and GPU memory on offer.
+    //!
+    //! The plan needs only the GGUF header (tensor sizes and hyper-parameters), so it works for
+    //! any architecture and costs nothing to compute. It decides, per layer, whether the weights
+    //! and that layer's key/value cache live on the GPU, in RAM, or are streamed from the file,
+    //! shrinks the context when the cache would not fit, and refuses with a reason when nothing
+    //! fits. Layers are placed from the output end backwards (as llama.cpp does), because the
+    //! GPU should hold the last layers and the output head first.
+
+    use crate::gguf::Gguf;
+    use std::fmt;
+
+    /// Memory on offer, in bytes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Budget {
+        /// RAM the engine may use.
+        pub ram: u64,
+        /// GPU memory the engine may use, if there is a GPU.
+        pub gpu: Option<u64>,
+        /// May layers that fit nowhere be read from the model file as needed (slow, but runs)?
+        pub stream_from_disk: bool,
+        /// RAM kept for the runtime itself (activations, tokenizer, buffers).
+        pub ram_reserve: u64,
+        /// GPU memory kept for scratch buffers and the driver.
+        pub gpu_reserve: u64,
+    }
+
+    impl Budget {
+        /// A RAM-only budget with the usual reserve and no streaming.
+        pub fn ram_only(ram: u64) -> Budget {
+            Budget {
+                ram,
+                gpu: None,
+                stream_from_disk: false,
+                ram_reserve: DEFAULT_RESERVE,
+                gpu_reserve: DEFAULT_RESERVE,
+            }
+        }
+
+        /// A budget with a GPU as well.
+        pub fn with_gpu(ram: u64, gpu: u64) -> Budget {
+            Budget {
+                gpu: Some(gpu),
+                ..Budget::ram_only(ram)
+            }
+        }
+    }
+
+    /// Default runtime reserve: 256 MiB.
+    pub const DEFAULT_RESERVE: u64 = 256 << 20;
+
+    /// Smallest context the planner will shrink to before it gives up.
+    pub const MIN_CONTEXT: usize = 512;
+
+    /// What to run.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Request {
+        /// Context length wanted; `None` for the model's trained context.
+        pub context: Option<usize>,
+        /// Bytes per stored key or value element (4 for f32, 2 for f16, 1 for 8-bit).
+        pub kv_element_bytes: u64,
+    }
+
+    impl Default for Request {
+        fn default() -> Self {
+            Request {
+                context: None,
+                kv_element_bytes: 4,
+            }
+        }
+    }
+
+    /// Where a part of the model lives.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Place {
+        /// GPU memory.
+        Gpu,
+        /// RAM.
+        Ram,
+        /// Read from the model file as needed.
+        Disk,
+    }
+
+    /// One layer's share.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LayerPlan {
+        /// Layer number.
+        pub layer: usize,
+        /// Weight bytes.
+        pub weights: u64,
+        /// Key/value cache bytes at the planned context.
+        pub kv: u64,
+        /// Where both live.
+        pub place: Place,
+    }
+
+    /// How well the model fits.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Verdict {
+        /// Everything is in one place (all GPU, or all RAM).
+        Resident,
+        /// Layers are split between GPU and RAM.
+        Split,
+        /// Some layers are read from disk while running.
+        Streamed,
+    }
+
+    /// A finished plan.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Plan {
+        /// Context length the plan holds (may be below what was asked).
+        pub context: usize,
+        /// Cache bytes per token over all layers.
+        pub kv_bytes_per_token: u64,
+        /// Weights that are not part of a layer (embeddings, output head, norms).
+        pub global_weights: u64,
+        /// Where the output head lives.
+        pub head_place: Place,
+        /// Every layer, in order.
+        pub layers: Vec<LayerPlan>,
+        /// Bytes used on the GPU, in RAM, and read from disk.
+        pub gpu_bytes: u64,
+        /// Bytes held in RAM (including the streaming buffer when layers are streamed).
+        pub ram_bytes: u64,
+        /// Bytes that stay on disk and are read as needed.
+        pub disk_bytes: u64,
+        /// Summary.
+        pub verdict: Verdict,
+    }
+
+    impl Plan {
+        /// Number of layers placed on the GPU.
+        pub fn gpu_layers(&self) -> usize {
+            self.layers.iter().filter(|l| l.place == Place::Gpu).count()
+        }
+    }
+
+    /// Why no plan exists.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PlanError {
+        /// The GGUF lacks a hyper-parameter the plan needs.
+        Metadata(String),
+        /// The model does not fit even with the smallest context.
+        DoesNotFit {
+            /// Bytes the weights need.
+            weights: u64,
+            /// Bytes available over RAM, GPU and (if allowed) disk.
+            available: u64,
+        },
+    }
+
+    impl fmt::Display for PlanError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                PlanError::Metadata(m) => write!(f, "cannot plan: {m}"),
+                PlanError::DoesNotFit { weights, available } => write!(
+                    f,
+                    "the model needs {} MiB for weights and a {}-token cache, but only {} MiB \
+                     is on offer; give it more memory or allow streaming from disk",
+                    weights >> 20,
+                    MIN_CONTEXT,
+                    available >> 20
+                ),
+            }
+        }
+    }
+
+    impl std::error::Error for PlanError {}
+
+    /// The layer number in a tensor name like `blk.12.ffn_up.weight`.
+    fn layer_of(name: &str, n_layer: usize) -> Option<usize> {
+        let rest = name.strip_prefix("blk.")?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let l: usize = digits.parse().ok()?;
+        (l < n_layer).then_some(l)
+    }
+
+    /// Is this tensor the output head (or the embedding a tied head reuses)?
+    fn is_head(name: &str, tied: bool) -> bool {
+        name.starts_with("output") || (tied && name == "token_embd.weight")
+    }
+
+    /// Cache bytes per token and per layer, from the hyper-parameters. Works for any
+    /// architecture that follows the usual `<arch>.attention.*` keys.
+    fn kv_per_token(g: &Gguf, n_layer: usize, elem: u64) -> Result<Vec<u64>, PlanError> {
+        let need = |suffix: &str| {
+            g.arch_u32(suffix)
+                .map_err(|_| PlanError::Metadata(format!("missing {suffix}")))
+        };
+        let n_embd = u64::from(need("embedding_length")?);
+        let n_head = u64::from(need("attention.head_count")?).max(1);
+        let n_head_kv = g
+            .arch_u32("attention.head_count_kv")
+            .map_or(n_head, u64::from)
+            .max(1);
+        let head = g
+            .arch_u32("attention.key_length")
+            .map_or(n_embd / n_head, u64::from);
+        let head_v = g.arch_u32("attention.value_length").map_or(head, u64::from);
+        let per_layer = n_head_kv * (head + head_v) * elem;
+        Ok(vec![per_layer; n_layer])
+    }
+
+    /// Plan where a model goes.
+    pub fn plan(g: &Gguf, budget: &Budget, request: &Request) -> Result<Plan, PlanError> {
+        let n_layer = g
+            .arch_u32("block_count")
+            .map_err(|_| PlanError::Metadata("missing block_count".into()))?
+            as usize;
+        let trained = g.arch_u32("context_length").map_or(4096, |c| c as usize);
+        let wanted = request.context.unwrap_or(trained).max(1);
+        let kv_layer = kv_per_token(g, n_layer, request.kv_element_bytes.max(1))?;
+        let kv_token: u64 = kv_layer.iter().sum();
+
+        let tied = g.tensor("output.weight").is_none();
+        let mut weights = vec![0u64; n_layer];
+        let (mut head, mut rest) = (0u64, 0u64);
+        for t in g.tensors() {
+            if let Some(l) = layer_of(&t.name, n_layer) {
+                weights[l] = weights[l].saturating_add(t.n_bytes);
+            } else if is_head(&t.name, tied) {
+                head = head.saturating_add(t.n_bytes);
+            } else {
+                rest = rest.saturating_add(t.n_bytes);
+            }
+        }
+        let global = head + rest;
+
+        let ram_cap = budget.ram.saturating_sub(budget.ram_reserve);
+        let gpu_cap = budget
+            .gpu
+            .map_or(0, |g| g.saturating_sub(budget.gpu_reserve));
+        let total_weights: u64 = weights.iter().sum::<u64>() + global;
+        let available =
+            ram_cap
+                .saturating_add(gpu_cap)
+                .saturating_add(if budget.stream_from_disk {
+                    total_weights
+                } else {
+                    0
+                });
+
+        // Try the wanted context, then halve until it fits.
+        let mut ctx = wanted;
+        loop {
+            if let Some(p) = place(
+                &weights,
+                &kv_layer,
+                ctx,
+                kv_token,
+                head,
+                rest,
+                ram_cap,
+                gpu_cap,
+                budget.gpu.is_some(),
+                budget.stream_from_disk,
+            ) {
+                return Ok(p);
+            }
+            if ctx <= MIN_CONTEXT.min(wanted) {
+                return Err(PlanError::DoesNotFit {
+                    weights: total_weights,
+                    available,
+                });
+            }
+            ctx = (ctx / 2).max(MIN_CONTEXT.min(wanted));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        weights: &[u64],
+        kv_layer: &[u64],
+        ctx: usize,
+        kv_token: u64,
+        head: u64,
+        rest: u64,
+        ram_cap: u64,
+        gpu_cap: u64,
+        has_gpu: bool,
+        stream: bool,
+    ) -> Option<Plan> {
+        let n = weights.len();
+        let kv_of = |l: usize| kv_layer[l].saturating_mul(ctx as u64);
+        let mut gpu_left = gpu_cap;
+        let mut ram_left = ram_cap;
+        // Embeddings and small tensors stay in RAM.
+        ram_left = ram_left.checked_sub(rest)?;
+        // The output head goes to the GPU when it fits, else RAM.
+        let head_place = if has_gpu && head <= gpu_left {
+            gpu_left -= head;
+            Place::Gpu
+        } else if head <= ram_left {
+            ram_left -= head;
+            Place::Ram
+        } else if stream {
+            Place::Disk
+        } else {
+            return None;
+        };
+        let mut places = vec![Place::Disk; n];
+        // The GPU takes layers from the end backwards while they fit.
+        if has_gpu {
+            for l in (0..n).rev() {
+                let cost = weights[l].saturating_add(kv_of(l));
+                if cost > gpu_left {
+                    break;
+                }
+                gpu_left -= cost;
+                places[l] = Place::Gpu;
+            }
+        }
+        let open: Vec<usize> = (0..n).filter(|&l| places[l] == Place::Disk).collect();
+        let all: u64 = open.iter().fold(0u64, |a, &l| {
+            a.saturating_add(weights[l]).saturating_add(kv_of(l))
+        });
+        let mut ram_extra = 0;
+        if all <= ram_left {
+            for &l in &open {
+                places[l] = Place::Ram;
+            }
+        } else if !stream {
+            return None;
+        } else {
+            // Layers read from the file need a buffer for two layers (the one running and the
+            // next), and every layer's cache stays in RAM.
+            let buffer = open
+                .iter()
+                .map(|&l| weights[l])
+                .max()
+                .unwrap_or(0)
+                .saturating_mul(2);
+            let kv_open: u64 = open.iter().map(|&l| kv_of(l)).sum();
+            let mut left = ram_left.checked_sub(buffer)?.checked_sub(kv_open)?;
+            for &l in open.iter().rev() {
+                if weights[l] <= left {
+                    left -= weights[l];
+                    places[l] = Place::Ram;
+                }
+            }
+            let kv_disk: u64 = open
+                .iter()
+                .filter(|&&l| places[l] == Place::Disk)
+                .map(|&l| kv_of(l))
+                .sum();
+            ram_extra = buffer + kv_disk;
+        }
+        let layers: Vec<LayerPlan> = (0..n)
+            .map(|l| LayerPlan {
+                layer: l,
+                weights: weights[l],
+                kv: kv_of(l),
+                place: places[l],
+            })
+            .collect();
+        let sum = |p: Place, f: &dyn Fn(&LayerPlan) -> u64| -> u64 {
+            layers.iter().filter(|x| x.place == p).map(f).sum()
+        };
+        let both = |x: &LayerPlan| x.weights + x.kv;
+        let mut gpu_bytes = sum(Place::Gpu, &both);
+        let mut ram_bytes = sum(Place::Ram, &both) + rest + ram_extra;
+        let mut disk_bytes = sum(Place::Disk, &|x| x.weights);
+        match head_place {
+            Place::Gpu => gpu_bytes += head,
+            Place::Ram => ram_bytes += head,
+            Place::Disk => disk_bytes += head,
+        }
+        let any = |p: Place| layers.iter().any(|x| x.place == p) || head_place == p;
+        let verdict = if any(Place::Disk) {
+            Verdict::Streamed
+        } else if any(Place::Gpu) && any(Place::Ram) && !layers.is_empty() {
+            Verdict::Split
+        } else {
+            Verdict::Resident
+        };
+        Some(Plan {
+            context: ctx,
+            kv_bytes_per_token: kv_token,
+            global_weights: head + rest,
+            head_place,
+            layers,
+            gpu_bytes,
+            ram_bytes,
+            disk_bytes,
+            verdict,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::gguf::{GgmlType, GgufWriter, Value};
+
+        /// A model with `n` layers of `layer_bytes` each, a head and an embedding.
+        fn model(n: u32, layer_cols: u64, tied: bool) -> Gguf {
+            let mut w = GgufWriter::new();
+            let m = |w: &mut GgufWriter, k: &str, v: u32| w.add_metadata(k, Value::U32(v));
+            w.add_metadata("general.architecture", Value::String("llama".into()));
+            m(&mut w, "llama.block_count", n);
+            m(&mut w, "llama.embedding_length", 64);
+            m(&mut w, "llama.attention.head_count", 4);
+            m(&mut w, "llama.attention.head_count_kv", 2);
+            m(&mut w, "llama.context_length", 1024);
+            let f32s = |cols: u64| vec![0u8; (cols * 4) as usize];
+            w.add_tensor("token_embd.weight", &[64], GgmlType::F32, f32s(64))
+                .unwrap();
+            if !tied {
+                w.add_tensor("output.weight", &[64], GgmlType::F32, f32s(64))
+                    .unwrap();
+            }
+            for l in 0..n {
+                w.add_tensor(
+                    &format!("blk.{l}.ffn_up.weight"),
+                    &[layer_cols],
+                    GgmlType::F32,
+                    f32s(layer_cols),
+                )
+                .unwrap();
+            }
+            crate::gguf::parse_header_only(&w.finish().unwrap()).unwrap()
+        }
+
+        fn b(ram: u64, gpu: Option<u64>, stream: bool) -> Budget {
+            Budget {
+                ram,
+                gpu,
+                stream_from_disk: stream,
+                ram_reserve: 0,
+                gpu_reserve: 0,
+            }
+        }
+
+        // Each layer: 4000 weight bytes; its cache is 2 heads * (16 + 16) * 4 = 256 bytes per token.
+        const LAYER: u64 = 1000;
+
+        #[test]
+        fn everything_in_ram_when_it_fits() {
+            let g = model(4, LAYER, false);
+            let p = plan(&g, &b(1 << 30, None, false), &Request::default()).unwrap();
+            assert_eq!(p.verdict, Verdict::Resident);
+            assert_eq!(p.context, 1024);
+            assert_eq!(p.kv_bytes_per_token, 4 * 256);
+            assert!(p.layers.iter().all(|l| l.place == Place::Ram));
+            assert_eq!(p.gpu_bytes, 0);
+        }
+
+        #[test]
+        fn gpu_takes_the_last_layers_first() {
+            let g = model(4, LAYER, false);
+            let one = 4 * LAYER + 256 * 1024;
+            let head = 256;
+            let p = plan(
+                &g,
+                &b(1 << 30, Some(head + 2 * one), false),
+                &Request::default(),
+            )
+            .unwrap();
+            assert_eq!(p.verdict, Verdict::Split);
+            assert_eq!(p.head_place, Place::Gpu);
+            assert_eq!(p.gpu_layers(), 2);
+            assert_eq!(p.layers[3].place, Place::Gpu);
+            assert_eq!(p.layers[2].place, Place::Gpu);
+            assert_eq!(p.layers[1].place, Place::Ram);
+            assert_eq!(p.layers[0].place, Place::Ram);
+        }
+
+        #[test]
+        fn everything_on_the_gpu_is_resident() {
+            let g = model(4, LAYER, false);
+            let p = plan(&g, &b(1 << 20, Some(1 << 30), false), &Request::default()).unwrap();
+            assert_eq!(p.verdict, Verdict::Resident);
+            assert_eq!(p.gpu_layers(), 4);
+            assert!(p.gpu_bytes > 0);
+        }
+
+        #[test]
+        fn the_context_shrinks_until_the_cache_fits() {
+            let g = model(4, LAYER, false);
+            // Weights 4 * 4000 + embedding 256 + head 256 = 16512; cache 1024 per token.
+            let p = plan(&g, &b(16512 + 1024 * 600, None, false), &Request::default()).unwrap();
+            assert_eq!(p.context, 512);
+        }
+
+        #[test]
+        fn a_model_that_cannot_fit_is_refused_with_a_reason() {
+            let g = model(4, LAYER, false);
+            let e = plan(&g, &b(10_000, None, false), &Request::default()).unwrap_err();
+            assert!(matches!(e, PlanError::DoesNotFit { .. }));
+            assert!(e.to_string().contains("more memory"));
+        }
+
+        #[test]
+        fn streaming_lets_a_too_big_model_run() {
+            let g = model(8, LAYER, false);
+            // Context 8: each layer is 4000 weight + 2048 cache bytes. Room for the head and
+            // embedding (512), all eight caches (16384), the streaming buffer (8000) and four
+            // layers' weights (16000), but not for all eight layers (48384).
+            let ram = 512 + 16384 + 8000 + 16000;
+            let want = Request {
+                context: Some(8),
+                kv_element_bytes: 4,
+            };
+            assert!(plan(&g, &b(ram, None, false), &want).is_err());
+            let p = plan(&g, &b(ram, None, true), &want).unwrap();
+            assert_eq!(p.verdict, Verdict::Streamed);
+            assert_eq!(p.disk_bytes, 4 * LAYER * 4);
+            assert!(p.ram_bytes <= ram);
+        }
+
+        #[test]
+        fn a_smaller_cache_element_allows_a_longer_context() {
+            let g = model(4, LAYER, false);
+            let ram = 16512 + 1024 * 600;
+            let f32s = plan(&g, &b(ram, None, false), &Request::default()).unwrap();
+            let half = plan(
+                &g,
+                &b(ram, None, false),
+                &Request {
+                    context: None,
+                    kv_element_bytes: 1,
+                },
+            )
+            .unwrap();
+            assert!(half.context > f32s.context);
+        }
+
+        #[test]
+        fn a_tied_head_counts_the_embedding_as_the_head() {
+            let g = model(2, LAYER, true);
+            let p = plan(&g, &b(1 << 30, Some(1 << 30), false), &Request::default()).unwrap();
+            assert_eq!(p.head_place, Place::Gpu);
+            assert_eq!(p.global_weights, 256);
+        }
+
+        #[test]
+        fn missing_hyper_parameters_are_reported() {
+            let mut w = GgufWriter::new();
+            w.add_metadata("general.architecture", Value::String("mystery".into()));
+            w.add_metadata("mystery.block_count", Value::U32(2));
+            let g = crate::gguf::parse_header_only(&w.finish().unwrap()).unwrap();
+            let e = plan(&g, &b(1 << 30, None, false), &Request::default()).unwrap_err();
+            assert!(matches!(e, PlanError::Metadata(_)));
+        }
+
+        #[test]
+        fn layer_names_are_parsed() {
+            assert_eq!(layer_of("blk.12.ffn_up.weight", 32), Some(12));
+            assert_eq!(layer_of("blk.40.ffn_up.weight", 32), None);
+            assert_eq!(layer_of("token_embd.weight", 32), None);
+        }
+    }
+}
+
 mod config {
     //! Model hyper-parameters read from GGUF metadata.
 
