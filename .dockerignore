@@ -1,0 +1,6 @@
+target
+.git
+os
+docs
+specs
+**/*.gguf
