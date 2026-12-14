@@ -84,6 +84,13 @@ busy key cannot starve another. A request that cannot get a turn within `--queue
 `GET /metrics` (needs a key; Prometheus can send it as a bearer token) returns request,
 refusal, token and timing counters and the number of requests waiting.
 
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `MOULI_THREADS=N` | threads the engine uses (default: the physical cores for generation, up to 8; every hardware thread, up to 8, for reading a prompt). With `docker run`, add `-e MOULI_THREADS=N`; in the unit file, `Environment=MOULI_THREADS=N`. On a shared machine, set it below the core count. |
+| `MOULI_EXACT=1` | round each input to 8 bits twice, as the older engine did: a little closer to the float result, about 1.7 times slower at reading a prompt and 1.2 times slower at generating. |
+
 ## What to know
 
 - SIGTERM and SIGINT (`systemctl stop`, `docker stop`, Ctrl-C) stop the server politely: it takes no new connections, lets answers in progress finish (up to 30 seconds), then exits. Set `TimeoutStopSec=40` in the unit if you changed it.
