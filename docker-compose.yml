@@ -1,0 +1,13 @@
+# docker compose up   (put .gguf files in ./models and a keys file in ./data first; see README)
+services:
+  mouli-serve:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"   # put a TLS proxy in front before exposing it (crates/mouli-serve/deploy)
+    volumes:
+      - ./models:/models:ro
+      - ./data:/data:ro
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
