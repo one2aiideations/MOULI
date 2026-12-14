@@ -26,6 +26,8 @@ pub enum Role {
     User,
     /// An earlier answer.
     Assistant,
+    /// Text the model continues as it is, with no chat template (`/v1/completions`).
+    Raw,
 }
 
 /// A validated chat request.
@@ -201,6 +203,50 @@ fn num(v: &Value, key: &str) -> Result<Option<f64>, String> {
 /// A message for the client naming what is wrong.
 pub fn parse_chat(body: &[u8], cfg: &Config) -> Result<ChatRequest, String> {
     parse_chat_ext(body, cfg).map(|(c, _)| c)
+}
+
+/// Reads a `/v1/completions` body: `prompt` (a string, or an array holding one string) is
+/// continued as plain text. The other fields mean what they mean for chat.
+///
+/// # Errors
+/// A message for the client naming what is wrong.
+pub fn parse_completion(body: &[u8], cfg: &Config) -> Result<(ChatRequest, Extras), String> {
+    let text = std::str::from_utf8(body).map_err(|_| "the body must be UTF-8 JSON".to_string())?;
+    let v = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let prompt = match v.get("prompt") {
+        Some(Value::Str(p)) => p.clone(),
+        Some(Value::Arr(a)) if a.len() == 1 => match &a[0] {
+            Value::Str(p) => p.clone(),
+            _ => return Err("prompt must be a string".into()),
+        },
+        _ => return Err("prompt must be a string (or an array holding one string)".into()),
+    };
+    if prompt.is_empty() || prompt.len() > cfg.max_chars {
+        return Err("the prompt is empty or too long".into());
+    }
+    // The shared checks run on the same fields, with the prompt as the one user message.
+    let Value::Obj(fields) = v else {
+        return Err("the body must be a JSON object".into());
+    };
+    let mut fields: Vec<(String, Value)> = fields
+        .into_iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "prompt" | "messages" | "tools" | "response_format"
+            )
+        })
+        .collect();
+    fields.push((
+        "messages".into(),
+        Value::Arr(vec![json::obj(vec![
+            ("role", json::s("user")),
+            ("content", json::s(&prompt)),
+        ])]),
+    ));
+    let (mut req, extras) = parse_chat_ext(Value::Obj(fields).to_json().as_bytes(), cfg)?;
+    req.messages = vec![(Role::Raw, prompt)];
+    Ok((req, extras))
 }
 
 /// Like [`parse_chat`], and also reads what the OpenAI API allows beyond plain messages: `stop`,
@@ -575,7 +621,12 @@ impl<B: Backend> Server<B> {
             || req.path.starts_with("/v1/models/")
             || matches!(
                 req.path.as_str(),
-                "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/usage" | "/v1/fit"
+                "/v1/models"
+                    | "/v1/chat/completions"
+                    | "/v1/completions"
+                    | "/metrics"
+                    | "/v1/usage"
+                    | "/v1/fit"
             );
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
@@ -701,7 +752,8 @@ impl<B: Backend> Server<B> {
             (_, "/v1/usage") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/v1/fit") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
-            ("POST", "/v1/chat/completions") => self.chat(w, req, now, key),
+            ("POST", "/v1/chat/completions") => self.chat(w, req, now, key, false),
+            ("POST", "/v1/completions") => self.chat(w, req, now, key, true),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             _ => reply(w, 405, "invalid_request", "use POST", &[("Allow", "POST")]),
         }
@@ -737,9 +789,15 @@ impl<B: Backend> Server<B> {
         req: &http::Request,
         now: u64,
         key: &str,
+        plain: bool,
     ) -> std::io::Result<()> {
         let json_type = "application/json";
-        let (chat, extras) = match parse_chat_ext(&req.body, &self.cfg) {
+        let parsed = if plain {
+            parse_completion(&req.body, &self.cfg)
+        } else {
+            parse_chat_ext(&req.body, &self.cfg)
+        };
+        let (chat, extras) = match parsed {
             Ok(c) => c,
             Err(m) => {
                 return http::write_response(
@@ -819,8 +877,31 @@ impl<B: Backend> Server<B> {
                 }
             },
         };
-        let id = format!("chatcmpl-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = format!(
+            "{}-{}",
+            if plain { "cmpl" } else { "chatcmpl" },
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        );
         let chunk = |delta: Value, finish: Value| {
+            if plain {
+                // A text completion has no role and no delta: the piece is `text`.
+                let piece = delta.str("content").unwrap_or("").to_string();
+                return json::obj(vec![
+                    ("id", json::s(&id)),
+                    ("object", json::s("text_completion")),
+                    ("created", Value::Num(now as f64)),
+                    ("model", json::s(&model)),
+                    (
+                        "choices",
+                        Value::Arr(vec![json::obj(vec![
+                            ("index", Value::Num(0.0)),
+                            ("text", json::s(&piece)),
+                            ("finish_reason", finish),
+                        ])]),
+                    ),
+                ])
+                .to_json();
+            }
             json::obj(vec![
                 ("id", json::s(&id)),
                 ("object", json::s("chat.completion.chunk")),
@@ -870,10 +951,12 @@ impl<B: Backend> Server<B> {
         // can only be recognised once it is complete.
         if !extras.calls_possible() && chat.stream {
             http::write_sse_head(w)?;
-            http::write_sse(
-                w,
-                &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
-            )?;
+            if !plain {
+                http::write_sse(
+                    w,
+                    &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
+                )?;
+            }
             let mut gone = false;
             let mut send = |piece: &str| {
                 let ok = http::write_sse(
@@ -951,10 +1034,12 @@ impl<B: Backend> Server<B> {
         };
         if chat.stream {
             http::write_sse_head(w)?;
-            http::write_sse(
-                w,
-                &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
-            )?;
+            if !plain {
+                http::write_sse(
+                    w,
+                    &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
+                )?;
+            }
             let delta = match &call {
                 Some(c) => json::obj(vec![(
                     "tool_calls",
@@ -988,6 +1073,24 @@ impl<B: Backend> Server<B> {
                 ("content", json::s(&text)),
             ]),
         };
+        if plain {
+            let body = json::obj(vec![
+                ("id", json::s(&id)),
+                ("object", json::s("text_completion")),
+                ("created", Value::Num(now as f64)),
+                ("model", json::s(&model)),
+                (
+                    "choices",
+                    Value::Arr(vec![json::obj(vec![
+                        ("index", Value::Num(0.0)),
+                        ("text", json::s(&text)),
+                        ("finish_reason", json::s(reason)),
+                    ])]),
+                ),
+                ("usage", usage_json(&f)),
+            ]);
+            return http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[]);
+        }
         let body = json::obj(vec![
             ("id", json::s(&id)),
             ("object", json::s("chat.completion")),
@@ -2523,5 +2626,64 @@ mod tests {
         assert_eq!(st, 200, "{t}");
         let (_, u) = call(&s, "GET", "/v1/usage", None, "", 0);
         assert!(u.contains("tokens_today"), "{u}");
+    }
+
+    #[test]
+    fn a_plain_completion_continues_the_prompt_without_roles() {
+        let s = server(100);
+        let body = r#"{"prompt":"one two three","max_tokens":5,"stop":["two"]}"#;
+        let (st, t) = call(&s, "POST", "/v1/completions", Some("sk-a"), body, 0);
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(t.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(v.str("object"), Some("text_completion"));
+        assert!(v.str("id").unwrap().starts_with("cmpl-"));
+        let Some(Value::Arr(c)) = v.get("choices") else {
+            panic!("{t}")
+        };
+        assert_eq!(c[0].str("text"), Some("three "));
+        assert_eq!(c[0].str("finish_reason"), Some("stop"));
+        assert!(c[0].get("message").is_none());
+        // The prompt may be given as an array of one string.
+        let (st, _) = call(
+            &s,
+            "POST",
+            "/v1/completions",
+            Some("sk-a"),
+            r#"{"prompt":["a b"]}"#,
+            0,
+        );
+        assert_eq!(st, 200);
+    }
+
+    #[test]
+    fn a_streamed_completion_sends_text_pieces() {
+        let s = server(100);
+        let body = r#"{"prompt":"x y","stream":true}"#;
+        let (st, t) = call(&s, "POST", "/v1/completions", Some("sk-a"), body, 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains(r#""text":"y ""#), "{t}");
+        assert!(t.contains("text_completion"), "{t}");
+        assert!(!t.contains("\"delta\"") && !t.contains("\"role\""), "{t}");
+        assert!(t.trim_end().ends_with("data: [DONE]"), "{t}");
+    }
+
+    #[test]
+    fn a_completion_needs_a_text_prompt_and_a_key() {
+        let s = server(100);
+        for b in [
+            r#"{}"#,
+            r#"{"prompt":""}"#,
+            r#"{"prompt":5}"#,
+            r#"{"prompt":["a","b"]}"#,
+            r#"{"prompt":"a","temperature":9}"#,
+        ] {
+            let (st, t) = call(&s, "POST", "/v1/completions", Some("sk-a"), b, 0);
+            assert_eq!(st, 400, "{b} {t}");
+        }
+        assert_eq!(call(&s, "POST", "/v1/completions", None, "{}", 0).0, 401);
+        assert_eq!(
+            call(&s, "GET", "/v1/completions", Some("sk-a"), "", 0).0,
+            405
+        );
     }
 }

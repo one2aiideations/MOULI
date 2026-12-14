@@ -83,6 +83,12 @@ try:
 except openai.APIStatusError as e:
     check("unknown model is a 4xx error", 400 <= e.status_code < 500, e.status_code)
 
+t = c.completions.create(model=model, prompt="The capital of France is", max_tokens=8, temperature=0)
+check("text completion continues the prompt", "Paris" in t.choices[0].text, t.choices[0].text)
+check("text completion counts tokens", t.usage.completion_tokens > 0, t.usage)
+tparts = [x.choices[0].text for x in c.completions.create(model=model, prompt="1, 2, 3,", max_tokens=8, temperature=0, stream=True) if x.choices]
+check("text completion streams", len(tparts) > 1, tparts)
+
 bad = openai.OpenAI(base_url=base.rstrip("/") + "/v1", api_key="wrong", max_retries=0)
 try:
     bad.models.list()

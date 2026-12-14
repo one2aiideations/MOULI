@@ -17,7 +17,7 @@ by a second person, a signed audit chain).
   a running server answers the same at `GET /v1/fit`.
 - **GPU through Vulkan, not CUDA.** `mouli-gpu` (wgpu) runs on Intel, AMD and NVIDIA cards; the CPU path stays
   first-class for servers without one.
-- **A server you can put on the internet.** OpenAI-style `/v1/chat/completions` with streaming, hashed API keys
+- **A server you can put on the internet.** OpenAI-style `/v1/chat/completions` and `/v1/completions` with streaming, hashed API keys
   with tenant/user/role that can expire or be revoked without a restart, per-minute rate limits and a daily
   token allowance per key, a fair queue with 503 when busy, `/metrics`, a request log that never contains
   message text, a prefix cache that keeps conversations fast, scheduled jobs, state that survives restarts, an

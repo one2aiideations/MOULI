@@ -96,7 +96,7 @@ Off by default. Start with `--agent --web-allow FILE`, where each line of FILE i
 
 ## Works with the OpenAI client
 
-`crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list and `models.retrieve`, a chat answer, message content given as parts, token usage, streaming (with `stream_options.include_usage`), `stop`, function calling, a tool result sent back, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all 17 checks with Llama-3.2-1B (openai 3.68.0).
+`crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list and `models.retrieve`, a chat answer, a plain text completion (`/v1/completions`, also streamed), message content given as parts, token usage, streaming (with `stream_options.include_usage`), `stop`, function calling, a tool result sent back, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all checks with Llama-3.2-1B (openai 3.68.0).
 
 What the chat endpoint understands beyond plain messages:
 
