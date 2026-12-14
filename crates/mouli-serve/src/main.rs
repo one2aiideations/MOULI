@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -153,7 +153,36 @@ fn pull_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a stop request waits for answers in progress before the process leaves.
+const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Blocks SIGTERM and SIGINT (what `systemctl stop`, `docker stop` and Ctrl-C send) in this thread
+/// and every thread it starts later, so call it before any thread exists. [`watch_stop`] then
+/// turns them into a polite request.
+fn block_stop_signals() -> Option<nix::sys::signal::SigSet> {
+    use nix::sys::signal::{SigSet, Signal};
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM);
+    set.add(Signal::SIGINT);
+    set.thread_block().ok().map(|()| set)
+}
+
+/// One thread waits for the blocked signals, sets `stopping`, and opens one connection to the
+/// server's own address so the accept loop wakes up and notices.
+fn watch_stop(set: nix::sys::signal::SigSet, stopping: Arc<AtomicBool>, bind: &str) {
+    let addr = bind
+        .replace("0.0.0.0", "127.0.0.1")
+        .replace("[::]", "[::1]");
+    std::thread::spawn(move || {
+        if set.wait().is_ok() {
+            stopping.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(addr);
+        }
+    });
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
+    let stop_signals = block_stop_signals();
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
     let no_auth = args.iter().any(|a| a == "--no-auth");
     let keys_path = flag(args, "--keys");
@@ -226,6 +255,10 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    if let Some(set) = stop_signals {
+        watch_stop(set, Arc::clone(&stopping), &bind);
+    }
     eprintln!(
         "mouli-serve: {} key(s), models from {models}, listening on http://{bind}",
         keys.len()
@@ -309,6 +342,9 @@ fn serve(args: &[String]) -> Result<(), String> {
     let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         let Ok(mut stream) = conn else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::SeqCst);
@@ -333,6 +369,13 @@ fn serve(args: &[String]) -> Result<(), String> {
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }
+    // Stopping: no new connections; let the answers in progress finish, up to the grace time.
+    eprintln!("mouli-serve: stopping; waiting for answers in progress");
+    let until = std::time::Instant::now() + STOP_GRACE;
+    while active.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("mouli-serve: stopped");
     Ok(())
 }
 

@@ -2815,6 +2815,7 @@ dependencies = [
  "mouli-interface",
  "mouli-llm",
  "mouli-systems",
+ "nix",
  "sha2",
 ]
 
