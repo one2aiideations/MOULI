@@ -1,8 +1,8 @@
-//! More text and file tools: yes, tac, rev, nl, cmp, sha256sum, nproc.
+//! More text and file tools: yes, tac, rev, nl, cmp, sha256sum, nproc, printf, od, id, whoami, du, diff.
 
 use crate::{code, inputs, Applet, Io, Opts};
 
-pub(crate) const TABLE: [(&str, Applet); 7] = [
+pub(crate) const TABLE: [(&str, Applet); 13] = [
     ("yes", yes),
     ("tac", tac),
     ("rev", rev),
@@ -10,6 +10,12 @@ pub(crate) const TABLE: [(&str, Applet); 7] = [
     ("cmp", cmp),
     ("sha256sum", sha256sum),
     ("nproc", nproc),
+    ("printf", printf),
+    ("od", od),
+    ("id", id),
+    ("whoami", whoami),
+    ("du", du),
+    ("diff", diff),
 ];
 
 fn lines_of(b: &[u8]) -> Vec<&[u8]> {
@@ -231,6 +237,442 @@ fn nproc(_: &[String], io: &mut Io) -> i32 {
     0
 }
 
+/// Reads `\n`, `\t`, `\\`, `\0`, `\xHH` and `\NNN` (octal) escapes.
+fn unescape(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match b[i] {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'\\' => out.push(b'\\'),
+            b'x' => {
+                let hex: String = b[i + 1..]
+                    .iter()
+                    .take(2)
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .map(|&c| c as char)
+                    .collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(v) if !hex.is_empty() => {
+                        out.push(v);
+                        i += hex.len();
+                    }
+                    _ => out.extend_from_slice(b"\\x"),
+                }
+            }
+            b'0'..=b'7' => {
+                let oct: String = b[i..]
+                    .iter()
+                    .take(3)
+                    .take_while(|c| (b'0'..=b'7').contains(c))
+                    .map(|&c| c as char)
+                    .collect();
+                out.push(u8::from_str_radix(&oct, 8).unwrap_or(0));
+                i += oct.len() - 1;
+            }
+            c => {
+                out.push(b'\\');
+                out.push(c);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `printf FORMAT [ARG...]`: %s %d %i %u %x %X %o %c %% with `-`, `0`, width and (for %s)
+/// precision. The format is reused while arguments remain.
+fn printf(args: &[String], io: &mut Io) -> i32 {
+    let Some((fmt, rest)) = args.split_first() else {
+        let _ = writeln!(io.err, "usage: printf FORMAT [ARGUMENT...]");
+        return 2;
+    };
+    let fmt = unescape(fmt);
+    let mut next = 0;
+    let mut status = 0;
+    loop {
+        let used_before = next;
+        let mut i = 0;
+        while i < fmt.len() {
+            if fmt[i] != b'%' {
+                let _ = io.out.write_all(&fmt[i..=i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if fmt.get(i) == Some(&b'%') {
+                let _ = io.out.write_all(b"%");
+                i += 1;
+                continue;
+            }
+            let (mut left, mut zero) = (false, false);
+            while let Some(&f) = fmt.get(i) {
+                match f {
+                    b'-' => left = true,
+                    b'0' => zero = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            let num = |i: &mut usize| {
+                let st = *i;
+                while fmt.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                std::str::from_utf8(&fmt[st..*i])
+                    .ok()
+                    .and_then(|t| t.parse::<usize>().ok())
+            };
+            let width = num(&mut i).unwrap_or(0);
+            let prec = if fmt.get(i) == Some(&b'.') {
+                i += 1;
+                Some(num(&mut i).unwrap_or(0))
+            } else {
+                None
+            };
+            let Some(&conv) = fmt.get(i) else {
+                let _ = writeln!(io.err, "printf: incomplete conversion");
+                return 1;
+            };
+            i += 1;
+            let arg = rest.get(next).map(String::as_str);
+            next += 1;
+            let int = |a: Option<&str>, status: &mut i32| -> i64 {
+                let a = a.unwrap_or("0");
+                let v = if let Some(h) = a.strip_prefix("0x") {
+                    i64::from_str_radix(h, 16).ok()
+                } else if let Some(c) = a.strip_prefix('\'') {
+                    c.chars().next().map(|c| i64::from(u32::from(c)))
+                } else {
+                    a.parse::<i64>().ok()
+                };
+                v.unwrap_or_else(|| {
+                    *status = 1;
+                    0
+                })
+            };
+            let text = match conv {
+                b's' => {
+                    let t = arg.unwrap_or("");
+                    match prec {
+                        Some(p) => t.chars().take(p).collect(),
+                        None => t.to_string(),
+                    }
+                }
+                b'c' => arg
+                    .unwrap_or("")
+                    .chars()
+                    .next()
+                    .map(String::from)
+                    .unwrap_or_default(),
+                b'd' | b'i' => int(arg, &mut status).to_string(),
+                b'u' => (int(arg, &mut status) as u64).to_string(),
+                b'x' => format!("{:x}", int(arg, &mut status)),
+                b'X' => format!("{:X}", int(arg, &mut status)),
+                b'o' => format!("{:o}", int(arg, &mut status)),
+                other => {
+                    let _ = writeln!(io.err, "printf: unknown conversion %{}", other as char);
+                    return 1;
+                }
+            };
+            let pad = width.saturating_sub(text.chars().count());
+            let numeric = !matches!(conv, b's' | b'c');
+            let (lead, trail) = if left {
+                (String::new(), " ".repeat(pad))
+            } else if zero && numeric {
+                let (sign, digits) = text
+                    .strip_prefix('-')
+                    .map_or(("", text.as_str()), |d| ("-", d));
+                let _ = io.out.write_all(sign.as_bytes());
+                (format!("{}{digits}", "0".repeat(pad)), String::new())
+            } else {
+                (format!("{}{text}", " ".repeat(pad)), String::new())
+            };
+            if left {
+                let _ = write!(io.out, "{text}{trail}");
+            } else {
+                let _ = io.out.write_all(lead.as_bytes());
+            }
+        }
+        if next >= rest.len() || next == used_before {
+            break;
+        }
+    }
+    status
+}
+
+/// `od [-c|-x] [FILE]`: an octal dump of bytes (`-c` shows characters, `-x` 16-bit hex words).
+fn od(args: &[String], io: &mut Io) -> i32 {
+    let o = match Opts::parse(args, "") {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = writeln!(io.err, "od: {e}");
+            return 2;
+        }
+    };
+    let ok = inputs("od", &o.operands, io, |_, b, io| {
+        for (n, row) in b.chunks(16).enumerate() {
+            let _ = write!(io.out, "{:07o}", n * 16);
+            if o.has('c') {
+                for &c in row {
+                    let s = match c {
+                        b'\n' => "\\n".to_string(),
+                        b'\t' => "\\t".to_string(),
+                        0 => "\\0".to_string(),
+                        32..=126 => (c as char).to_string(),
+                        _ => format!("{c:03o}"),
+                    };
+                    let _ = write!(io.out, " {s:>3}");
+                }
+            } else if o.has('x') {
+                for w in row.chunks(2) {
+                    let v = u16::from(w[0]) | w.get(1).map_or(0, |&h| u16::from(h) << 8);
+                    let _ = write!(io.out, " {v:04x}");
+                }
+            } else {
+                for w in row.chunks(2) {
+                    let v = u16::from(w[0]) | w.get(1).map_or(0, |&h| u16::from(h) << 8);
+                    let _ = write!(io.out, " {v:06o}");
+                }
+            }
+            let _ = writeln!(io.out);
+        }
+        let _ = writeln!(io.out, "{:07o}", b.len());
+    });
+    code(ok)
+}
+
+/// The user and group ids of this process, from /proc/self/status.
+fn ids() -> Option<(u32, u32)> {
+    let st = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |k: &str| -> Option<u32> {
+        st.lines()
+            .find_map(|l| l.strip_prefix(k))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    Some((field("Uid:")?, field("Gid:")?))
+}
+
+/// The name for `id` in an /etc/passwd or /etc/group style file.
+fn name_of(file: &str, id: u32) -> Option<String> {
+    std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 2 && f[2].parse::<u32>().ok() == Some(id)).then(|| f[0].to_string())
+    })
+}
+
+fn id(_: &[String], io: &mut Io) -> i32 {
+    let Some((u, g)) = ids() else {
+        let _ = writeln!(io.err, "id: cannot read /proc/self/status");
+        return 1;
+    };
+    let un = name_of("/etc/passwd", u).map_or(String::new(), |n| format!("({n})"));
+    let gn = name_of("/etc/group", g).map_or(String::new(), |n| format!("({n})"));
+    let _ = writeln!(io.out, "uid={u}{un} gid={g}{gn}");
+    0
+}
+
+fn whoami(_: &[String], io: &mut Io) -> i32 {
+    match ids() {
+        Some((u, _)) => {
+            let _ = writeln!(
+                io.out,
+                "{}",
+                name_of("/etc/passwd", u).unwrap_or_else(|| u.to_string())
+            );
+            0
+        }
+        None => {
+            let _ = writeln!(io.err, "whoami: cannot read /proc/self/status");
+            1
+        }
+    }
+}
+
+/// Total size of a file or folder, counted by file length (links are not followed).
+fn tree_size(p: &std::path::Path, show: &mut dyn FnMut(&std::path::Path, u64)) -> u64 {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if !m.is_dir() {
+        return m.len();
+    }
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        let mut kids: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        kids.sort();
+        for k in kids {
+            total += tree_size(&k, show);
+        }
+    }
+    show(p, total);
+    total
+}
+
+fn human(n: u64) -> String {
+    let mut v = n as f64;
+    for u in ["", "K", "M", "G", "T"] {
+        if v < 1024.0 || u == "T" {
+            return if u.is_empty() {
+                format!("{n}")
+            } else {
+                format!("{v:.1}{u}")
+            };
+        }
+        v /= 1024.0;
+    }
+    unreachable!()
+}
+
+/// `du [-s] [-h] [PATH...]`: sizes by file length (not disk blocks), in KiB unless `-h`.
+fn du(args: &[String], io: &mut Io) -> i32 {
+    let o = match Opts::parse(args, "") {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = writeln!(io.err, "du: {e}");
+            return 2;
+        }
+    };
+    let paths = if o.operands.is_empty() {
+        vec![".".to_string()]
+    } else {
+        o.operands.clone()
+    };
+    let fmt = |n: u64| {
+        if o.has('h') {
+            human(n)
+        } else {
+            n.div_ceil(1024).to_string()
+        }
+    };
+    let mut ok = true;
+    for p in &paths {
+        let path = std::path::Path::new(p);
+        if std::fs::symlink_metadata(path).is_err() {
+            let _ = writeln!(io.err, "du: {p}: no such file or directory");
+            ok = false;
+            continue;
+        }
+        let mut lines: Vec<(String, u64)> = Vec::new();
+        let total = tree_size(path, &mut |d, n| lines.push((d.display().to_string(), n)));
+        if !o.has('s') {
+            for (d, n) in &lines {
+                let _ = writeln!(io.out, "{}\t{d}", fmt(*n));
+            }
+            if !path.is_dir() {
+                let _ = writeln!(io.out, "{}\t{p}", fmt(total));
+            }
+        } else {
+            let _ = writeln!(io.out, "{}\t{p}", fmt(total));
+        }
+    }
+    code(ok)
+}
+
+/// `diff FILE1 FILE2` in the traditional format (`1c1`, `2d1`, `3a4`); `-q` only says whether
+/// they differ. Exit 0 same, 1 different, 2 trouble. Files of more than 4000 lines are compared
+/// only for equality.
+fn diff(args: &[String], io: &mut Io) -> i32 {
+    let o = match Opts::parse(args, "") {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = writeln!(io.err, "diff: {e}");
+            return 2;
+        }
+    };
+    let [a, b] = o.operands.as_slice() else {
+        let _ = writeln!(io.err, "usage: diff [-q] FILE1 FILE2");
+        return 2;
+    };
+    let (x, y) = match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => (x, y),
+        (Err(e), _) => {
+            let _ = writeln!(io.err, "diff: {a}: {e}");
+            return 2;
+        }
+        (_, Err(e)) => {
+            let _ = writeln!(io.err, "diff: {b}: {e}");
+            return 2;
+        }
+    };
+    if x == y {
+        return 0;
+    }
+    if o.has('q') {
+        let _ = writeln!(io.out, "Files {a} and {b} differ");
+        return 1;
+    }
+    let (p, q) = (lines_of(&x), lines_of(&y));
+    if p.len() > 4000 || q.len() > 4000 {
+        let _ = writeln!(io.out, "Files {a} and {b} differ (too long to list)");
+        return 1;
+    }
+    // Longest common subsequence table, then walk it to find the changed stretches.
+    let (n, m) = (p.len(), q.len());
+    let mut t = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i][j] = if p[i] == q[j] {
+                t[i + 1][j + 1] + 1
+            } else {
+                t[i + 1][j].max(t[i][j + 1])
+            };
+        }
+    }
+    let range = |from: usize, to: usize| match to - from {
+        1 => format!("{}", from + 1),
+        _ => format!("{},{}", from + 1, to),
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && p[i] == q[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (si, sj) = (i, j);
+        while (i < n || j < m) && !(i < n && j < m && p[i] == q[j]) {
+            if j >= m || (i < n && t[i + 1][j] >= t[i][j + 1]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        let head = match (i > si, j > sj) {
+            (true, true) => format!("{}c{}", range(si, i), range(sj, j)),
+            (true, false) => format!("{}d{}", range(si, i), sj),
+            _ => format!("{}a{}", si, range(sj, j)),
+        };
+        let _ = writeln!(io.out, "{head}");
+        for l in &p[si..i] {
+            let _ = io.out.write_all(b"< ");
+            let _ = io.out.write_all(l);
+            let _ = io.out.write_all(b"\n");
+        }
+        if i > si && j > sj {
+            let _ = writeln!(io.out, "---");
+        }
+        for l in &q[sj..j] {
+            let _ = io.out.write_all(b"> ");
+            let _ = io.out.write_all(l);
+            let _ = io.out.write_all(b"\n");
+        }
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +756,63 @@ mod tests {
             err: &mut err,
         };
         assert_eq!(yes(&["no".into()], &mut io), 0);
+    }
+
+    #[test]
+    fn printf_formats_and_reuses_the_format() {
+        assert_eq!(sh("printf %s-%d\\n a 5", "").1, "a-5\n");
+        assert_eq!(
+            sh("printf %5s|%-5s|%05d\\n ab cd 42", "").1,
+            "   ab|cd   |00042\n"
+        );
+        assert_eq!(sh("printf %x,%o,%c 255 8 xyz", "").1, "ff,10,x");
+        assert_eq!(sh("printf [%s]\\n a b c", "").1, "[a]\n[b]\n[c]\n");
+        assert_eq!(sh("printf 100%%", "").1, "100%");
+        assert_eq!(sh("printf %.2s abcdef", "").1, "ab");
+        assert_eq!(sh("printf %d notanumber", "").0, 1);
+        assert_eq!(sh("printf a\\x41\\101", "").1, "aAA");
+    }
+
+    #[test]
+    fn od_dumps_bytes() {
+        assert_eq!(sh("od -c", "ab\n").1, "0000000   a   b  \\n\n0000003\n");
+        assert_eq!(sh("od -x", "ab").1, "0000000 6261\n0000002\n");
+    }
+
+    #[test]
+    fn id_whoami_and_du() {
+        assert!(sh("id", "").1.starts_with("uid="));
+        assert!(!sh("whoami", "").1.trim().is_empty());
+        let d = tmp("du");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("sub/b"), vec![0u8; 1000]).unwrap();
+        let (_, out, _) = sh(&format!("du -s {}", d.display()), "");
+        assert!(out.starts_with("4\t"), "{out}");
+        let (_, out, _) = sh(&format!("du {}", d.display()), "");
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert_eq!(sh("du /no/such/place", "").0, 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn diff_lists_changes_in_the_traditional_format() {
+        let d = tmp("diff");
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::write(&a, "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(&b, "one\n2\nthree\nfour\nfive\n").unwrap();
+        let (st, out, _) = sh(&format!("diff {} {}", a.display(), b.display()), "");
+        assert_eq!(st, 1);
+        assert_eq!(out, "2c2\n< two\n---\n> 2\n4a5\n> five\n");
+        std::fs::write(&b, "one\nthree\nfour\n").unwrap();
+        let (_, out, _) = sh(&format!("diff {} {}", a.display(), b.display()), "");
+        assert_eq!(out, "2d1\n< two\n");
+        assert_eq!(
+            sh(&format!("diff {} {}", a.display(), a.display()), "").0,
+            0
+        );
+        let (st, out, _) = sh(&format!("diff -q {} {}", a.display(), b.display()), "");
+        assert_eq!((st, out.starts_with("Files")), (1, true));
+        let _ = std::fs::remove_dir_all(d);
     }
 }
