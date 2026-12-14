@@ -17,7 +17,8 @@ Q4_K_M, 8 threads, context 4096, one conversation at a time, temperature 0, medi
 
 | Server | Load | Prefill (about 480 tokens) | Decode | Peak memory |
 |---|---|---|---|---|
-| MOULI (`mouli-serve`), one-pass input rounding (default) | 0.8 s | 15.9 s | 7.6 tokens/s | 911 MiB |
+| MOULI (`mouli-serve`), one-pass input rounding (default), with the faster Q6_K path and read-ahead (2 runs) | 0.8 s | 15.9 s | 8.6 tokens/s | 911 MiB |
+| MOULI before that (one run of 3 earlier: 7.6 tokens/s) | 0.8 s | 15.9 s | 7.6 tokens/s | 911 MiB |
 | MOULI with `MOULI_EXACT=1` (two passes) | 1.3 s | 26.8 s | 6.6 tokens/s | 911 MiB |
 | llama.cpp b12628 | 2.2 s | 8.5 s | 14.3 tokens/s | 1513 MiB |
 
