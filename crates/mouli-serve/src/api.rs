@@ -89,6 +89,8 @@ pub struct Config {
     pub max_chars: usize,
     /// How long and how many requests may wait for the model.
     pub queue: crate::gate::Limits,
+    /// Tokens (prompt plus generated) each key may use per UTC day; `0` means no limit.
+    pub daily_tokens: u64,
 }
 
 impl Default for Config {
@@ -100,17 +102,65 @@ impl Default for Config {
             max_messages: 64,
             max_chars: 256 * 1024,
             queue: crate::gate::Limits::default(),
+            daily_tokens: 0,
         }
     }
 }
 
+/// A stream that notes the status of the response written to it.
+struct Sniff<'a, S> {
+    inner: &'a mut S,
+    /// The first bytes written, enough to read the status from.
+    head: Vec<u8>,
+    status: Option<u16>,
+}
+
+impl<S: Read> Read for Sniff<'_, S> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(b)
+    }
+}
+
+impl<S: Write> Write for Sniff<'_, S> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(b)?;
+        if self.status.is_none() && self.head.len() < 12 {
+            let room = 12 - self.head.len();
+            self.head.extend_from_slice(&b[..n.min(room)]);
+            if self.head.len() == 12 && self.head.starts_with(b"HTTP/1.1 ") {
+                self.status = std::str::from_utf8(&self.head[9..12])
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+            }
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A key file the server re-reads when it changes, so a revoked key stops working without a restart.
+struct KeyWatch {
+    path: std::path::PathBuf,
+    /// When the file was last looked at, and its modification time then.
+    seen: Mutex<(std::time::Instant, Option<std::time::SystemTime>)>,
+    every: std::time::Duration,
+}
+
+/// How often the key file is checked for changes.
+const KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The server: keys, limits and one backend. Share it between connection threads.
 pub struct Server<B: Backend> {
-    keys: KeyStore,
+    keys: std::sync::RwLock<KeyStore>,
+    key_file: Option<KeyWatch>,
+    log: Option<Mutex<std::fs::File>>,
     cfg: Config,
     backend: Arc<Mutex<B>>,
     gate: Arc<Gate>,
     metrics: Arc<Metrics>,
+    usage: crate::usage::Usage,
     agent: Option<Agent>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
@@ -220,14 +270,59 @@ impl<B: Backend> Server<B> {
     /// A server with these keys, limits and backend.
     pub fn new(keys: KeyStore, cfg: Config, backend: B) -> Self {
         Server {
-            keys,
+            keys: std::sync::RwLock::new(keys),
+            key_file: None,
+            log: None,
             gate: Arc::new(Gate::new(cfg.queue)),
             metrics: Arc::new(Metrics::default()),
+            usage: crate::usage::Usage::new(cfg.daily_tokens),
             cfg,
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Re-reads the key file whenever it changes (checked at most every two seconds). A file
+    /// that no longer parses is ignored and the keys in use stay, so a typo cannot lock everyone out.
+    pub fn watch_keys(&mut self, path: std::path::PathBuf) {
+        self.watch_keys_every(path, KEY_CHECK);
+    }
+
+    /// [`Server::watch_keys`] with a chosen check interval.
+    pub fn watch_keys_every(&mut self, path: std::path::PathBuf, every: std::time::Duration) {
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.key_file = Some(KeyWatch {
+            path,
+            seen: Mutex::new((std::time::Instant::now(), mtime)),
+            every,
+        });
+    }
+
+    fn reload_keys(&self) {
+        let Some(w) = &self.key_file else { return };
+        let Ok(mut seen) = w.seen.lock() else { return };
+        if seen.0.elapsed() < w.every {
+            return;
+        }
+        seen.0 = std::time::Instant::now();
+        let mtime = std::fs::metadata(&w.path).and_then(|m| m.modified()).ok();
+        if mtime == seen.1 {
+            return;
+        }
+        seen.1 = mtime;
+        match std::fs::read_to_string(&w.path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| KeyStore::parse(&t))
+        {
+            Ok(k) => {
+                if let Ok(mut cur) = self.keys.write() {
+                    eprintln!("mouli-serve: key file reloaded ({} key(s))", k.len());
+                    *cur = k;
+                }
+            }
+            Err(e) => eprintln!("mouli-serve: key file changed but not reloaded: {e}"),
         }
     }
 
@@ -293,7 +388,60 @@ impl<B: Backend> Server<B> {
                 return;
             }
         };
-        let _ = self.route(stream, &req, now);
+        let started = std::time::Instant::now();
+        let mut seen = Sniff {
+            inner: stream,
+            head: Vec::new(),
+            status: None,
+        };
+        let _ = self.route(&mut seen, &req, now);
+        self.log_request(&req, seen.status, now, started);
+    }
+
+    /// Writes one line to the request log, if there is one: when, which key (by name), what was
+    /// asked, the status and the time taken. Never the request body or the answer.
+    fn log_request(
+        &self,
+        req: &http::Request,
+        status: Option<u16>,
+        now: u64,
+        started: std::time::Instant,
+    ) {
+        let Some(log) = &self.log else { return };
+        let who = self.keys.read().ok().and_then(|k| {
+            bearer(req.header("authorization"))
+                .and_then(|t| k.lookup_at(t, now).map(|e| e.name.clone()))
+        });
+        let line = json::obj(vec![
+            ("ts", Value::Num(now as f64)),
+            ("key", who.as_deref().map_or(Value::Null, json::s)),
+            ("method", json::s(&req.method)),
+            ("path", json::s(&req.path)),
+            (
+                "status",
+                status.map_or(Value::Null, |s| Value::Num(f64::from(s))),
+            ),
+            ("ms", Value::Num(started.elapsed().as_millis() as f64)),
+        ])
+        .to_json();
+        if let Ok(mut f) = log.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// Appends one JSON line per request to `path` (created private to the owner).
+    ///
+    /// # Errors
+    /// When the file cannot be opened.
+    pub fn set_log(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        self.log = Some(Mutex::new(f));
+        Ok(())
     }
 
     fn route<S: Write>(&self, w: &mut S, req: &http::Request, now: u64) -> std::io::Result<()> {
@@ -311,14 +459,17 @@ impl<B: Backend> Server<B> {
         let known = agent_path
             || matches!(
                 req.path.as_str(),
-                "/v1/models" | "/v1/chat/completions" | "/metrics"
+                "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/usage"
             );
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
         }
         Metrics::add(&self.metrics.requests, 1);
-        let Some(entry) = bearer(req.header("authorization")).and_then(|t| self.keys.lookup(t))
-        else {
+        self.reload_keys();
+        let entry = self.keys.read().ok().and_then(|k| {
+            bearer(req.header("authorization")).and_then(|t| k.lookup_at(t, now).cloned())
+        });
+        let Some(entry) = entry else {
             Metrics::add(&self.metrics.unauthorized, 1);
             return reply(
                 w,
@@ -379,6 +530,24 @@ impl<B: Backend> Server<B> {
                 ]);
                 http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
             }
+            ("GET", "/v1/usage") => {
+                let used = self.usage.used(key, now);
+                let body = json::obj(vec![
+                    ("object", json::s("usage")),
+                    ("tokens_today", Value::Num(used as f64)),
+                    (
+                        "daily_limit",
+                        self.usage
+                            .limit()
+                            .map_or(Value::Null, |l| Value::Num(l as f64)),
+                    ),
+                    (
+                        "resets_in_seconds",
+                        Value::Num((crate::usage::DAY - now % crate::usage::DAY) as f64),
+                    ),
+                ]);
+                http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
+            }
             ("GET", "/metrics") => {
                 let models = self.backend.lock().map_or(0, |b| b.models().len());
                 let text = self.metrics.render(self.gate.waiting(), models);
@@ -390,6 +559,7 @@ impl<B: Backend> Server<B> {
                     &[],
                 )
             }
+            (_, "/v1/usage") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             ("POST", "/v1/chat/completions") => self.chat(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
@@ -398,7 +568,13 @@ impl<B: Backend> Server<B> {
     }
 
     /// Counts a finished generation.
-    fn record(&self, result: &Result<Finish, String>, started: std::time::Instant) {
+    fn record(
+        &self,
+        result: &Result<Finish, String>,
+        started: std::time::Instant,
+        key: &str,
+        now: u64,
+    ) {
         Metrics::add(
             &self.metrics.generation_ms,
             started.elapsed().as_millis() as u64,
@@ -408,6 +584,8 @@ impl<B: Backend> Server<B> {
                 Metrics::add(&self.metrics.chats_ok, 1);
                 Metrics::add(&self.metrics.prompt_tokens, f.prompt_tokens as u64);
                 Metrics::add(&self.metrics.completion_tokens, f.completion_tokens as u64);
+                self.usage
+                    .add(key, now, (f.prompt_tokens + f.completion_tokens) as u64);
             }
             Err(_) => Metrics::add(&self.metrics.chats_failed, 1),
         }
@@ -433,6 +611,19 @@ impl<B: Backend> Server<B> {
                 )
             }
         };
+        if let Err(wait) = self.usage.check(key, now) {
+            Metrics::add(&self.metrics.quota_refused, 1);
+            return http::write_response(
+                w,
+                429,
+                json_type,
+                &err_body(
+                    "quota_exceeded",
+                    "this key has used its daily token allowance",
+                ),
+                &[("Retry-After", &wait.to_string())],
+            );
+        }
         // Wait for a turn: keys are served in turn, and a long wait is refused.
         let turn = match self.gate.enter(key) {
             Ok(t) => t,
@@ -522,7 +713,7 @@ impl<B: Backend> Server<B> {
                 gone |= !ok;
                 ok
             });
-            self.record(&result, started);
+            self.record(&result, started, key, now);
             if gone {
                 return Ok(());
             }
@@ -542,7 +733,7 @@ impl<B: Backend> Server<B> {
             text.push_str(piece);
             true
         });
-        self.record(&result, started);
+        self.record(&result, started, key, now);
         match result {
             Ok(f) => {
                 let body = json::obj(vec![
@@ -1609,6 +1800,166 @@ mod tests {
             Some(Value::Arr(a)) => a.clone(),
             _ => panic!("{t}"),
         }
+    }
+
+    #[test]
+    fn a_daily_token_allowance_stops_a_key_and_resets_with_the_day() {
+        let keys = KeyStore::parse(&format!(
+            "{}\n{}\n",
+            key_line("alice", "sk-a"),
+            key_line("bob", "sk-b")
+        ))
+        .unwrap();
+        let s = Server::new(
+            keys,
+            Config {
+                daily_tokens: 10,
+                per_minute: 1000,
+                ..Config::default()
+            },
+            Echo,
+        );
+        let day = 7 * crate::usage::DAY;
+        let ask = |key: &str, now: u64| {
+            call(
+                &s,
+                "POST",
+                "/v1/chat/completions",
+                Some(key),
+                r#"{"model":"tiny","messages":[{"role":"user","content":"a b c d e"}]}"#,
+                now,
+            )
+        };
+        // Each answer costs 3 prompt + 5 generated = 8 tokens: the second starts under the limit
+        // (8 < 10) and finishes over it; the third is refused.
+        assert_eq!(ask("sk-a", day + 100).0, 200);
+        assert_eq!(ask("sk-a", day + 101).0, 200);
+        let (st, t) = ask("sk-a", day + 102);
+        assert_eq!(st, 429, "{t}");
+        assert!(t.contains("quota_exceeded"), "{t}");
+        assert!(t.to_ascii_lowercase().contains("retry-after: 86298"), "{t}");
+        assert_eq!(
+            ask("sk-b", day + 102).0,
+            200,
+            "another key is not held back"
+        );
+        let (st, u) = call(&s, "GET", "/v1/usage", Some("sk-a"), "", day + 103);
+        assert_eq!(st, 200, "{u}");
+        assert!(
+            u.contains("\"tokens_today\":16") && u.contains("\"daily_limit\":10"),
+            "{u}"
+        );
+        assert_eq!(call(&s, "GET", "/v1/usage", None, "", day).0, 401);
+        assert_eq!(ask("sk-a", day + crate::usage::DAY + 5).0, 200, "next day");
+        let (_, m) = call(&s, "GET", "/metrics", Some("sk-a"), "", day + 104);
+        assert!(m.contains("mouli_quota_refused_total 1"), "{m}");
+    }
+
+    #[test]
+    fn a_revoked_or_expired_key_stops_working_without_a_restart() {
+        let dir = std::env::temp_dir().join(format!("mouli-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keys.txt");
+        let both = format!(
+            "{}\n{}\n",
+            key_line("alice", "sk-a"),
+            key_line("bob", "sk-b")
+        );
+        std::fs::write(&file, &both).unwrap();
+        let mut s = Server::new(KeyStore::parse(&both).unwrap(), Config::default(), Echo);
+        s.watch_keys_every(file.clone(), std::time::Duration::ZERO);
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-a"), "", 0).0, 200);
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 0).0, 200);
+        // Revoke alice: the file changes; the next request sees it.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&file, format!("{}\n", key_line("bob", "sk-b"))).unwrap();
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-a"), "", 0).0, 401);
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 0).0, 200);
+        // A damaged file changes nothing: bob still works.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&file, "this is not a key file\n").unwrap();
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 0).0, 200);
+        // An expiry: valid before the time, refused from it.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(
+            &file,
+            format!(
+                "{}\n",
+                crate::auth::with_expiry(&key_line("bob", "sk-b"), 1000)
+            ),
+        )
+        .unwrap();
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 999).0, 200);
+        assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 1000).0, 401);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_request_log_names_the_key_and_the_status_but_never_the_content() {
+        let path = std::env::temp_dir().join(format!("mouli-log-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut s = server(60);
+        s.set_log(&path).unwrap();
+        let body = r#"{"model":"tiny","messages":[{"role":"user","content":"SECRET-WORDS"}]}"#;
+        call(&s, "POST", "/v1/chat/completions", Some("sk-a"), body, 100);
+        call(&s, "GET", "/v1/models", Some("wrong"), "", 101);
+        call(&s, "GET", "/nope", None, "", 102);
+        let log = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = log.lines().map(|l| json::parse(l).unwrap()).collect();
+        assert_eq!(rows.len(), 3, "{log}");
+        assert_eq!(rows[0].str("key"), Some("alice"));
+        assert_eq!(rows[0].str("path"), Some("/v1/chat/completions"));
+        assert!(
+            matches!(rows[0].get("status"), Some(Value::Num(n)) if *n == 200.0),
+            "{log}"
+        );
+        assert!(matches!(rows[1].get("key"), Some(Value::Null)));
+        assert!(matches!(rows[1].get("status"), Some(Value::Num(n)) if *n == 401.0));
+        assert!(matches!(rows[2].get("status"), Some(Value::Num(n)) if *n == 404.0));
+        assert!(
+            !log.contains("SECRET-WORDS") && !log.contains("sk-a"),
+            "{log}"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_agent_session_that_repeats_one_call_is_stopped_but_chat_is_not() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let path = format!("/v1/agent/sessions/{sid}/messages");
+        let say = |text: &str| {
+            call(
+                &s,
+                "POST",
+                &path,
+                Some("sk-ann"),
+                &format!(r#"{{"text":"{text}"}}"#),
+                0,
+            )
+            .0
+        };
+        for _ in 0..8 {
+            assert_eq!(say("say hello"), 200, "repeating chat is fine");
+        }
+        let mut codes = Vec::new();
+        for _ in 0..6 {
+            codes.push(say("/files.list"));
+        }
+        assert_eq!(codes[3], codes[0], "warned calls still go through");
+        assert_eq!(codes[4], 429, "{codes:?}");
+        assert_eq!(codes[5], 429);
+        assert_ne!(
+            say("/files.read x"),
+            429,
+            "a different call is allowed again"
+        );
     }
 
     #[test]

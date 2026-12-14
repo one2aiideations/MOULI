@@ -44,6 +44,12 @@ pub fn key_line_for(name: &str, key: &str, who: &Identity) -> String {
     )
 }
 
+/// Adds an expiry (Unix seconds) to a key line.
+#[must_use]
+pub fn with_expiry(line: &str, expires: u64) -> String {
+    format!("{line} expires={expires}")
+}
+
 /// Who a key acts as on the agent endpoints. The server uses these, never anything a request
 /// claims about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +69,8 @@ pub struct Entry {
     pub name: String,
     /// Who it acts as; `None` means it may use the model API only.
     pub identity: Option<Identity>,
+    /// The Unix time after which the key stops working, if it has an expiry.
+    pub expires: Option<u64>,
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -105,7 +113,15 @@ impl KeyStore {
             let (Some(name), Some(h)) = (it.next(), it.next()) else {
                 return Err(bad("expected `name hash`"));
             };
-            let rest: Vec<&str> = it.collect();
+            let mut rest: Vec<&str> = it.collect();
+            let mut expires = None;
+            if let Some(v) = rest.last().and_then(|l| l.strip_prefix("expires=")) {
+                expires = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| bad("expires= needs Unix seconds"))?,
+                );
+                rest.pop();
+            }
             let identity = match rest[..] {
                 [] => None,
                 [t, u, r] if plain(t, 40) && plain(u, 40) && plain(r, 40) => Some(Identity {
@@ -128,6 +144,7 @@ impl KeyStore {
                 Entry {
                     name: name.to_string(),
                     identity,
+                    expires,
                 },
                 hash,
             ));
@@ -147,7 +164,7 @@ impl KeyStore {
         self.entries.is_empty()
     }
 
-    /// The key `token` matches, if any.
+    /// The key `token` matches, if any, whatever its expiry.
     #[must_use]
     pub fn lookup(&self, token: &str) -> Option<&Entry> {
         let h = hash_key(token);
@@ -158,6 +175,29 @@ impl KeyStore {
             }
         }
         found
+    }
+
+    /// The key `token` matches if it has not expired at `now` (Unix seconds).
+    #[must_use]
+    pub fn lookup_at(&self, token: &str, now: u64) -> Option<&Entry> {
+        self.lookup(token)
+            .filter(|e| e.expires.is_none_or(|t| now < t))
+    }
+
+    /// The key file text without the key called `name`, or `None` if there is no such key.
+    #[must_use]
+    pub fn without(text: &str, name: &str) -> Option<String> {
+        let mut found = false;
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let hit =
+                    l.split_whitespace().next() == Some(name) && !l.trim_start().starts_with('#');
+                found |= hit;
+                !hit
+            })
+            .collect();
+        found.then(|| kept.join("\n") + "\n")
     }
 
     /// The name of the key `token` matches, if any.
@@ -250,5 +290,46 @@ mod tests {
         assert_eq!(bearer(Some("Bearer ")), None);
         assert_eq!(bearer(Some("Bearer")), None);
         assert_eq!(bearer(None), None);
+    }
+
+    #[test]
+    fn expiry_parses_and_is_enforced_and_a_key_can_be_removed_from_the_text() {
+        let line = with_expiry(&key_line("a", "sk-1"), 500);
+        let st = KeyStore::parse(&format!("{line}\n{}\n", key_line("b", "sk-2"))).unwrap();
+        assert_eq!(
+            st.lookup_at("sk-1", 499).map(|e| e.name.as_str()),
+            Some("a")
+        );
+        assert!(st.lookup_at("sk-1", 500).is_none());
+        assert!(
+            st.lookup_at("sk-2", u64::MAX).is_some(),
+            "no expiry, no end"
+        );
+        assert_eq!(st.lookup("sk-1").and_then(|e| e.expires), Some(500));
+        let id = Identity {
+            tenant: "t".into(),
+            user: "u".into(),
+            role: "r".into(),
+        };
+        let both = with_expiry(&key_line_for("c", "sk-3", &id), 9);
+        assert!(KeyStore::parse(&both)
+            .unwrap()
+            .lookup("sk-3")
+            .unwrap()
+            .identity
+            .is_some());
+        assert!(KeyStore::parse("a 00 expires=x").is_err());
+        let text = format!(
+            "# keep\n{}\n{}\n",
+            key_line("a", "sk-1"),
+            key_line("b", "sk-2")
+        );
+        let left = KeyStore::without(&text, "a").unwrap();
+        assert!(left.contains("# keep") && !left.contains("a ") && left.contains("b "));
+        assert!(KeyStore::without(&text, "zzz").is_none());
+        assert!(
+            KeyStore::without("# a note\n", "a").is_none(),
+            "comments are not keys"
+        );
     }
 }
