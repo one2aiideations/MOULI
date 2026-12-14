@@ -10,34 +10,53 @@ by a second person, a signed audit chain).
 
 - **Its own engine, no llama.cpp in the server.** `mouli-llm` reads GGUF itself (Llama 3, Gemma 4; Q2_K to Q8_0,
   IQ4_NL, IQ4_XS, MXFP4, F16, BF16) with AVX2 integer kernels.
-- **Uses less memory.** Llama-3.2-1B Q4_K_M: 911 MB resident against 1545 MB for llama.cpp on the same laptop.
+- **Uses less memory.** Llama-3.2-1B Q4_K_M with a 4096-token context: 911 MiB resident against 1513 MiB for llama.cpp on the same laptop (`bench/`).
 - **Fits any model to the machine.** A memory planner places each layer on the GPU, in RAM, or streams it from disk,
   and refuses with a reason rather than crashing. It also gives a ceiling on tokens per second from the machine's
-  measured memory speed.
+  measured memory speed. `mouli-serve fit MODEL` answers "will it run here, and how fast?" before you load anything;
+  a running server answers the same at `GET /v1/fit`.
 - **GPU through Vulkan, not CUDA.** `mouli-gpu` (wgpu) runs on Intel, AMD and NVIDIA cards; the CPU path stays
   first-class for servers without one.
 - **A server you can put on the internet.** OpenAI-style `/v1/chat/completions` with streaming, hashed API keys
-  with tenant/user/role, rate limits, a fair queue with 503 when busy, `/metrics`, a prefix cache that keeps
-  conversations fast, scheduled jobs, state that survives restarts, and a `web.fetch` tool that is off until
-  you list the hosts a tenant may read.
+  with tenant/user/role that can expire or be revoked without a restart, per-minute rate limits and a daily
+  token allowance per key, a fair queue with 503 when busy, `/metrics`, a request log that never contains
+  message text, a prefix cache that keeps conversations fast, scheduled jobs, state that survives restarts, an
+  agent loop guard, and a `web.fetch` tool that is off until you list the hosts a tenant may read. The official
+  OpenAI Python client works against it (`crates/mouli-serve/tests/openai_compat.py`), including `stop`, function
+  calling and a JSON mode that constrains decoding so the answer is always a valid JSON object. Runnable
+  examples: `examples/`.
 
 ## Honest status
 
 Early development; nothing here is production-ready. The engine is **slower than llama.cpp**: on the same laptop
-(i5-8350U, 8 threads, Llama-3.2-1B Q4_K_M) generation runs at about 6 tokens/s against 12.6, and a 476-token
-prompt takes about 26 s against 9 s. The GPU path is correct but not yet fast (about 2.5 s per token on an
+(i5-8350U, 8 threads, Llama-3.2-1B Q4_K_M, `bench/run.py`) generation runs at about 8.6 tokens/s against 14.3, and a
+476-token prompt takes about 16 s against 8.5 s. The GPU path is correct but not yet fast (about 2.5 s per token on an
 integrated GPU). Closing both is the main work. The desktop, the applications and the screens below are tested in
 software only and are not yet part of the boot image, which still runs `moulid`'s own console with llama.cpp
 (`os/README.md`).
 
 ## Try it
 
+With Docker (builds a 1.2 MB static server into an empty image, runs as a non-root user):
+
+```
+docker build -t mouli-serve .
+mkdir -p models data && cp /path/to/model.gguf models/
+docker run --rm --user "$(id -u)" -v "$PWD/data:/data" mouli-serve keygen me /data/keys.txt --tenant acme --user me --role user   # shows the key once
+docker compose up                                                                                                                  # serves on 127.0.0.1:8080
+```
+
+Or from source:
+
 ```
 cargo build --release -p mouli-serve
 mouli-serve keygen me keys.txt --tenant acme --user me --role user   # shows the key once
+mouli-serve pull OWNER/REPO/FILE.gguf --models ./models             # download a model (Hugging Face or any https address)
+mouli-serve fit ./models/model.gguf                                  # will it fit? how fast?
 mouli-serve serve --models ./models --keys keys.txt                  # a folder of .gguf files
-cargo run --release -p mouli-llm --example plan -- ./models/model.gguf --measure   # will it fit? how fast?
 ```
+
+Just looking? `mouli-serve serve --models ./models --no-auth` needs no key and listens on this computer only.
 
 Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers stream in). Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-serve/deploy/README.md`.
 
