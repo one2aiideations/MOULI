@@ -360,12 +360,16 @@ fn serve<'m>(
             role: match r {
                 Role::System => ChatRole::System,
                 Role::User => ChatRole::User,
-                Role::Assistant => ChatRole::Assistant,
+                Role::Assistant | Role::Raw => ChatRole::Assistant,
             },
             content: t,
         })
         .collect();
-    let ids = tok.encode(&template.render(&msgs, true), false, true);
+    let ids = match job.messages.as_slice() {
+        // A plain completion: the text as it is, with the start-of-text token the model asks for.
+        [(Role::Raw, text)] => tok.encode(text, true, false),
+        _ => tok.encode(&template.render(&msgs, true), false, true),
+    };
     let n_ctx = model.config().n_ctx;
     if ids.is_empty() || ids.len() >= n_ctx {
         return Err(format!(
