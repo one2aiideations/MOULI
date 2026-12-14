@@ -122,6 +122,37 @@ fn fit_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]`: downloads a model.
+fn pull_command(args: &[String]) -> Result<(), String> {
+    let spec = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("pull needs OWNER/REPO/FILE.gguf or an https address")?;
+    let dir = flag(args, "--models").unwrap_or_else(|| "models".to_string());
+    let client = mouli_http::Client::system()
+        .map_err(|e| format!("cannot read the system certificates: {e:?}"))?;
+    let mut shown = 0u64;
+    let path = mouli_serve::pull::pull(
+        &client,
+        spec,
+        std::path::Path::new(&dir),
+        &mut |done, total| {
+            if done / (64 << 20) != shown / (64 << 20) || total == Some(done) {
+                match total {
+                    Some(t) => eprintln!("  {} of {} MiB", done >> 20, t >> 20),
+                    None => eprintln!("  {} MiB", done >> 20),
+                }
+            }
+            shown = done;
+        },
+    )?;
+    eprintln!(
+        "Saved {}. Serve it with: mouli-serve serve --models {dir} --keys KEYFILE",
+        path.display()
+    );
+    Ok(())
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
     let keys_path = flag(args, "--keys").ok_or("--keys KEYFILE is required")?;
@@ -291,6 +322,7 @@ fn main() {
             _ => Err("usage: mouli-serve revoke NAME KEYFILE".into()),
         },
         Some("fit") => fit_command(&args[1..]),
+        Some("pull") => pull_command(&args[1..]),
         Some("serve") => serve(&args[1..]),
         _ => Err(USAGE.into()),
     };
@@ -300,4 +332,4 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: mouli-serve fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
+const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--daily-tokens N] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
