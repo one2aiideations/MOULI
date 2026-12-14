@@ -222,13 +222,32 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    /// Turns on the agent endpoints (`/v1/agent/...`), using this server's model backend.
-    pub fn enable_agent(&mut self, cfg: &AgentConfig)
+    /// Turns on the agent endpoints (`/v1/agent/...`), using this server's model backend. When
+    /// `cfg.state` is set, the saved state is loaded first.
+    ///
+    /// # Errors
+    /// A message when the saved state is unreadable, damaged or inconsistent, or its audit chain
+    /// is broken. The agent is then not started.
+    pub fn try_enable_agent(&mut self, cfg: &AgentConfig) -> Result<(), String>
     where
         B: 'static,
     {
         let models = self.backend.lock().map(|b| b.models()).unwrap_or_default();
-        self.agent = Some(Agent::start(Arc::clone(&self.backend), &models, cfg));
+        self.agent = Some(Agent::start(Arc::clone(&self.backend), &models, cfg)?);
+        Ok(())
+    }
+
+    /// Like [`Server::try_enable_agent`] for a config that keeps no state.
+    ///
+    /// # Panics
+    /// When `cfg.state` is set and cannot be loaded: use `try_enable_agent` for that.
+    pub fn enable_agent(&mut self, cfg: &AgentConfig)
+    where
+        B: 'static,
+    {
+        if let Err(e) = self.try_enable_agent(cfg) {
+            panic!("the agent could not start: {e}");
+        }
     }
 
     /// Counts a request for `key` in the minute containing `now`; false when over the limit.
@@ -842,6 +861,10 @@ mod tests {
     }
 
     fn agent_server() -> Server<Echo> {
+        agent_server_at(None).unwrap()
+    }
+
+    fn agent_server_at(state: Option<std::path::PathBuf>) -> Result<Server<Echo>, String> {
         use crate::auth::{key_line_for, Identity};
         let who = |t: &str, u: &str, r: &str| Identity {
             tenant: t.into(),
@@ -857,7 +880,7 @@ mod tests {
         ]
         .join("\n");
         let mut s = Server::new(KeyStore::parse(&text).unwrap(), Config::default(), Echo);
-        s.enable_agent(&AgentConfig {
+        s.try_enable_agent(&AgentConfig {
             roles: vec![
                 ("user".into(), vec!["chat".into(), "notes.*".into()]),
                 ("approver".into(), vec!["approve".into()]),
@@ -868,8 +891,9 @@ mod tests {
             ],
             apps: Arc::new(|| vec![Box::new(Notes)]),
             max_tokens: 64,
-        });
-        s
+            state,
+        })?;
+        Ok(s)
     }
 
     fn body_of(t: &str) -> &str {
@@ -1150,6 +1174,7 @@ mod tests {
             ],
             apps: Arc::new(move || vec![Box::new(crate::tools::Files::new(&dir))]),
             max_tokens: 64,
+            state: None,
         });
         let say = |key: &str, sid: &str, text: &str| {
             let body = json::obj(vec![("text", json::s(text))]).to_json();
@@ -1234,5 +1259,216 @@ mod tests {
         assert!(chat.stream);
         // Allows the head and the role chunk, then breaks: the route returns without panicking.
         let _ = s.route(&mut Broken(4), &req, 0);
+    }
+
+    // ---- state that survives a restart ---------------------------------------------------
+
+    fn state_dir(name: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("mouli-serve-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn events_of(t: &str) -> Vec<Value> {
+        let v = json::parse(body_of(t)).unwrap();
+        let Some(Value::Arr(ev)) = v.get("events") else {
+            panic!("{t}")
+        };
+        ev.clone()
+    }
+
+    fn audit_records(dir: &std::path::Path) -> Vec<mouli_interface::audit::AuditRecord> {
+        std::fs::read_to_string(dir.join("audit.log"))
+            .unwrap()
+            .lines()
+            .map(|l| mouli_interface::persist::parse_record(l).unwrap())
+            .collect()
+    }
+
+    /// A first run: ann chats and asks for a delete; returns (session, approval).
+    fn first_run(dir: &std::path::Path) -> (String, String) {
+        let s = agent_server_at(Some(dir.to_path_buf())).unwrap();
+        let sid = open_session(&s, "sk-ann");
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        let (st, _) = call(&s, "POST", &msg, Some("sk-ann"), r#"{"text":"one two"}"#, 0);
+        assert_eq!(st, 200);
+        let (_, t) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-ann"),
+            r#"{"text":"/notes.delete"}"#,
+            0,
+        );
+        let aid = events_of(&t)[0].str("approval").unwrap().to_string();
+        (sid, aid)
+    }
+
+    #[test]
+    fn sessions_owners_approvals_and_the_audit_chain_survive_a_restart() {
+        let dir = state_dir("restart");
+        let (sid, aid) = first_run(&dir);
+        let before = audit_records(&dir);
+        assert!(
+            mouli_interface::audit::AuditLog::from_records(before.clone())
+                .verify()
+                .is_ok()
+        );
+
+        // A new server over the same directory.
+        let s = agent_server_at(Some(dir.clone())).unwrap();
+        let hist = format!("/v1/agent/sessions/{sid}/history");
+        let (st, t) = call(&s, "GET", &hist, Some("sk-ann"), "", 0);
+        assert!(
+            st == 200 && t.contains("one two") && t.contains("two one"),
+            "{t}"
+        );
+        for other in ["sk-bob", "sk-cat", "sk-dan"] {
+            assert_eq!(call(&s, "GET", &hist, Some(other), "", 0).0, 404, "{other}");
+        }
+        // The same person keeps chatting in the same session.
+        let msg = format!("/v1/agent/sessions/{sid}/messages");
+        let (st, _) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-ann"),
+            r#"{"text":"three four"}"#,
+            0,
+        );
+        assert_eq!(st, 200);
+        // The approval is still pending and another person can decide it; a stranger cannot.
+        let path = format!("/v1/agent/approvals/{aid}/decision");
+        assert_eq!(
+            call(&s, "POST", &path, Some("sk-dan"), r#"{"approve":true}"#, 0).0,
+            404
+        );
+        let (st, t) = call(&s, "POST", &path, Some("sk-bob"), r#"{"approve":true}"#, 0);
+        assert!(st == 200 && t.contains("ran notes.delete"), "{t}");
+        // New ids do not collide with the saved ones.
+        let fresh = open_session(&s, "sk-bob");
+        assert_ne!(fresh, sid);
+        assert!(fresh > sid, "{fresh} should come after {sid}");
+        drop(s);
+
+        let after = audit_records(&dir);
+        assert!(after.len() > before.len(), "the chain grew");
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "the old records are untouched"
+        );
+        assert!(mouli_interface::audit::AuditLog::from_records(after)
+            .verify()
+            .is_ok());
+
+        // And a third start sees all of it, the decided approval gone.
+        let s = agent_server_at(Some(dir.clone())).unwrap();
+        let (st, t) = call(&s, "GET", &hist, Some("sk-ann"), "", 0);
+        assert!(st == 200 && t.contains("three four"), "{t}");
+        assert_ne!(
+            call(&s, "POST", &path, Some("sk-bob"), r#"{"approve":true}"#, 0).0,
+            200,
+            "decided once, not again after a restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state_dir("modes");
+        first_run(&dir);
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.clone()), 0o700);
+        for f in ["audit.log", "pending.txt", "sessions.txt", "owners.txt"] {
+            assert_eq!(mode(dir.join(f)), 0o600, "{f}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_audit_record_stops_the_server_from_starting() {
+        let dir = state_dir("tamper");
+        first_run(&dir);
+        let path = dir.join("audit.log");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\tok\t"));
+        let tampered = text.replacen("\tok\t", "\tdenied\t", 1);
+        std::fs::write(&path, &tampered).unwrap();
+        let err = agent_server_at(Some(dir.clone()))
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("audit chain is broken at record"), "{err}");
+        // Nothing was changed by the refusal.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_state_files_stop_the_server_and_are_named() {
+        type Case = (&'static str, fn(&str) -> String, &'static str);
+        let cases: [Case; 6] = [
+            (
+                "sessions.txt",
+                |t| t[..t.len() - 3].to_string(),
+                "sessions.txt",
+            ),
+            ("sessions.txt", |_| "garbage\n".into(), "sessions.txt"),
+            (
+                "pending.txt",
+                |_| "only\tthree\tfields\n".into(),
+                "pending.txt line 1",
+            ),
+            ("owners.txt", |_| String::new(), "owners.txt"),
+            ("audit.log", |t| format!("{t}1\t2\n"), "audit.log line"),
+            ("owners.txt", |t| t.replace("ann", "bob"), "does not match"),
+        ];
+        for (i, (file, damage, expect)) in cases.iter().enumerate() {
+            let dir = state_dir(&format!("corrupt{i}"));
+            first_run(&dir);
+            let path = dir.join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, damage(&text)).unwrap();
+            let err = agent_server_at(Some(dir.clone()))
+                .err()
+                .unwrap_or_else(|| panic!("case {i} started"));
+            assert!(err.contains(expect), "case {i}: {err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_huge_state_file_is_refused_not_read() {
+        let dir = state_dir("huge");
+        first_run(&dir);
+        let big = vec![b'x'; (16 << 20) + 1];
+        std::fs::write(dir.join("owners.txt"), big).unwrap();
+        let err = agent_server_at(Some(dir.clone()))
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_state_directory_nothing_is_written_or_kept() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let s2 = agent_server();
+        assert_eq!(
+            call(
+                &s2,
+                "GET",
+                &format!("/v1/agent/sessions/{sid}/history"),
+                Some("sk-ann"),
+                "",
+                0
+            )
+            .0,
+            404
+        );
     }
 }
