@@ -382,6 +382,14 @@ fn serve(args: &[String]) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "help") => {
+            println!("{HELP}");
+            return;
+        }
+        Some("--version" | "-V") => {
+            println!("mouli-serve {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         Some("keygen") => match (args.get(1), args.get(2)) {
             (Some(n), Some(f)) => keygen(n, f, &args[3..]),
             _ => Err(USAGE.into()),
@@ -408,4 +416,26 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: mouli-serve healthcheck [ADDR] | pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR (--keys KEYFILE | --no-auth) [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
+const USAGE: &str = "usage: mouli-serve COMMAND (try --help)";
+
+const HELP: &str = "mouli-serve: a model server with an OpenAI-style API
+
+commands:
+  serve --models DIR (--keys KEYFILE | --no-auth) [options]   run the server
+  keygen NAME KEYFILE [--tenant T --user U --role R] [--days N]   make an API key (shown once)
+  revoke NAME KEYFILE                                          remove a key
+  pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]   download a model
+  fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream]   will it fit, how fast?
+  healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
+
+serve options:
+  --bind ADDR            listen address (default 127.0.0.1:8080)
+  --per-minute N         requests per key per minute (default 60)
+  --daily-tokens N       tokens per key per UTC day (0 = no limit)
+  --no-ui                do not serve the chat page at /
+  --log FILE             request log (never holds message text)
+  --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
+  --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
+  --no-auth              no key needed (this computer only; --allow-open-network overrides)
+
+other: --version, --help. Docs: crates/mouli-serve/deploy/README.md";
