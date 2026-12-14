@@ -1,0 +1,23 @@
+# mouli-coreutils
+
+The everyday command-line tools in one small program (`mouli-core`), written from the commands'
+public descriptions in safe Rust. A static build is about 0.6 MB, so it fits in an image, a
+container or an initramfs.
+
+```sh
+cargo build --release -p mouli-coreutils
+target/release/mouli-core ls -l            # name the tool as the first argument ...
+ln -s mouli-core ls && ./ls -l             # ... or link it under the tool's name
+```
+
+Over fifty tools:
+
+- text: cat echo head tail wc sort uniq tr cut tee seq tac rev nl printf od yes
+- files: ls pwd mkdir rmdir rm cp mv touch ln basename dirname chmod realpath du cmp diff sha256sum
+- search and edit: grep sed find xargs
+- system: date ps free uptime hostname uname id whoami nproc env which sleep
+- shell helpers: test `[` true false
+
+`grep` and `sed` use their own regular-expression engine with a step limit, so a hostile pattern
+cannot hang the program. Not complete: only the common options of each tool, and the differences
+from GNU or BSD versions are in the tests, not hidden.
