@@ -209,12 +209,28 @@ jobs:
           grep -q "MOULI network: eth0 10.0.2.15/24, dns 10.0.2.3" boot-uefi.log
           echo "The ISO booted under BIOS and UEFI, served a chat reply and passed the self-test"
 
+      - name: Build the engine test ISO (MOULI's own engine instead of llama.cpp)
+        run: |
+          MOULI_MODEL="$RUNNER_TEMP/mouli-tiny.gguf" MOULI_SERIAL=1 MOULI_CMDLINE="mouli.selftest=1 mouli.engine=mouli" \
+            os/make-iso.sh "$RUNNER_TEMP/mouli-out" "$RUNNER_TEMP/mouli-engine.iso"
+
+      - name: Boot with mouli.engine=mouli - mouli-serve loads the model and answers the self-test
+        run: |
+          set -o pipefail
+          ACCEL="-cpu max"; [ -w /dev/kvm ] && ACCEL="-enable-kvm -cpu host"
+          timeout 1500 qemu-system-x86_64 -M pc -m 2048 -smp 2 $ACCEL \
+            -cdrom "$RUNNER_TEMP/mouli-engine.iso" -boot d -nographic -no-reboot | tee boot-engine.log || true
+          grep -q "MOULI engine: mouli-serve" boot-engine.log
+          grep -q "MOULI ready" boot-engine.log
+          grep -q "MOULI chat reply:" boot-engine.log
+          grep -q "MOULI selftest: PASS" boot-engine.log
+
       - name: Collect files to upload
         if: always()
         run: |
           mkdir -p artifact iso
           cp "$RUNNER_TEMP/mouli-out/images/mouli.iso" iso/ || true
-          cp boot-bios.log boot-uefi.log artifact/ || true
+          cp boot-bios.log boot-uefi.log boot-engine.log artifact/ || true
           cp "$RUNNER_TEMP/mouli-out/images/bzImage" "$RUNNER_TEMP/mouli-out/images/rootfs.cpio.gz" artifact/ || true
 
       - name: Upload the release folder

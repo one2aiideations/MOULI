@@ -6,6 +6,8 @@ built by `os/build.sh`); Buildroot builds the kernel, libc and llama.cpp. On boo
 context size, starts `llama-server` on 127.0.0.1, prints `MOULI ready` and offers a chat on the
 console. With `mouli.selftest=1` it sends one prompt, prints the reply and powers off; CI uses this.
 
+With `mouli.engine=mouli` on the kernel command line, moulid starts MOULI's own server (`/usr/bin/mouli-serve`, no key, 127.0.0.1 only) instead of `llama-server`, and prints `MOULI engine: mouli-serve`. CI boots the tiny test model that way too. llama.cpp stays the default until the own engine is as fast.
+
 ## Put it on a USB stick and boot a PC
 
 ```
