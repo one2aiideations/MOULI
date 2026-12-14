@@ -57,8 +57,6 @@ mouli-serve serve --models ./models --keys keys.txt                  # a folder 
 mouli-serve serve --models ./models --no-auth                        # just trying it: no key, this computer only
 ```
 
-Just looking? `mouli-serve serve --models ./models --no-auth` needs no key and listens on this computer only.
-
 Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers stream in). Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-serve/deploy/README.md`.
 
 ## Operating system and hardware
