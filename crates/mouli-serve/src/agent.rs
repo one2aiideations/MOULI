@@ -684,19 +684,32 @@ fn run_job<G: GatewayBackend>(gw: &mut Gateway<G>, due: &crate::jobs::Due) -> (O
     .to_json();
     gw.handle(&say, &mut |l| events.push(l));
     let parsed: Vec<Value> = events.iter().filter_map(|l| json::parse(l).ok()).collect();
+    let mut result = (Outcome::Failed, failure_text(&parsed));
     for v in &parsed {
         match v.str("event") {
             Some("done" | "output") => {
-                return (Outcome::Ok, v.str("text").unwrap_or("").to_string());
+                result = (Outcome::Ok, v.str("text").unwrap_or("").to_string());
+                break;
             }
             Some("approval") => {
                 let id = v.str("approval").unwrap_or("?");
-                return (Outcome::Waiting, format!("waiting for approval {id}"));
+                result = (Outcome::Waiting, format!("waiting for approval {id}"));
+                break;
             }
             _ => {}
         }
     }
-    (Outcome::Failed, failure_text(&parsed))
+    // The run is over: forget its session, unless an approval still needs it.
+    if result.0 != Outcome::Waiting {
+        let close = json::obj(vec![
+            ("op", json::s("close")),
+            ("tenant", json::s(&due.tenant)),
+            ("session", json::s(&session)),
+        ])
+        .to_json();
+        gw.handle(&close, &mut |_| {});
+    }
+    result
 }
 
 fn failure_text(events: &[Value]) -> String {
@@ -772,4 +785,63 @@ fn respond_stream<W: Write>(w: &mut W, rx: &Receiver<String>) -> std::io::Result
         http::write_sse(w, &l)?;
     }
     http::write_sse(w, "[DONE]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::Due;
+
+    struct Echo;
+
+    impl GatewayBackend for Echo {
+        fn complete(
+            &mut self,
+            _route: &Route,
+            _history: &[(String, String)],
+            prompt: &str,
+            on_delta: &mut dyn FnMut(&str),
+        ) -> Result<String, String> {
+            on_delta(prompt);
+            Ok(format!("echo {prompt}"))
+        }
+    }
+
+    fn gateway() -> Gateway<Echo> {
+        let mut ws = Workspace::new(Policy::default(), Limits::default()).unwrap();
+        ws.add_role(Permissions::new("user", &["chat"]));
+        ws.add_model(ModelEntry::new("m", "local", true, &["text"], 4096, 0, 50));
+        Gateway::new(ws, Echo)
+    }
+
+    fn due(text: &str) -> Due {
+        Due {
+            id: 1,
+            tenant: "acme".into(),
+            user: "ann".into(),
+            role: "user".into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_finished_job_run_leaves_no_session_behind() {
+        let mut gw = gateway();
+        for _ in 0..5 {
+            let (outcome, text) = run_job(&mut gw, &due("hello"));
+            assert_eq!(outcome, Outcome::Ok);
+            assert_eq!(text, "echo hello");
+        }
+        assert_eq!(gw.workspace().sessions().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_job_run_also_leaves_none() {
+        let mut gw = gateway();
+        let mut d = due("hello");
+        d.role = "no-such-role".into();
+        let (outcome, _) = run_job(&mut gw, &d);
+        assert_eq!(outcome, Outcome::Failed);
+        assert_eq!(gw.workspace().sessions().count(), 0);
+    }
 }

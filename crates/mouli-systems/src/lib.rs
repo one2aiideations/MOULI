@@ -169,6 +169,13 @@ pub mod gateway {
                         out("session", vec![("session", s(&sid))]);
                         Ok(())
                     })(),
+                    Some("close") => (|| {
+                        let tenant = field("tenant").map_err(Error::Invalid)?;
+                        let sid = field("session").map_err(Error::Invalid)?;
+                        self.workspace.close_session(tenant, sid)?;
+                        out("closed", vec![("session", s(sid))]);
+                        Ok(())
+                    })(),
                     Some("history") => (|| {
                         let tenant = field("tenant").map_err(Error::Invalid)?;
                         let sid = field("session").map_err(Error::Invalid)?;
@@ -407,6 +414,27 @@ pub mod gateway {
                     &format!(r#"{{"op":"say","tenant":"t1","session":"{sid}","text":"again"}}"#),
                 );
                 assert_eq!(ev[2].str("text"), Some("echo again (after 2 turns)"));
+            }
+
+            #[test]
+            fn a_session_can_be_closed_by_its_own_tenant_only() {
+                let mut g = gw();
+                let sid = open(&mut g, "t1");
+                let other = run(
+                    &mut g,
+                    &format!(r#"{{"op":"close","tenant":"t2","session":"{sid}"}}"#),
+                );
+                assert_eq!(other[0].str("event"), Some("error"));
+                let ok = run(
+                    &mut g,
+                    &format!(r#"{{"op":"close","tenant":"t1","session":"{sid}"}}"#),
+                );
+                assert_eq!(ok[0].str("event"), Some("closed"));
+                let after = run(
+                    &mut g,
+                    &format!(r#"{{"op":"history","tenant":"t1","session":"{sid}"}}"#),
+                );
+                assert_eq!(after[0].str("event"), Some("error"));
             }
 
             #[test]
