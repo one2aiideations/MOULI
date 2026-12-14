@@ -1,13 +1,45 @@
 # MOULI
 
-MOULI is a lean, AI-native operating system for x86_64 laptops (CPU and GPU), written in Rust. It boots
-from a Buildroot image in which `moulid` is PID 1 and llama.cpp is the local inference engine
-(`os/README.md`). Everything runs through one governed interface: policy, approvals by a second
-person for consequential actions, and a hash-chained audit log.
+**A model server and AI operating system in Rust, with its own inference engine.** Run GGUF models on a laptop,
+a GPU-less VPS or a rented GPU machine; every agent action goes through one governed interface (roles, approvals
+by a second person, a signed audit chain).
 
-Status: early development. Nothing here is production-ready. The desktop, the applications and the
-screens below are tested in software only; they are not yet part of the boot image, which still
-runs `moulid`'s own console.
+[![CI](https://github.com/one2aiideations/MOULI/actions/workflows/rust.yml/badge.svg)](https://github.com/one2aiideations/MOULI/actions)
+
+## Why look at it
+
+- **Its own engine, no llama.cpp in the server.** `mouli-llm` reads GGUF itself (Llama 3, Gemma 4; Q2_K to Q8_0,
+  IQ4_NL, IQ4_XS, MXFP4, F16, BF16) with AVX2 integer kernels.
+- **Uses less memory.** Llama-3.2-1B Q4_K_M: 911 MB resident against 1545 MB for llama.cpp on the same laptop.
+- **Fits any model to the machine.** A memory planner places each layer on the GPU, in RAM, or streams it from disk,
+  and refuses with a reason rather than crashing. It also gives a ceiling on tokens per second from the machine's
+  measured memory speed.
+- **GPU through Vulkan, not CUDA.** `mouli-gpu` (wgpu) runs on Intel, AMD and NVIDIA cards; the CPU path stays
+  first-class for servers without one.
+- **A server you can put on the internet.** OpenAI-style `/v1/chat/completions` with streaming, hashed API keys
+  with tenant/user/role, rate limits, a fair queue with 503 when busy, `/metrics`, a prefix cache that keeps
+  conversations fast, scheduled jobs, state that survives restarts, and a `web.fetch` tool that is off until
+  you list the hosts a tenant may read.
+
+## Honest status
+
+Early development; nothing here is production-ready. The engine is **slower than llama.cpp**: on the same laptop
+(i5-8350U, 8 threads, Llama-3.2-1B Q4_K_M) generation runs at about 6 tokens/s against 12.6, and a 476-token
+prompt takes about 26 s against 9 s. The GPU path is correct but not yet fast (about 2.5 s per token on an
+integrated GPU). Closing both is the main work. The desktop, the applications and the screens below are tested in
+software only and are not yet part of the boot image, which still runs `moulid`'s own console with llama.cpp
+(`os/README.md`).
+
+## Try it
+
+```
+cargo build --release -p mouli-serve
+mouli-serve keygen me keys.txt --tenant acme --user me --role user   # shows the key once
+mouli-serve serve --models ./models --keys keys.txt                  # a folder of .gguf files
+cargo run --release -p mouli-llm --example plan -- ./models/model.gguf --measure   # will it fit? how fast?
+```
+
+Server options, the queue, `/metrics`, agents and `web.fetch`: `crates/mouli-serve/deploy/README.md`.
 
 ## Operating system and hardware
 
