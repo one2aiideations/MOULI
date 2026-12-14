@@ -6,9 +6,11 @@
 //!                                          With tenant, user and role the key may also use /v1/agent/
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
+//!                   [--ram-gb N] [--context N]
 //!                   [--agent [--files DIR] [--state DIR]]
 //! ```
 
+use mouli_llm::plan::Budget;
 use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
 use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
@@ -80,7 +82,14 @@ fn serve(args: &[String]) -> Result<(), String> {
             "{keys_path} has no keys; make one with `mouli-serve keygen NAME {keys_path}`"
         ));
     }
-    let engine = Engine::open(&PathBuf::from(&models))?;
+    let mut engine = Engine::open(&PathBuf::from(&models))?;
+    if let Some(gb) = flag(args, "--ram-gb") {
+        let gb: f64 = gb.parse().map_err(|_| "--ram-gb must be a number")?;
+        engine.set_memory(Budget::ram_only((gb * (1u64 << 30) as f64) as u64));
+    }
+    if let Some(n) = flag(args, "--context") {
+        engine.set_cache_tokens(n.parse().map_err(|_| "--context must be a whole number")?);
+    }
     let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
     eprintln!(
@@ -147,7 +156,7 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--agent [--files DIR] [--state DIR]]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--agent [--files DIR] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");

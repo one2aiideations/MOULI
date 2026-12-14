@@ -12931,6 +12931,20 @@ pub mod plan {
             }
         }
 
+        /// RAM-only budget of the memory this machine reports as available (Linux:
+        /// `MemAvailable` in `/proc/meminfo`); `None` where that cannot be read.
+        pub fn detect_ram() -> Option<Budget> {
+            let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let kb: u64 = text
+                .lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:"))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            Some(Budget::ram_only(kb.saturating_mul(1024)))
+        }
+
         /// A budget with a GPU as well.
         pub fn with_gpu(ram: u64, gpu: u64) -> Budget {
             Budget {
