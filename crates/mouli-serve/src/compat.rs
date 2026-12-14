@@ -165,7 +165,9 @@ pub fn parse_tools(v: &Value) -> Result<(Vec<ToolDef>, ToolChoice), String> {
 pub fn tool_prompt(tools: &[ToolDef], choice: &ToolChoice) -> String {
     let mut s = String::from(
         "You can call functions. To call one, reply with ONLY one JSON object of the form \
-         {\"name\": \"FUNCTION\", \"arguments\": {...}} and nothing else. Otherwise answer normally.\n\
+         {\"name\": \"FUNCTION\", \"arguments\": {...}} and nothing else. Otherwise answer normally. \
+         When the conversation already holds the result of a function call, use that result to answer \
+         in words; call another function only if you still need something it does not give you.\n\
          Functions:\n",
     );
     for t in tools {
