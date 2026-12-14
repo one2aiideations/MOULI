@@ -109,6 +109,7 @@ impl<B: Backend> GatewayBackend for Bridge<B> {
             top_p: 1.0,
             seed: 0,
             stream: true,
+            json: false,
         };
         // The agent waits its turn like any other client.
         let _turn = self

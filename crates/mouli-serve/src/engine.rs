@@ -16,6 +16,7 @@
 //! are tested against a real GGUF by `tests/real_model.rs` when `MOULI_TEST_MODEL` is set.
 
 use crate::api::{Backend, ChatRequest, Finish, Role};
+use crate::jsonmode::Json;
 use mouli_llm::chat::{Message, Role as ChatRole, Template};
 use mouli_llm::gguf::parse_header_only;
 use mouli_llm::plan::{plan, Budget, Request, Verdict};
@@ -97,6 +98,8 @@ struct Job {
     temperature: f32,
     top_p: f32,
     seed: u64,
+    /// Constrain the answer to one valid JSON object.
+    json: bool,
     /// Set by the caller when the client has gone.
     cancel: Arc<AtomicBool>,
     reply: Sender<Event>,
@@ -406,6 +409,71 @@ fn serve<'m>(
     }
 }
 
+/// How many of the best-scored tokens are looked at when choosing under JSON mode.
+const JSON_CANDIDATES: usize = 512;
+
+thread_local! {
+    /// The bytes every token stands for, built on first use (each model has its own thread).
+    static VOCAB_BYTES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The next token under JSON mode: the model's choice among the tokens that keep the answer a
+/// valid start of a JSON object (and feeds it to `state`). `None` when the object is complete or
+/// no token fits.
+fn pick_json(
+    state: &mut Json,
+    logits: &[f32],
+    sampler: &mut Sampler,
+    stops: &[u32],
+    tok: &Tokenizer,
+) -> Option<u32> {
+    if state.done() {
+        return None;
+    }
+    VOCAB_BYTES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.len() != logits.len() {
+            *table = (0..logits.len() as u32)
+                .map(|i| tok.decode_bytes(&[i]))
+                .collect();
+        }
+        let fits = |id: u32| {
+            let b = &table[id as usize];
+            !b.is_empty() && !stops.contains(&id) && state.allows(b)
+        };
+        let mut order: Vec<u32> = (0..logits.len() as u32).collect();
+        let top = JSON_CANDIDATES.min(order.len());
+        let by_score = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+        if top < order.len() {
+            order.select_nth_unstable_by(top - 1, by_score);
+            order.truncate(top);
+        }
+        order.sort_by(by_score);
+        let mut allowed: Vec<u32> = order.iter().copied().filter(|&id| fits(id)).collect();
+        if allowed.is_empty() {
+            // None of the best few fits (rare): take the best one that does, anywhere.
+            let best = (0..logits.len() as u32)
+                .filter(|&id| logits[id as usize].is_finite() && fits(id))
+                .max_by(|a, b| logits[*a as usize].total_cmp(&logits[*b as usize]))?;
+            allowed.push(best);
+        }
+        let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+        for &id in &allowed {
+            masked[id as usize] = logits[id as usize];
+        }
+        let id = sampler.sample(&masked);
+        let id = if masked[id as usize].is_finite() {
+            id
+        } else {
+            allowed[0]
+        };
+        for &b in table.get(id as usize).map_or(&[][..], Vec::as_slice) {
+            state.push(b);
+        }
+        Some(id)
+    })
+}
+
 /// Processes `ids[history.len()..]` and generates, streaming pieces to the caller. `history` is
 /// the tokens already in the session's cache; it is kept equal to what the cache holds.
 fn generate(
@@ -426,8 +494,18 @@ fn generate(
     history.extend_from_slice(ids);
     let (mut pending, mut produced, mut reason) = (Vec::new(), 0usize, "length");
     let mut cancelled = false;
+    let mut json = job.json.then(Json::new);
     while produced < max_new {
-        let next = sampler.sample(&logits);
+        let next = match &mut json {
+            None => sampler.sample(&logits),
+            Some(j) => match pick_json(j, &logits, &mut sampler, stops, tok) {
+                Some(id) => id,
+                None => {
+                    reason = "stop";
+                    break;
+                }
+            },
+        };
         if stops.contains(&next) {
             reason = "stop";
             break;
@@ -489,6 +567,7 @@ impl Backend for Engine {
             temperature: req.temperature,
             top_p: req.top_p,
             seed: req.seed,
+            json: req.json,
             cancel: Arc::clone(&cancel),
             reply,
         };

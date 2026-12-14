@@ -22,6 +22,7 @@ pub mod gate;
 pub mod guard;
 pub mod http;
 pub mod jobs;
+pub mod jsonmode;
 pub mod metrics;
 pub mod pull;
 pub mod store;
