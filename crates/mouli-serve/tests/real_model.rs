@@ -59,6 +59,7 @@ fn req(messages: &[(Role, &str)], max_tokens: usize) -> ChatRequest {
         top_p: 1.0,
         seed: 0,
         stream: false,
+        json: false,
     }
 }
 

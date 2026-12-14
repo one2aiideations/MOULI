@@ -61,6 +61,22 @@ else:
 r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is the weather in Pune right now?"}, {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Pune\"}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "31 C and sunny"}], tools=tools, max_tokens=48, temperature=0)
 check("a tool result is accepted and answered", bool(r.choices[0].message.content or r.choices[0].message.tool_calls), r)
 
+import json as _json
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Describe a fictional person with a name and an age."}], response_format={"type": "json_object"}, max_tokens=120, temperature=0)
+txt = r.choices[0].message.content or ""
+try:
+    ok_json = isinstance(_json.loads(txt), dict)
+except ValueError:
+    ok_json = False
+check("json_object answer is a valid JSON object", ok_json, txt)
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Give three colours as a list."}], response_format={"type": "json_object"}, max_tokens=120, temperature=0.8, seed=3)
+txt = r.choices[0].message.content or ""
+try:
+    ok_json = isinstance(_json.loads(txt), dict)
+except ValueError:
+    ok_json = False
+check("json_object also holds when sampling", ok_json, txt)
+
 try:
     c.chat.completions.create(model="no-such-model", messages=[{"role": "user", "content": "hi"}])
     check("unknown model is an error", False)

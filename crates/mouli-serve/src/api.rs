@@ -45,6 +45,9 @@ pub struct ChatRequest {
     pub seed: u64,
     /// Whether to stream the answer as server-sent events.
     pub stream: bool,
+    /// Whether the answer must be one valid JSON object (`response_format: json_object`); a
+    /// backend that can constrain its output does, others rely on the instruction in the prompt.
+    pub json: bool,
 }
 
 /// How a generation ended.
@@ -330,6 +333,7 @@ pub fn parse_chat_ext(body: &[u8], cfg: &Config) -> Result<(ChatRequest, Extras)
             top_p,
             seed,
             stream,
+            json: json_mode,
         },
         extras,
     ))
@@ -2372,6 +2376,7 @@ mod tests {
             {{"role":"tool","tool_call_id":"c1","content":"31 C"}}]}}"#
         );
         let (req, extras) = parse_chat_ext(b.as_bytes(), &cfg).unwrap();
+        assert!(req.json);
         assert_eq!(req.messages.len(), 4);
         assert!(extras.calls_possible());
         let (role, sys) = &req.messages[0];
