@@ -75,5 +75,12 @@ os/build.sh        # the boot image (needs Buildroot and the musl target; see os
 
 ## Licence
 
-Dual-licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+MOULI is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE). You may use, study and
+change it freely. If you distribute it, sell it, or let others use a modified version over a network (for example
+as a hosted service), you must offer them the complete source of your version under the same licence.
+
+**Commercial licence.** If you want to sell or host MOULI without publishing your changes, a commercial licence is
+available: open an issue titled "Commercial licence" in this repository. Contributions are accepted on the terms
+in [CONTRIBUTING.md](CONTRIBUTING.md), which is what allows the project to offer such licences.
+
 The boot image bundles other software under its own licences (`os/release/LICENSE.txt`).

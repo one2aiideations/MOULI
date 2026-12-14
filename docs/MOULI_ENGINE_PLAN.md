@@ -12,7 +12,7 @@ Reasons: one codebase under One2AI's own licence terms, tight integration with `
 and the robust-S model services, and control over memory use on laptops.
 
 Linux (GPL-2.0) remains the kernel. GPL does not prevent selling a product, but kernel patches and
-modules must be GPL-2.0 and their source offered. The repository itself is dual-licensed MIT or Apache-2.0.
+modules must be GPL-2.0 and their source offered. The repository itself is AGPL-3.0-or-later, with commercial licences available.
 
 ## First product target
 
