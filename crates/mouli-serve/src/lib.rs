@@ -22,6 +22,7 @@ pub mod guard;
 pub mod http;
 pub mod jobs;
 pub mod metrics;
+pub mod pull;
 pub mod store;
 pub mod tools;
 pub mod usage;

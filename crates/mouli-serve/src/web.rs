@@ -249,7 +249,7 @@ impl Web {
 }
 
 /// The URL a `Location` header points at, relative to `base`.
-fn resolve(base: &Url, loc: &str) -> Option<Url> {
+pub(crate) fn resolve(base: &Url, loc: &str) -> Option<Url> {
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return Url::parse(loc).ok();
     }

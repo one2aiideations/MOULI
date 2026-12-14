@@ -104,6 +104,15 @@ Off by default. Start with `--agent --web-allow FILE`, where each line of FILE i
 - **A daily allowance.** `--daily-tokens N` limits each key to N tokens (prompt plus generated) per UTC day. A key that has used its allowance gets 429 `quota_exceeded` with `Retry-After` until the day rolls over; a request that starts under the limit may finish over it. `GET /v1/usage` shows a key its own use, and `/metrics` counts the refusals. Counts are in memory: a restart gives everyone a fresh day.
 - **A request log.** `--log FILE` appends one JSON line per request: time, key name, method, path, status, milliseconds. It never contains request or answer text or the key itself. The file is private to the owner (mode 600).
 - **Stuck agents.** In an agent session, a capability call (a message starting with `/`) repeated five times in a row, or a cycle of two or three different calls repeated three times, is refused with 429 until the session asks for something different. A third repeat in a row only warns. Ordinary chat is never counted.
+## Getting a model (`pull`)
+
+```
+mouli-serve pull bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf --models ./models
+mouli-serve pull https://example.org/some/where/model.gguf --models ./models
+```
+
+`OWNER/REPO/FILE.gguf` reads from Hugging Face; an https address reads from anywhere. The file is written as `FILE.gguf.part` and renamed when complete, so a half-finished download is never served; running the same command again resumes it. If the server states the file's SHA-256 (Hugging Face does for large files) the download is checked against it, and the file must start with the GGUF marker. An existing file is never overwritten. No key or cookie is sent.
+
 ## Will it fit? (`fit` and `/v1/fit`)
 
 `mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.
