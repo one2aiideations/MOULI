@@ -2624,6 +2624,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-coreutils"
+version = "0.1.0"
+
+[[package]]
 name = "mouli-crypto"
 version = "0.1.0"
 dependencies = [
