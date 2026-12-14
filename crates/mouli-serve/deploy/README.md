@@ -94,3 +94,6 @@ refusal, token and timing counters and the number of requests waiting.
 ## Reading web pages (`web.fetch`)
 
 Off by default. Start with `--agent --web-allow FILE`, where each line of FILE is `tenant host-pattern` (`acme docs.rs`, `acme *.rust-lang.org`; `#` starts a comment). A tenant can read only its own listed hosts. Always enforced: https only; every address the host resolves to must be public (no loopback, private, link-local or cloud-metadata ranges, also inside IPv6 forms); the connection goes to the checked addresses; at most 3 redirects, each re-checked; text pages only, 32 KiB returned.
+## Works with the OpenAI client
+
+`crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list, a chat answer, token usage, streaming, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all 11 checks with Llama-3.2-1B (openai 3.68.0).
