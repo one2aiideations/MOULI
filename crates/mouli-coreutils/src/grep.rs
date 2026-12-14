@@ -152,8 +152,27 @@ impl Regex {
 
     /// Whether the pattern matches anywhere in `text`.
     pub fn is_match(&self, text: &[char]) -> bool {
+        self.find_at(text, 0).is_some()
+    }
+
+    /// The first (leftmost, then longest-by-greed) match starting at or after `from`, as the
+    /// start and end positions.
+    pub fn find_at(&self, text: &[char], from: usize) -> Option<(usize, usize)> {
         let steps = Cell::new(200_000u32);
-        (0..=text.len()).any(|s| m_alt(&self.alts, text, s, &mut |_| true, &steps))
+        (from..=text.len()).find_map(|s| {
+            let mut end = None;
+            m_alt(
+                &self.alts,
+                text,
+                s,
+                &mut |e| {
+                    end = Some(e);
+                    true
+                },
+                &steps,
+            )
+            .then(|| (s, end.unwrap_or(s)))
+        })
     }
 }
 

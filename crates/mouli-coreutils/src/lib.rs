@@ -8,6 +8,7 @@
 mod files;
 mod grep;
 mod misc;
+mod sys;
 mod text;
 
 use std::io::{Read, Write};
@@ -34,6 +35,7 @@ fn table() -> Vec<(&'static str, Applet)> {
     t.extend(text::TABLE);
     t.extend(files::TABLE);
     t.extend(misc::TABLE);
+    t.extend(sys::TABLE);
     t.push(("grep", grep::grep));
     t
 }

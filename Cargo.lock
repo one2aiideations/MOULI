@@ -2710,6 +2710,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-init"
+version = "0.1.0"
+dependencies = [
+ "nix",
+]
+
+[[package]]
 name = "mouli-interface"
 version = "0.1.0"
 dependencies = [
