@@ -1255,6 +1255,10 @@ pub mod gguf {
             Q6_K = 14,
             /// 8-bit k-quant, 256-element super-blocks.
             Q8_K = 15,
+            /// 4-bit non-linear, 32-element blocks with one f16 scale.
+            IQ4_NL = 20,
+            /// 4-bit non-linear, 256-element super-blocks with 6-bit sub-block scales.
+            IQ4_XS = 23,
             /// 8-bit signed integer.
             I8 = 24,
             /// 16-bit signed integer.
@@ -1267,6 +1271,8 @@ pub mod gguf {
             F64 = 28,
             /// bfloat16.
             BF16 = 30,
+            /// 4-bit floating point (E2M1), 32-element blocks with one 8-bit exponent scale.
+            MXFP4 = 39,
         }
 
         impl GgmlType {
@@ -1287,12 +1293,15 @@ pub mod gguf {
                     13 => Ok(Self::Q5_K),
                     14 => Ok(Self::Q6_K),
                     15 => Ok(Self::Q8_K),
+                    20 => Ok(Self::IQ4_NL),
+                    23 => Ok(Self::IQ4_XS),
                     24 => Ok(Self::I8),
                     25 => Ok(Self::I16),
                     26 => Ok(Self::I32),
                     27 => Ok(Self::I64),
                     28 => Ok(Self::F64),
                     30 => Ok(Self::BF16),
+                    39 => Ok(Self::MXFP4),
                     _ => Err(TypeError::UnknownGgmlType(v)),
                 }
             }
@@ -1308,12 +1317,21 @@ pub mod gguf {
                     | Self::I16
                     | Self::I32
                     | Self::I64 => 1,
-                    Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => {
-                        32
-                    }
-                    Self::Q2_K | Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_K => {
-                        256
-                    }
+                    Self::Q4_0
+                    | Self::Q4_1
+                    | Self::Q5_0
+                    | Self::Q5_1
+                    | Self::Q8_0
+                    | Self::Q8_1
+                    | Self::IQ4_NL
+                    | Self::MXFP4 => 32,
+                    Self::Q2_K
+                    | Self::Q3_K
+                    | Self::Q4_K
+                    | Self::Q5_K
+                    | Self::Q6_K
+                    | Self::Q8_K
+                    | Self::IQ4_XS => 256,
                 }
             }
 
@@ -1336,6 +1354,9 @@ pub mod gguf {
                     Self::Q5_K => 176,
                     Self::Q6_K => 210,
                     Self::Q8_K => 292,
+                    Self::IQ4_NL => 18,
+                    Self::IQ4_XS => 136,
+                    Self::MXFP4 => 17,
                 }
             }
 
@@ -1356,6 +1377,9 @@ pub mod gguf {
                     Self::Q5_K => "Q5_K",
                     Self::Q6_K => "Q6_K",
                     Self::Q8_K => "Q8_K",
+                    Self::IQ4_NL => "IQ4_NL",
+                    Self::IQ4_XS => "IQ4_XS",
+                    Self::MXFP4 => "MXFP4",
                     Self::I8 => "I8",
                     Self::I16 => "I16",
                     Self::I32 => "I32",
@@ -1497,7 +1521,7 @@ pub mod gguf {
         mod tests {
             use super::*;
 
-            const ALL_GGML_TYPES: [GgmlType; 20] = [
+            const ALL_GGML_TYPES: [GgmlType; 23] = [
                 GgmlType::F32,
                 GgmlType::F16,
                 GgmlType::Q4_0,
@@ -1512,6 +1536,9 @@ pub mod gguf {
                 GgmlType::Q5_K,
                 GgmlType::Q6_K,
                 GgmlType::Q8_K,
+                GgmlType::IQ4_NL,
+                GgmlType::IQ4_XS,
+                GgmlType::MXFP4,
                 GgmlType::I8,
                 GgmlType::I16,
                 GgmlType::I32,
@@ -1545,7 +1572,7 @@ pub mod gguf {
 
             #[test]
             fn ggml_type_unknown_ids_error() {
-                for v in [4, 5, 16, 23, 29, 31, 100, u32::MAX] {
+                for v in [4, 5, 16, 21, 29, 31, 100, u32::MAX] {
                     assert_eq!(GgmlType::from_u32(v), Err(TypeError::UnknownGgmlType(v)));
                 }
             }
@@ -1573,6 +1600,9 @@ pub mod gguf {
                     (GgmlType::Q5_K, 256, 176),
                     (GgmlType::Q6_K, 256, 210),
                     (GgmlType::Q8_K, 256, 292),
+                    (GgmlType::IQ4_NL, 32, 18),
+                    (GgmlType::IQ4_XS, 256, 136),
+                    (GgmlType::MXFP4, 32, 17),
                 ];
                 for &(ty, block, bytes) in expected {
                     assert_eq!(ty.block_size(), block, "{} block_size", ty.name());
@@ -3022,6 +3052,67 @@ pub mod quant {
             f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
         }
 
+        /// The 16 values a 4-bit IQ4 code stands for.
+        const IQ4_VALUES: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+
+        /// IQ4_NL: 32 values per block, each a 4-bit index into a fixed non-linear table,
+        /// times one f16 scale.
+        pub(crate) fn iq4_nl(bytes: &[u8], out: &mut [f32]) {
+            for (b, y) in bytes.chunks_exact(sz(18)).zip(out.chunks_exact_mut(sz(32))) {
+                let d = h(b, 0);
+                for j in 0..16 {
+                    let q = b[2 + j];
+                    y[j] = d * f32::from(IQ4_VALUES[usize::from(q & 0xf)]);
+                    y[j + 16] = d * f32::from(IQ4_VALUES[usize::from(q >> 4)]);
+                }
+            }
+        }
+
+        /// IQ4_XS: 256 values per super-block in eight runs of 32, each run with a 6-bit scale
+        /// (low four bits in `scales_l`, high two in `scales_h`) on top of an f16 scale.
+        pub(crate) fn iq4_xs(bytes: &[u8], out: &mut [f32]) {
+            for (b, y) in bytes
+                .chunks_exact(sz(136))
+                .zip(out.chunks_exact_mut(sz(256)))
+            {
+                let d = h(b, 0);
+                let scales_h = u16::from_le_bytes([b[2], b[3]]);
+                let (scales_l, qs) = (&b[4..8], &b[8..136]);
+                for ib in 0..8 {
+                    let low = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf;
+                    let high = ((scales_h >> (2 * ib)) & 3) as u8;
+                    let dl = d * f32::from(i16::from(low | (high << 4)) - 32);
+                    for j in 0..16 {
+                        let q = qs[16 * ib + j];
+                        y[32 * ib + j] = dl * f32::from(IQ4_VALUES[usize::from(q & 0xf)]);
+                        y[32 * ib + j + 16] = dl * f32::from(IQ4_VALUES[usize::from(q >> 4)]);
+                    }
+                }
+            }
+        }
+
+        /// MXFP4: 32 values per block, each a 4-bit float (sign, 2 exponent bits, 1 mantissa
+        /// bit: 0, 0.5, 1, 1.5, 2, 3, 4, 6) times a power of two stored in one byte.
+        pub(crate) fn mxfp4(bytes: &[u8], out: &mut [f32]) {
+            // The table holds the values doubled, so the scale is half of 2^(e - 127).
+            const DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+            for (b, y) in bytes.chunks_exact(sz(17)).zip(out.chunks_exact_mut(sz(32))) {
+                let e = u32::from(b[0]);
+                let d = f32::from_bits(if e < 2 {
+                    0x0020_0000 << e
+                } else {
+                    (e - 1) << 23
+                });
+                for j in 0..16 {
+                    let q = b[1 + j];
+                    y[j] = d * f32::from(DOUBLED[usize::from(q & 0xf)]);
+                    y[j + 16] = d * f32::from(DOUBLED[usize::from(q >> 4)]);
+                }
+            }
+        }
+
         /// Q2_K: 16 groups of 16 two-bit values, each group with a 4-bit scale and 4-bit minimum.
         pub(crate) fn q2_k(bytes: &[u8], out: &mut [f32]) {
             for (b, y) in bytes
@@ -3185,6 +3276,52 @@ pub mod quant {
                     b[8 + j] = (sc[j + 4] & 0xf) | ((m[j + 4] & 0xf) << 4);
                 }
                 b
+            }
+
+            #[test]
+            fn iq4_blocks_use_the_non_linear_table() {
+                let mut b = [0u8; 18];
+                b[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+                b[2..18].fill(0xf8); // low nibble 8 -> 1, high nibble 15 -> 113
+                let mut y = [0.0f32; 32];
+                iq4_nl(&b, &mut y);
+                assert!(y[..16].iter().all(|v| *v == 1.0));
+                assert!(y[16..].iter().all(|v| *v == 113.0));
+
+                let mut x = [0u8; 136];
+                x[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                x[2..4].copy_from_slice(&0xaaaau16.to_le_bytes()); // high scale bits 2
+                x[4..8].fill(0x22); // low scale bits 2, so every scale is 34 - 32 = 2
+                x[8..136].fill(0xf8);
+                let mut y = [0.0f32; 256];
+                iq4_xs(&x, &mut y);
+                for run in 0..8 {
+                    assert!(y[run * 32..run * 32 + 16].iter().all(|v| *v == 2.0));
+                    assert!(y[run * 32 + 16..run * 32 + 32].iter().all(|v| *v == 226.0));
+                }
+                // A different scale for one run: 6-bit value 40 = low 8, high 2.
+                x[4] = 0x28; // runs 0 and 1: low nibbles 8 and 2
+                let mut y = [0.0f32; 256];
+                iq4_xs(&x, &mut y);
+                assert_eq!(y[0], 8.0, "scale 40 - 32 = 8 times the table value 1");
+                assert_eq!(y[32], 2.0);
+            }
+
+            #[test]
+            fn mxfp4_blocks_scale_by_a_power_of_two() {
+                let mut b = [0u8; 17];
+                b[0] = 127; // 2^0
+                b[1..17].fill(0xf7); // low nibble 7 -> 6.0, high nibble 15 -> -6.0
+                let mut y = [0.0f32; 32];
+                mxfp4(&b, &mut y);
+                assert!(y[..16].iter().all(|v| *v == 6.0));
+                assert!(y[16..].iter().all(|v| *v == -6.0));
+                b[0] = 128; // 2^1
+                mxfp4(&b, &mut y);
+                assert_eq!((y[0], y[31]), (12.0, -12.0));
+                b[0] = 0; // the smallest scale is a denormal, not zero
+                mxfp4(&b, &mut y);
+                assert!(y[0] > 0.0 && y[0] < 1e-30);
             }
 
             #[test]
@@ -3643,6 +3780,9 @@ pub mod quant {
                 | GgmlType::Q5_0
                 | GgmlType::Q5_1
                 | GgmlType::Q8_0
+                | GgmlType::IQ4_NL
+                | GgmlType::IQ4_XS
+                | GgmlType::MXFP4
                 | GgmlType::Q2_K
                 | GgmlType::Q3_K
                 | GgmlType::Q4_K
@@ -3684,6 +3824,9 @@ pub mod quant {
             GgmlType::Q5_0 => legacy::q5_0(bytes, out),
             GgmlType::Q5_1 => legacy::q5_1(bytes, out),
             GgmlType::Q8_0 => legacy::q8_0(bytes, out),
+            GgmlType::IQ4_NL => kquant::iq4_nl(bytes, out),
+            GgmlType::IQ4_XS => kquant::iq4_xs(bytes, out),
+            GgmlType::MXFP4 => kquant::mxfp4(bytes, out),
             GgmlType::Q2_K => kquant::q2_k(bytes, out),
             GgmlType::Q3_K => kquant::q3_k(bytes, out),
             GgmlType::Q4_K => kquant::q4_k(bytes, out),
