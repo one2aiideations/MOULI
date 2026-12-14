@@ -6,7 +6,7 @@
 //! a ceiling for planning, not a promise: real kernels reach part of it, and a Mixture-of-Experts
 //! model reads only some experts per token, so it runs faster than shown.
 
-use crate::engine::list_models;
+use crate::engine::{list_models, DEFAULT_CACHE_TOKENS};
 use mouli_llm::gguf::MappedGguf;
 use mouli_llm::plan::{measure_ram_bandwidth, plan, Budget, Request, Speed, Verdict};
 use mouli_systems::gateway::json::{self, Value};
@@ -58,8 +58,9 @@ pub fn check(
         reason,
     };
     let file = MappedGguf::open(path).map_err(|e| refuse(format!("cannot read it: {e}")))?;
+    // Without a given context, plan for what the server would keep: its default cache size.
     let request = Request {
-        context,
+        context: Some(context.unwrap_or(DEFAULT_CACHE_TOKENS)),
         ..Request::default()
     };
     let p = plan(file.gguf(), budget, &request).map_err(|e| refuse(e.to_string()))?;
