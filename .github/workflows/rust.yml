@@ -63,3 +63,22 @@ jobs:
         run: |
           cargo test --workspace --all-features
           cargo test -p moulid -p mouli-device -p mouli-apps -p mouli-hosted -p mouli-web
+
+  arm:
+    name: tests on ARM (aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          uname -m
+          rustc --version
+      - name: Tests for the engine, the server and the command-line tools
+        # The engine's fast kernels are x86 only so far; this proves the portable path is correct
+        # on ARM (Apple silicon and ARM servers) before ARM kernels are written.
+        run: cargo test -p mouli-llm -p mouli-serve -p mouli-coreutils -p mouli-init
