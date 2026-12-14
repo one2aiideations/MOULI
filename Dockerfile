@@ -15,5 +15,6 @@ FROM scratch
 COPY --from=build /mouli-serve /mouli-serve
 USER 10001:10001
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD ["/mouli-serve", "healthcheck", "127.0.0.1:8080"]
 ENTRYPOINT ["/mouli-serve"]
 CMD ["serve", "--models", "/models", "--keys", "/data/keys.txt", "--bind", "0.0.0.0:8080"]

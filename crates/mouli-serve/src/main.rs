@@ -392,6 +392,13 @@ fn main() {
         },
         Some("fit") => fit_command(&args[1..]),
         Some("pull") => pull_command(&args[1..]),
+        Some("healthcheck") => {
+            let addr = args.get(1).map_or("127.0.0.1:8080", String::as_str);
+            match mouli_serve::health::check(addr) {
+                Ok(()) => return,
+                Err(e) => Err(format!("unhealthy: {e}")),
+            }
+        }
         Some("serve") => serve(&args[1..]),
         _ => Err(USAGE.into()),
     };
@@ -401,4 +408,4 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: mouli-serve pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR (--keys KEYFILE | --no-auth) [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";
+const USAGE: &str = "usage: mouli-serve healthcheck [ADDR] | pull SPEC [--models DIR] | fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream] | keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] | revoke NAME KEYFILE | serve --models DIR (--keys KEYFILE | --no-auth) [--bind ADDR] [--per-minute N] [--daily-tokens N] [--no-ui] [--log FILE] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]";

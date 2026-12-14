@@ -20,6 +20,7 @@ pub mod engine;
 pub mod fit;
 pub mod gate;
 pub mod guard;
+pub mod health;
 pub mod http;
 pub mod jobs;
 pub mod jsonmode;
