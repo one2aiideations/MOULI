@@ -34,7 +34,7 @@ software only and are not yet part of the boot image, which still runs `moulid`'
 
 ```
 cargo build --release -p mouli-serve
-mouli-serve keygen me keys.txt --tenant acme --user me --role user   # writes keys.txt, prints the key
+mouli-serve keygen me keys.txt --tenant acme --user me --role user   # shows the key once
 mouli-serve serve --models ./models --keys keys.txt                  # a folder of .gguf files
 cargo run --release -p mouli-llm --example plan -- ./models/model.gguf --measure   # will it fit? how fast?
 ```
