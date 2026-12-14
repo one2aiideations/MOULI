@@ -4342,12 +4342,13 @@ pub mod quant {
             a
         }
 
-        /// Whether to round the input once (faster, a little less exact) instead of twice:
-        /// set `MOULI_FAST=1`. One 8-bit pass moved the likelihood of a token by about 0.03 in
-        /// a real-model check against llama.cpp; two passes match the float result.
-        fn fast() -> bool {
+        /// Whether to round the input twice (slower, closer to the float result): set
+        /// `MOULI_EXACT=1`. By default the input is rounded to 8 bits once, as llama.cpp does;
+        /// that makes reading a prompt about 1.7 times and generating about 1.2 times faster,
+        /// and moved the likelihood of a token by about 0.03 in a real-model check.
+        fn exact() -> bool {
             static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *F.get_or_init(|| std::env::var_os("MOULI_FAST").is_some())
+            *F.get_or_init(|| std::env::var_os("MOULI_EXACT").is_some())
         }
 
         /// One input vector as one or two 8-bit passes (see [`quantize_pair`]).
@@ -4357,7 +4358,7 @@ pub mod quant {
         /// the pair stands for the input to about 16 bits. Both passes are summed by the caller.
         pub(super) fn quantize_pair(x: &[f32]) -> Pair {
             let first = quantize(x);
-            if fast() {
+            if !exact() {
                 return Pair(first, None);
             }
             let rest: Vec<f32> = x
