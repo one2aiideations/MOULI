@@ -3947,8 +3947,8 @@ pub mod quant {
             1
         };
         let per = rows.div_ceil(threads);
-        let acts: Option<Vec<int8::Pair>> = int8::supports(ty, cols)
-            .then(|| xs.chunks_exact(cols).map(int8::quantize_pair).collect());
+        let acts: Option<Vec<int8::Pair>> =
+            int8::supports(ty, cols).then(|| quantize_inputs(xs, cols, threads));
         let acts = acts.as_deref();
         let part = |start: usize, end: usize| -> Result<Vec<f32>, QuantError> {
             let mut tmp = vec![0.0f32; cols];
@@ -4003,6 +4003,42 @@ pub mod quant {
             }
         }
         Ok(())
+    }
+
+    /// Rounds each of the input vectors (`cols` long, back to back in `xs`) to 8 bits, sharing
+    /// the vectors among up to `threads` threads. The result is the same as doing them in order.
+    fn quantize_inputs(xs: &[f32], cols: usize, threads: usize) -> Vec<int8::Pair> {
+        let n = xs.len() / cols;
+        let threads = threads.min(n / 8).max(1);
+        if threads == 1 {
+            return xs.chunks_exact(cols).map(int8::quantize_pair).collect();
+        }
+        let per = n.div_ceil(threads);
+        let mut out: Vec<int8::Pair> = Vec::with_capacity(n);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = xs
+                .chunks(per * cols)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.chunks_exact(cols)
+                            .map(int8::quantize_pair)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(v) => out.extend(v),
+                    // A thread cannot fail here; if one somehow did, do the work again in order.
+                    Err(_) => {
+                        out.clear();
+                        out.extend(xs.chunks_exact(cols).map(int8::quantize_pair));
+                        break;
+                    }
+                }
+            }
+        });
+        out
     }
 
     /// Work (rows times columns) below which threads are not worth starting.
@@ -4306,6 +4342,53 @@ pub mod quant {
             s32: Vec<i32>,
         }
 
+        /// `r.round().clamp(-127.0, 127.0) as i8` (halves away from zero), written with only
+        /// operations the compiler can do several at a time without special CPU features.
+        #[inline(always)]
+        fn round_to_i8(r: f32) -> i8 {
+            let t = r as i32;
+            let f = r - t as f32;
+            let up = i32::from(f >= 0.5) - i32::from(f <= -0.5);
+            (t + up).clamp(-127, 127) as i8
+        }
+
+        #[cfg(test)]
+        mod round_tests {
+            use super::round_to_i8;
+
+            #[test]
+            fn rounding_matches_the_plain_definition() {
+                let plain = |r: f32| r.round().clamp(-127.0, 127.0) as i8;
+                let mut state = 7u32;
+                let mut cases: Vec<f32> = vec![
+                    0.0,
+                    -0.0,
+                    0.5,
+                    -0.5,
+                    1.5,
+                    -1.5,
+                    126.5,
+                    -126.5,
+                    127.0,
+                    127.5,
+                    300.0,
+                    -300.0,
+                    0.49999997,
+                    -0.49999997,
+                    2.5,
+                    1e9,
+                    -1e9,
+                ];
+                for _ in 0..200_000 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    cases.push((state >> 8) as f32 / 65_536.0 - 128.0);
+                }
+                for r in cases {
+                    assert_eq!(round_to_i8(r), plain(r), "{r}");
+                }
+            }
+        }
+
         pub(super) fn quantize(x: &[f32]) -> Acts {
             let blocks = x.len() / BLOCK;
             let mut a = Acts {
@@ -4323,7 +4406,7 @@ pub mod quant {
                 let inv = 127.0 / amax;
                 a.d.push(amax / 127.0);
                 for (o, v) in a.q[b * BLOCK..(b + 1) * BLOCK].iter_mut().zip(xb) {
-                    *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    *o = round_to_i8(v * inv);
                 }
                 for g in 0..16 {
                     a.sums[b * 16 + g] = a.q[b * BLOCK + g * 16..b * BLOCK + g * 16 + 16]
