@@ -150,6 +150,8 @@ struct KeyWatch {
 
 /// How often the key file is checked for changes.
 const KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+/// Produces the JSON body of `GET /v1/fit`.
+pub type FitReport = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// The server: keys, limits and one backend. Share it between connection threads.
 pub struct Server<B: Backend> {
@@ -162,6 +164,7 @@ pub struct Server<B: Backend> {
     metrics: Arc<Metrics>,
     usage: crate::usage::Usage,
     agent: Option<Agent>,
+    fit: Option<FitReport>,
     windows: Mutex<HashMap<String, (u64, u32)>>,
     next_id: AtomicU64,
 }
@@ -279,6 +282,7 @@ impl<B: Backend> Server<B> {
             cfg,
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
+            fit: None,
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
@@ -324,6 +328,11 @@ impl<B: Backend> Server<B> {
             }
             Err(e) => eprintln!("mouli-serve: key file changed but not reloaded: {e}"),
         }
+    }
+
+    /// Sets what `GET /v1/fit` answers with (it answers 404 until this is called).
+    pub fn set_fit(&mut self, report: FitReport) {
+        self.fit = Some(report);
     }
 
     /// Turns on the agent endpoints (`/v1/agent/...`), using this server's model backend. When
@@ -459,7 +468,7 @@ impl<B: Backend> Server<B> {
         let known = agent_path
             || matches!(
                 req.path.as_str(),
-                "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/usage"
+                "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/usage" | "/v1/fit"
             );
         if !known {
             return reply(w, 404, "not_found", "no such endpoint", &[]);
@@ -548,6 +557,10 @@ impl<B: Backend> Server<B> {
                 ]);
                 http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
             }
+            ("GET", "/v1/fit") => match self.fit.as_ref() {
+                Some(f) => http::write_response(w, 200, json_type, f().as_bytes(), &[]),
+                None => reply(w, 404, "not_found", "this server does not report fit", &[]),
+            },
             ("GET", "/metrics") => {
                 let models = self.backend.lock().map_or(0, |b| b.models().len());
                 let text = self.metrics.render(self.gate.waiting(), models);
@@ -560,6 +573,7 @@ impl<B: Backend> Server<B> {
                 )
             }
             (_, "/v1/usage") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
+            (_, "/v1/fit") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             ("POST", "/v1/chat/completions") => self.chat(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
@@ -1960,6 +1974,18 @@ mod tests {
             429,
             "a different call is allowed again"
         );
+    }
+
+    #[test]
+    fn fit_needs_a_key_and_is_absent_until_set() {
+        let mut s = server(60);
+        assert_eq!(call(&s, "GET", "/v1/fit", Some("sk-a"), "", 0).0, 404);
+        s.set_fit(Arc::new(|| r#"{"object":"list","data":[]}"#.to_string()));
+        assert_eq!(call(&s, "GET", "/v1/fit", None, "", 0).0, 401);
+        let (st, t) = call(&s, "GET", "/v1/fit", Some("sk-a"), "", 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains("\"object\":\"list\""), "{t}");
+        assert_eq!(call(&s, "POST", "/v1/fit", Some("sk-a"), "{}", 0).0, 405);
     }
 
     #[test]
