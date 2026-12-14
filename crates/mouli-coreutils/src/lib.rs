@@ -8,6 +8,7 @@
 mod files;
 mod grep;
 mod misc;
+mod more;
 mod sys;
 mod text;
 
@@ -35,6 +36,7 @@ fn table() -> Vec<(&'static str, Applet)> {
     t.extend(text::TABLE);
     t.extend(files::TABLE);
     t.extend(misc::TABLE);
+    t.extend(more::TABLE);
     t.extend(sys::TABLE);
     t.push(("grep", grep::grep));
     t
