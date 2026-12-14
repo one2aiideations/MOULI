@@ -96,7 +96,14 @@ refusal, token and timing counters and the number of requests waiting.
 Off by default. Start with `--agent --web-allow FILE`, where each line of FILE is `tenant host-pattern` (`acme docs.rs`, `acme *.rust-lang.org`; `#` starts a comment). A tenant can read only its own listed hosts. Always enforced: https only; every address the host resolves to must be public (no loopback, private, link-local or cloud-metadata ranges, also inside IPv6 forms); the connection goes to the checked addresses; at most 3 redirects, each re-checked; text pages only, 32 KiB returned.
 ## Works with the OpenAI client
 
-`crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list, a chat answer, token usage, streaming, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all 11 checks with Llama-3.2-1B (openai 3.68.0).
+`crates/mouli-serve/tests/openai_compat.py BASE_URL KEY MODEL` runs the official OpenAI Python client against a running server: model list and `models.retrieve`, a chat answer, message content given as parts, token usage, streaming (with `stream_options.include_usage`), `stop`, function calling, a tool result sent back, and the error cases (unknown model, wrong key, empty messages). It needs `pip install openai`, a server and a model; the last run passed all 17 checks with Llama-3.2-1B (openai 3.68.0).
+
+What the chat endpoint understands beyond plain messages:
+
+- `stop`: a string or up to four, each up to 64 bytes; the answer is cut before the first one and `finish_reason` is `stop`.
+- `tools` and `tool_choice` (`auto`, `none`, `required`, or one named function), with `role: "tool"` results and earlier `tool_calls` in the messages. This is done in the prompt, so it works with any model: the functions are described in the system message and the model is asked to answer with one JSON object when it wants to call one. A reply that holds a call for a function you offered comes back as `tool_calls` with `finish_reason: "tool_calls"`; anything else is an ordinary message. How often a model calls well depends on the model (a 1B model managed the weather example). With tools on offer the whole answer is read before anything is sent, so a streamed reply arrives in one piece.
+- `response_format: {"type": "json_object"}`: adds an instruction to answer with one JSON object. It is a request to the model, not a grammar, so check what comes back.
+- `n` must be 1; `frequency_penalty` and `presence_penalty` must be 0 (anything else is refused rather than ignored); `user` is accepted and ignored.
 
 ## Running it for other people (keys, allowances, log, loops)
 

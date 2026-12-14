@@ -7,6 +7,7 @@
 
 use crate::agent::{Agent, AgentConfig};
 use crate::auth::{bearer, KeyStore};
+use crate::compat::{self, Extras, StopFilter};
 use crate::gate::{Gate, Refused};
 use crate::http::{self, ReadError};
 use crate::metrics::Metrics;
@@ -191,6 +192,17 @@ fn num(v: &Value, key: &str) -> Result<Option<f64>, String> {
 /// # Errors
 /// A message for the client naming what is wrong.
 pub fn parse_chat(body: &[u8], cfg: &Config) -> Result<ChatRequest, String> {
+    parse_chat_ext(body, cfg).map(|(c, _)| c)
+}
+
+/// Like [`parse_chat`], and also reads what the OpenAI API allows beyond plain messages: `stop`,
+/// `tools` and `tool_choice` (with tool results and earlier calls in the messages),
+/// `response_format` of `json_object`, `stream_options` and message content given as parts. The
+/// functions and the JSON instruction are added to the system message, so a backend sees only text.
+///
+/// # Errors
+/// A message for the client naming what is wrong.
+pub fn parse_chat_ext(body: &[u8], cfg: &Config) -> Result<(ChatRequest, Extras), String> {
     let text = std::str::from_utf8(body).map_err(|_| "the body must be UTF-8 JSON".to_string())?;
     let v = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(Value::Arr(items)) = v.get("messages") else {
@@ -205,20 +217,28 @@ pub fn parse_chat(body: &[u8], cfg: &Config) -> Result<ChatRequest, String> {
     let mut messages = Vec::new();
     let mut chars = 0usize;
     for m in items {
-        let role = match m.str("role") {
-            Some("system") => Role::System,
-            Some("user") => Role::User,
-            Some("assistant") => Role::Assistant,
-            _ => return Err("each message needs a role of system, user or assistant".into()),
+        let (role, content) = match m.str("role") {
+            Some("system") => (Role::System, compat::content_text(m)?),
+            Some("user") => (Role::User, compat::content_text(m)?),
+            Some("assistant") => match compat::calls_as_text(m) {
+                Some(calls) => (Role::Assistant, calls),
+                None => (Role::Assistant, compat::content_text(m)?),
+            },
+            // A function's result is shown to the model as something the user reports.
+            Some("tool") => (
+                Role::User,
+                format!("Result of the function call: {}", compat::content_text(m)?),
+            ),
+            _ => return Err("each message needs a role of system, user, assistant or tool".into()),
         };
-        let Some(content) = m.str("content") else {
+        if matches!(m.get("content"), None | Some(Value::Null)) && m.get("tool_calls").is_none() {
             return Err("each message needs text content".into());
-        };
+        }
         chars += content.len();
         if chars > cfg.max_chars {
             return Err("the messages are too long".into());
         }
-        messages.push((role, content.to_string()));
+        messages.push((role, content));
     }
     if !matches!(messages.last(), Some((Role::User, _))) {
         return Err("the last message must be from the user".into());
@@ -258,15 +278,61 @@ pub fn parse_chat(body: &[u8], cfg: &Config) -> Result<ChatRequest, String> {
         Some(Value::Str(s)) => Some(s.clone()),
         Some(_) => return Err("model must be a string".into()),
     };
-    Ok(ChatRequest {
-        model,
-        messages,
-        max_tokens,
-        temperature,
-        top_p,
-        seed,
-        stream,
-    })
+    match num(&v, "n")? {
+        None => {}
+        Some(1.0) => {}
+        Some(_) => return Err("only n = 1 is supported".into()),
+    }
+    for k in ["frequency_penalty", "presence_penalty"] {
+        if num(&v, k)?.is_some_and(|p| p != 0.0) {
+            return Err(format!("{k} is not supported (leave it at 0)"));
+        }
+    }
+    let stop = compat::parse_stop(&v)?;
+    let (tools, tool_choice) = compat::parse_tools(&v)?;
+    let json_mode = match v.get("response_format") {
+        None | Some(Value::Null) => false,
+        Some(f) => match f.str("type") {
+            Some("text") => false,
+            Some("json_object") => true,
+            _ => return Err("response_format must be text or json_object".into()),
+        },
+    };
+    let include_usage = v
+        .get("stream_options")
+        .and_then(|o| o.bool("include_usage"))
+        .unwrap_or(false);
+    let extras = Extras {
+        stop,
+        tools,
+        tool_choice,
+        include_usage,
+    };
+    let mut preface = String::new();
+    if extras.calls_possible() {
+        preface.push_str(&compat::tool_prompt(&extras.tools, &extras.tool_choice));
+    }
+    if json_mode {
+        preface.push_str("Reply with one valid JSON object and nothing else.\n");
+    }
+    if !preface.is_empty() {
+        match messages.first_mut() {
+            Some((Role::System, t)) => *t = format!("{preface}\n{t}"),
+            _ => messages.insert(0, (Role::System, preface)),
+        }
+    }
+    Ok((
+        ChatRequest {
+            model,
+            messages,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            stream,
+        },
+        extras,
+    ))
 }
 
 impl<B: Backend> Server<B> {
@@ -466,6 +532,7 @@ impl<B: Backend> Server<B> {
         }
         let agent_path = req.path.starts_with("/v1/agent/");
         let known = agent_path
+            || req.path.starts_with("/v1/models/")
             || matches!(
                 req.path.as_str(),
                 "/v1/models" | "/v1/chat/completions" | "/metrics" | "/v1/usage" | "/v1/fit"
@@ -521,6 +588,20 @@ impl<B: Backend> Server<B> {
             return agent.route(w, req, who);
         }
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p.starts_with("/v1/models/") => {
+                let id = &p["/v1/models/".len()..];
+                let names = self.backend.lock().map(|b| b.models()).unwrap_or_default();
+                if names.iter().any(|n| n == id) {
+                    let body = json::obj(vec![
+                        ("id", json::s(id)),
+                        ("object", json::s("model")),
+                        ("owned_by", json::s("mouli")),
+                    ]);
+                    http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
+                } else {
+                    reply(w, 404, "model_not_found", "no such model", &[])
+                }
+            }
             ("GET", "/v1/models") => {
                 let names = self.backend.lock().map(|b| b.models()).unwrap_or_default();
                 let data = names
@@ -613,7 +694,7 @@ impl<B: Backend> Server<B> {
         key: &str,
     ) -> std::io::Result<()> {
         let json_type = "application/json";
-        let chat = match parse_chat(&req.body, &self.cfg) {
+        let (chat, extras) = match parse_chat_ext(&req.body, &self.cfg) {
             Ok(c) => c,
             Err(m) => {
                 return http::write_response(
@@ -711,14 +792,45 @@ impl<B: Backend> Server<B> {
             ])
             .to_json()
         };
-        if chat.stream {
+        let call_id = format!("call_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let usage_json = |f: &Finish| {
+            json::obj(vec![
+                ("prompt_tokens", Value::Num(f.prompt_tokens as f64)),
+                ("completion_tokens", Value::Num(f.completion_tokens as f64)),
+                (
+                    "total_tokens",
+                    Value::Num((f.prompt_tokens + f.completion_tokens) as f64),
+                ),
+            ])
+        };
+        let tool_call_json = |c: &compat::Call, with_index: bool| {
+            let mut f = vec![
+                ("id", json::s(&call_id)),
+                ("type", json::s("function")),
+                (
+                    "function",
+                    json::obj(vec![
+                        ("name", json::s(&c.name)),
+                        ("arguments", json::s(&c.arguments)),
+                    ]),
+                ),
+            ];
+            if with_index {
+                f.insert(0, ("index", Value::Num(0.0)));
+            }
+            json::obj(f)
+        };
+        let mut filter = StopFilter::new(extras.stop.clone());
+        // With functions on offer the whole answer is read before anything is sent, because a call
+        // can only be recognised once it is complete.
+        if !extras.calls_possible() && chat.stream {
             http::write_sse_head(w)?;
             http::write_sse(
                 w,
                 &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
             )?;
             let mut gone = false;
-            let result = backend.chat(&chat, &model, &mut |piece| {
+            let mut send = |piece: &str| {
                 let ok = http::write_sse(
                     &mut *w,
                     &chunk(json::obj(vec![("content", json::s(piece))]), Value::Null),
@@ -726,13 +838,29 @@ impl<B: Backend> Server<B> {
                 .is_ok();
                 gone |= !ok;
                 ok
-            });
+            };
+            let result = backend.chat(&chat, &model, &mut |piece| filter.push(piece, &mut send));
+            filter.finish(&mut send);
             self.record(&result, started, key, now);
             if gone {
                 return Ok(());
             }
             match result {
-                Ok(f) => http::write_sse(w, &chunk(json::obj(vec![]), json::s(f.reason)))?,
+                Ok(f) => {
+                    let reason = if filter.hit { "stop" } else { f.reason };
+                    http::write_sse(w, &chunk(json::obj(vec![]), json::s(reason)))?;
+                    if extras.include_usage {
+                        let u = json::obj(vec![
+                            ("id", json::s(&id)),
+                            ("object", json::s("chat.completion.chunk")),
+                            ("created", Value::Num(now as f64)),
+                            ("model", json::s(&model)),
+                            ("choices", Value::Arr(vec![])),
+                            ("usage", usage_json(&f)),
+                        ]);
+                        http::write_sse(w, &u.to_json())?;
+                    }
+                }
                 Err(e) => {
                     eprintln!("mouli-serve: generation failed: {e}");
                     let m = String::from_utf8(err_body("server_error", "the model failed"))
@@ -743,57 +871,94 @@ impl<B: Backend> Server<B> {
             return http::write_sse(w, "[DONE]");
         }
         let mut text = String::new();
-        let result = backend.chat(&chat, &model, &mut |piece| {
+        let mut keep = |piece: &str| {
             text.push_str(piece);
             true
-        });
+        };
+        let result = backend.chat(&chat, &model, &mut |piece| filter.push(piece, &mut keep));
+        filter.finish(&mut keep);
         self.record(&result, started, key, now);
-        match result {
-            Ok(f) => {
-                let body = json::obj(vec![
-                    ("id", json::s(&id)),
-                    ("object", json::s("chat.completion")),
-                    ("created", Value::Num(now as f64)),
-                    ("model", json::s(&model)),
-                    (
-                        "choices",
-                        Value::Arr(vec![json::obj(vec![
-                            ("index", Value::Num(0.0)),
-                            (
-                                "message",
-                                json::obj(vec![
-                                    ("role", json::s("assistant")),
-                                    ("content", json::s(&text)),
-                                ]),
-                            ),
-                            ("finish_reason", json::s(f.reason)),
-                        ])]),
-                    ),
-                    (
-                        "usage",
-                        json::obj(vec![
-                            ("prompt_tokens", Value::Num(f.prompt_tokens as f64)),
-                            ("completion_tokens", Value::Num(f.completion_tokens as f64)),
-                            (
-                                "total_tokens",
-                                Value::Num((f.prompt_tokens + f.completion_tokens) as f64),
-                            ),
-                        ]),
-                    ),
-                ]);
-                http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
-            }
+        let f = match result {
+            Ok(f) => f,
             Err(e) => {
                 eprintln!("mouli-serve: generation failed: {e}");
-                http::write_response(
-                    w,
-                    500,
-                    json_type,
-                    &err_body("server_error", "the model failed"),
-                    &[],
-                )
+                let (status, body) = (500, err_body("server_error", "the model failed"));
+                if chat.stream {
+                    http::write_sse_head(w)?;
+                    http::write_sse(w, &String::from_utf8(body).unwrap_or_default())?;
+                    return http::write_sse(w, "[DONE]");
+                }
+                return http::write_response(w, status, json_type, &body, &[]);
             }
+        };
+        let call = if extras.calls_possible() {
+            compat::find_call(&text, &extras.tools).filter(|c| match &extras.tool_choice {
+                compat::ToolChoice::Named(n) => &c.name == n,
+                _ => true,
+            })
+        } else {
+            None
+        };
+        let reason = match (&call, filter.hit) {
+            (Some(_), _) => "tool_calls",
+            (None, true) => "stop",
+            (None, false) => f.reason,
+        };
+        if chat.stream {
+            http::write_sse_head(w)?;
+            http::write_sse(
+                w,
+                &chunk(json::obj(vec![("role", json::s("assistant"))]), Value::Null),
+            )?;
+            let delta = match &call {
+                Some(c) => json::obj(vec![(
+                    "tool_calls",
+                    Value::Arr(vec![tool_call_json(c, true)]),
+                )]),
+                None => json::obj(vec![("content", json::s(&text))]),
+            };
+            http::write_sse(w, &chunk(delta, Value::Null))?;
+            http::write_sse(w, &chunk(json::obj(vec![]), json::s(reason)))?;
+            if extras.include_usage {
+                let u = json::obj(vec![
+                    ("id", json::s(&id)),
+                    ("object", json::s("chat.completion.chunk")),
+                    ("created", Value::Num(now as f64)),
+                    ("model", json::s(&model)),
+                    ("choices", Value::Arr(vec![])),
+                    ("usage", usage_json(&f)),
+                ]);
+                http::write_sse(w, &u.to_json())?;
+            }
+            return http::write_sse(w, "[DONE]");
         }
+        let message = match &call {
+            Some(c) => json::obj(vec![
+                ("role", json::s("assistant")),
+                ("content", Value::Null),
+                ("tool_calls", Value::Arr(vec![tool_call_json(c, false)])),
+            ]),
+            None => json::obj(vec![
+                ("role", json::s("assistant")),
+                ("content", json::s(&text)),
+            ]),
+        };
+        let body = json::obj(vec![
+            ("id", json::s(&id)),
+            ("object", json::s("chat.completion")),
+            ("created", Value::Num(now as f64)),
+            ("model", json::s(&model)),
+            (
+                "choices",
+                Value::Arr(vec![json::obj(vec![
+                    ("index", Value::Num(0.0)),
+                    ("message", message),
+                    ("finish_reason", json::s(reason)),
+                ])]),
+            ),
+            ("usage", usage_json(&f)),
+        ]);
+        http::write_response(w, 200, json_type, body.to_json().as_bytes(), &[])
     }
 }
 
@@ -2121,5 +2286,155 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const WEATHER: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","description":"Weather.","parameters":{"type":"object"}}}]"#;
+
+    fn post(s: &Server<Echo>, body: &str) -> (u16, String) {
+        call(s, "POST", "/v1/chat/completions", Some("sk-a"), body, 0)
+    }
+
+    #[test]
+    fn stop_strings_end_the_answer_streaming_or_not() {
+        let s = server(60);
+        let body = r#"{"stop":["STOP"],"messages":[{"role":"user","content":"a b STOP c"}]}"#;
+        let (st, t) = post(&s, body);
+        assert_eq!(st, 200, "{t}");
+        assert!(
+            t.contains(r#""content":"c ""#) && !t.contains("STOP"),
+            "{t}"
+        );
+        assert!(t.contains(r#""finish_reason":"stop""#), "{t}");
+        let streamed = body.replacen('{', r#"{"stream":true,"#, 1);
+        let (st, t2) = post(&s, &streamed);
+        assert_eq!(st, 200, "{t2}");
+        assert!(
+            !t2.contains("STOP") && t2.contains(r#""content":"c ""#),
+            "{t2}"
+        );
+        assert!(
+            t2.contains(r#""finish_reason":"stop""#) && t2.contains("[DONE]"),
+            "{t2}"
+        );
+    }
+
+    #[test]
+    fn a_function_call_in_the_answer_becomes_tool_calls() {
+        let s = server(60);
+        let call_text = r#"{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Pune\"}}"#;
+        let body =
+            format!(r#"{{{WEATHER},"messages":[{{"role":"user","content":"{call_text}"}}]}}"#);
+        let (st, t) = post(&s, &body);
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(t.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+        let Some(Value::Arr(c)) = v.get("choices") else {
+            panic!("{t}")
+        };
+        assert_eq!(c[0].str("finish_reason"), Some("tool_calls"), "{t}");
+        let m = c[0].get("message").unwrap();
+        assert!(matches!(m.get("content"), Some(Value::Null)));
+        let Some(Value::Arr(calls)) = m.get("tool_calls") else {
+            panic!("{t}")
+        };
+        assert_eq!(calls[0].str("type"), Some("function"));
+        let f = calls[0].get("function").unwrap();
+        assert_eq!(f.str("name"), Some("get_weather"));
+        assert_eq!(f.str("arguments"), Some(r#"{"city":"Pune"}"#));
+        // The same, streamed: the call comes as one delta.
+        let (_, t) = post(&s, &body.replacen('{', r#"{"stream":true,"#, 1));
+        assert!(
+            t.contains(r#""tool_calls":[{"index":0"#)
+                && t.contains(r#""finish_reason":"tool_calls""#),
+            "{t}"
+        );
+        // With tool_choice none the same words are just an answer.
+        let (_, t) = post(&s, &body.replacen('{', r#"{"tool_choice":"none","#, 1));
+        assert!(
+            t.contains(r#""finish_reason":"stop""#) && !t.contains("tool_calls"),
+            "{t}"
+        );
+        // A function that was not offered is not a call.
+        let other =
+            body.replace("get_weather", "get_stocks")
+                .replacen("get_stocks", "get_weather", 1);
+        let (_, t) = post(&s, &other);
+        assert!(t.contains(r#""finish_reason":"stop""#), "{t}");
+    }
+
+    #[test]
+    fn tool_results_parts_json_mode_and_unsupported_options() {
+        let cfg = Config::default();
+        let b = format!(
+            r#"{{{WEATHER},"response_format":{{"type":"json_object"}},"messages":[
+            {{"role":"system","content":[{{"type":"text","text":"Be brief."}}]}},
+            {{"role":"user","content":"Weather in Pune?"}},
+            {{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Pune\"}}"}}}}]}},
+            {{"role":"tool","tool_call_id":"c1","content":"31 C"}}]}}"#
+        );
+        let (req, extras) = parse_chat_ext(b.as_bytes(), &cfg).unwrap();
+        assert_eq!(req.messages.len(), 4);
+        assert!(extras.calls_possible());
+        let (role, sys) = &req.messages[0];
+        assert!(
+            matches!(role, Role::System)
+                && sys.contains("get_weather")
+                && sys.contains("JSON object")
+                && sys.contains("Be brief."),
+            "{sys}"
+        );
+        assert!(req.messages[2].1.contains("get_weather") && req.messages[2].1.contains("Pune"));
+        assert!(matches!(req.messages[3].0, Role::User) && req.messages[3].1.contains("31 C"));
+        for (bad, why) in [
+            (r#"{"n":2,"messages":[{"role":"user","content":"x"}]}"#, "n"),
+            (
+                r#"{"presence_penalty":0.5,"messages":[{"role":"user","content":"x"}]}"#,
+                "presence_penalty",
+            ),
+            (
+                r#"{"response_format":{"type":"json_schema"},"messages":[{"role":"user","content":"x"}]}"#,
+                "response_format",
+            ),
+            (r#"{"messages":[{"role":"user"}]}"#, "content"),
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#,
+                "text",
+            ),
+        ] {
+            let e = parse_chat_ext(bad.as_bytes(), &cfg).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        // Zero penalties and n = 1 are what clients send by default.
+        let ok = r#"{"n":1,"frequency_penalty":0,"presence_penalty":0,"user":"u","messages":[{"role":"user","content":"x"}]}"#;
+        assert!(parse_chat_ext(ok.as_bytes(), &cfg).is_ok());
+    }
+
+    #[test]
+    fn streaming_can_end_with_a_usage_chunk() {
+        let s = server(60);
+        let body = r#"{"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"a b"}]}"#;
+        let (st, t) = post(&s, body);
+        assert_eq!(st, 200, "{t}");
+        assert!(
+            t.contains(r#""choices":[]"#) && t.contains(r#""total_tokens":"#),
+            "{t}"
+        );
+        let (_, t) = post(
+            &s,
+            r#"{"stream":true,"messages":[{"role":"user","content":"a b"}]}"#,
+        );
+        assert!(!t.contains("total_tokens"), "{t}");
+    }
+
+    #[test]
+    fn one_model_can_be_asked_for_by_name() {
+        let s = server(60);
+        let (st, t) = call(&s, "GET", "/v1/models/tiny", Some("sk-a"), "", 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains(r#""id":"tiny""#));
+        assert_eq!(
+            call(&s, "GET", "/v1/models/nope", Some("sk-a"), "", 0).0,
+            404
+        );
+        assert_eq!(call(&s, "GET", "/v1/models/tiny", None, "", 0).0, 401);
     }
 }

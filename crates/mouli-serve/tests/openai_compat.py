@@ -35,6 +35,32 @@ check("stream yields several chunks", len(parts) > 1, parts)
 check("stream text is right", "Paris" in "".join(parts), "".join(parts))
 check("stream ends with a finish_reason", finish in ("stop", "length"), finish)
 
+m = c.models.retrieve(model)
+check("models.retrieve finds the model", m.id == model, m)
+
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": [{"type": "text", "text": "What is 12 times 12? Answer with the number only."}]}], max_tokens=16, temperature=0)
+check("message content given as parts works", "144" in (r.choices[0].message.content or ""), r.choices[0].message.content)
+
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Count from 1 to 10, separated by spaces, nothing else."}], max_tokens=40, temperature=0, stop=["5"])
+txt = r.choices[0].message.content or ""
+check("stop sequence cuts the answer", "5" not in txt and "4" in txt and r.choices[0].finish_reason == "stop", (txt, r.choices[0].finish_reason))
+
+chunks = list(c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Say hi."}], max_tokens=8, temperature=0, stream=True, stream_options={"include_usage": True}))
+check("stream_options include_usage ends with usage", chunks[-1].usage is not None and chunks[-1].usage.total_tokens > 0, chunks[-1])
+
+tools = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is the weather in Pune right now?"}], tools=tools, max_tokens=64, temperature=0)
+ch = r.choices[0]
+# A small model may answer in words; either is a well-formed reply. If it called, the call must be well-formed.
+if ch.message.tool_calls:
+    import json
+    call = ch.message.tool_calls[0]
+    check("tool call is well formed", ch.finish_reason == "tool_calls" and call.function.name == "get_weather" and isinstance(json.loads(call.function.arguments), dict), call)
+else:
+    check("no tool call: plain text reply", bool(ch.message.content), ch)
+r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "What is the weather in Pune right now?"}, {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Pune\"}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "31 C and sunny"}], tools=tools, max_tokens=48, temperature=0)
+check("a tool result is accepted and answered", bool(r.choices[0].message.content or r.choices[0].message.tool_calls), r)
+
 try:
     c.chat.completions.create(model="no-such-model", messages=[{"role": "user", "content": "hi"}])
     check("unknown model is an error", False)
