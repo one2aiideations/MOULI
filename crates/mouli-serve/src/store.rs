@@ -8,6 +8,12 @@
 //! | `pending.txt` | approvals waiting for a decision | replaced atomically |
 //! | `sessions.txt` | each session's conversation | replaced atomically |
 //! | `owners.txt` | which key (tenant, user) owns which session | replaced atomically |
+//! | `checkpoint.txt` | how many audit records exist and the last one's hash, signed | replaced atomically |
+//! | `checkpoint.key` | the secret that signs the checkpoint | made once |
+//!
+//! The hash chain alone cannot show that records were cut off the end of `audit.log`; the signed
+//! checkpoint can, so a log shorter than its checkpoint, or one whose signed record differs, is
+//! refused. (Someone who can read `checkpoint.key` can forge a checkpoint: keep the directory 0700.)
 //!
 //! "Replaced atomically" is: write a temporary file, sync it, rename it over the old one, sync
 //! the directory. The line formats are `mouli_interface::persist` (shared with the device).
@@ -31,6 +37,8 @@ const AUDIT: &str = "audit.log";
 const PENDING: &str = "pending.txt";
 const SESSIONS: &str = "sessions.txt";
 const OWNERS: &str = "owners.txt";
+const CHECKPOINT: &str = "checkpoint.txt";
+const KEY_FILE: &str = "checkpoint.key";
 
 /// Largest audit file that is loaded.
 const MAX_AUDIT: u64 = 256 << 20;
@@ -49,6 +57,9 @@ pub struct Store {
     saved_pending: String,
     saved_sessions: String,
     saved_owners: String,
+    key: [u8; 32],
+    had_key: bool,
+    saved_checkpoint: usize,
 }
 
 fn read_limited(path: &Path, max: u64) -> Result<String, String> {
@@ -96,12 +107,16 @@ impl Store {
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (key, had_key) = load_or_make_key(dir)?;
         Ok(Store {
             dir: dir.to_path_buf(),
             saved_records: 0,
             saved_pending: String::new(),
             saved_sessions: String::new(),
             saved_owners: String::new(),
+            key,
+            had_key,
+            saved_checkpoint: 0,
         })
     }
 
@@ -164,6 +179,7 @@ impl Store {
                 "{AUDIT}: the audit chain is broken at record {i} (the file was changed or damaged); refusing to start"
             ));
         }
+        self.check_checkpoint(ws)?;
         for s in sessions {
             let id = s.id.clone();
             ws.import_session(s)
@@ -200,6 +216,7 @@ impl Store {
             }
             self.saved_records = all.len();
         }
+        self.save_checkpoint(ws)?;
         let pending: String = ws.export_pending().iter().map(pending_line).collect();
         if pending != self.saved_pending {
             self.replace(PENDING, &pending)?;
@@ -232,6 +249,70 @@ impl Store {
         Ok(())
     }
 
+    /// Compares the loaded log with the signed checkpoint.
+    fn check_checkpoint(&mut self, ws: &Workspace) -> Result<(), String> {
+        let records = ws.audit().records();
+        let text = match fs::read_to_string(self.dir.join(CHECKPOINT)) {
+            Ok(t) => t,
+            Err(_) if !self.had_key || records.is_empty() => return Ok(()),
+            Err(_) => {
+                return Err(format!(
+                    "{CHECKPOINT} is missing but {AUDIT} has {} records: refusing to start",
+                    records.len()
+                ))
+            }
+        };
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        let (Some(n), Some(hash), Some(tag), 3) = (
+            parts.first().and_then(|n| n.parse::<usize>().ok()),
+            parts.get(1),
+            parts.get(2),
+            parts.len(),
+        ) else {
+            return Err(format!("{CHECKPOINT} is malformed: refusing to start"));
+        };
+        if !mouli_crypto::ct_eq(
+            checkpoint_tag(&self.key, n, hash).as_bytes(),
+            tag.as_bytes(),
+        ) {
+            return Err(format!(
+                "{CHECKPOINT} was not signed with this directory's key: refusing to start"
+            ));
+        }
+        if records.len() < n {
+            return Err(format!(
+                "{AUDIT} has {} records but the checkpoint covers {n}: records were removed; refusing to start",
+                records.len()
+            ));
+        }
+        if n > 0 && records[n - 1].hash != *hash {
+            return Err(format!(
+                "{AUDIT}: record {n} is not the one the checkpoint signed: history was rewritten; refusing to start"
+            ));
+        }
+        self.saved_checkpoint = n;
+        Ok(())
+    }
+
+    fn save_checkpoint(&mut self, ws: &Workspace) -> Result<(), String> {
+        let all = ws.audit().records();
+        let Some(last) = all.last() else {
+            return Ok(());
+        };
+        if self.saved_checkpoint == all.len() {
+            return Ok(());
+        }
+        let line = format!(
+            "{} {} {}\n",
+            all.len(),
+            last.hash,
+            checkpoint_tag(&self.key, all.len(), &last.hash)
+        );
+        self.replace(CHECKPOINT, &line)?;
+        self.saved_checkpoint = all.len();
+        Ok(())
+    }
+
     fn replace(&self, name: &str, text: &str) -> Result<(), String> {
         let path = self.dir.join(name);
         let tmp = self.dir.join(format!("{name}.tmp"));
@@ -249,5 +330,148 @@ impl Store {
             Ok(())
         };
         write().map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// HMAC-SHA-256 over how many records are covered and the hash of the last one.
+fn checkpoint_tag(key: &[u8; 32], count: usize, hash: &str) -> String {
+    to_hex(&mouli_crypto::hmac::hmac_sha256(
+        key,
+        format!("mouli-audit-checkpoint|{count}|{hash}").as_bytes(),
+    ))
+}
+
+/// Reads the signing key, making it from the system's random source (mode 0600) when there is
+/// none. Returns the key and whether it already existed.
+fn load_or_make_key(dir: &Path) -> Result<([u8; 32], bool), String> {
+    let path = dir.join(KEY_FILE);
+    if let Ok(t) = fs::read_to_string(&path) {
+        return mouli_crypto::from_hex(t.trim())
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .map(|k| (k, true))
+            .ok_or_else(|| format!("{}: not a valid key", path.display()));
+    }
+    let mut key = [0u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(to_hex(&key).as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    sync_dir(dir);
+    Ok((key, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mouli_interface::workflow::Limits;
+    use mouli_interface::Policy;
+
+    fn ws() -> Workspace {
+        Workspace::new(Policy::default(), Limits::default()).expect("workspace")
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mouli-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A state directory whose log holds `n` events, saved.
+    fn saved(d: &Path, n: usize) {
+        let mut store = Store::open(d).expect("open");
+        let mut w = ws();
+        store.restore(&mut w).expect("first start");
+        for i in 0..n {
+            w.record_event("t", "x", &format!("s{i}"), "ok");
+        }
+        store.save(&w, &Owners::new()).expect("save");
+    }
+
+    fn load(d: &Path) -> Result<usize, String> {
+        let mut store = Store::open(d)?;
+        let mut w = ws();
+        store.restore(&mut w)?;
+        Ok(w.audit().records().len())
+    }
+
+    #[test]
+    fn an_intact_state_loads_and_grows() {
+        let d = dir("ok");
+        saved(&d, 3);
+        assert_eq!(load(&d), Ok(3));
+        for f in [KEY_FILE, CHECKPOINT, AUDIT] {
+            let mode = fs::metadata(d.join(f)).expect(f).permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cutting_records_off_the_end_of_the_log_is_refused() {
+        let d = dir("cut");
+        saved(&d, 4);
+        let text = fs::read_to_string(d.join(AUDIT)).expect("log");
+        let kept: String = text.lines().take(2).map(|l| format!("{l}\n")).collect();
+        fs::write(d.join(AUDIT), kept).expect("write");
+        let e = load(&d).expect_err("must refuse");
+        assert!(e.contains("records were removed"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_checkpoint_with_records_is_refused() {
+        let d = dir("gone");
+        saved(&d, 2);
+        fs::remove_file(d.join(CHECKPOINT)).expect("remove");
+        let e = load(&d).expect_err("must refuse");
+        assert!(e.contains("is missing"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_forged_or_damaged_checkpoint_is_refused() {
+        let d = dir("forged");
+        saved(&d, 2);
+        let cp = fs::read_to_string(d.join(CHECKPOINT)).expect("cp");
+        fs::write(d.join(CHECKPOINT), cp.replacen("2 ", "1 ", 1)).expect("write");
+        assert!(load(&d).expect_err("count edited").contains("not signed"));
+        fs::write(d.join(CHECKPOINT), "garbage").expect("write");
+        assert!(load(&d).expect_err("garbage").contains("malformed"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_crash_between_log_and_checkpoint_still_starts() {
+        // The log has more records than the checkpoint covers: that is only a late checkpoint.
+        let d = dir("late");
+        saved(&d, 2);
+        let old = fs::read_to_string(d.join(CHECKPOINT)).expect("cp");
+        let mut store = Store::open(&d).expect("open");
+        let mut w = ws();
+        store.restore(&mut w).expect("restore");
+        w.record_event("t", "x", "more", "ok");
+        store.save(&w, &Owners::new()).expect("save");
+        fs::write(d.join(CHECKPOINT), old).expect("rewind checkpoint");
+        assert_eq!(load(&d), Ok(3));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_fresh_directory_starts_empty() {
+        let d = dir("fresh");
+        assert_eq!(load(&d), Ok(0));
+        let _ = fs::remove_dir_all(&d);
     }
 }
