@@ -994,3 +994,91 @@ fn threaded_prompt_attention_gives_exactly_the_stepwise_answer() {
     }
     assert_eq!(b.prefill(&more).unwrap(), &last[..]);
 }
+
+// ---- the backend seam ----
+
+use mouli_llm::backend::{Backend, BackendError, Cpu, Weights as Mat};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Counts the products it is asked for and either computes them on the CPU or declines.
+struct Counting {
+    calls: AtomicUsize,
+    keys: std::sync::Mutex<std::collections::BTreeSet<usize>>,
+    decline: bool,
+}
+
+impl Counting {
+    fn new(decline: bool) -> Arc<Counting> {
+        Arc::new(Counting {
+            calls: AtomicUsize::new(0),
+            keys: Default::default(),
+            decline,
+        })
+    }
+    fn note(&self, w: &Mat<'_>) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.keys.lock().unwrap().insert(w.key);
+    }
+}
+
+impl Backend for Counting {
+    fn name(&self) -> &str {
+        "counting"
+    }
+    fn matvec(&self, w: &Mat<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
+        self.note(w);
+        if self.decline {
+            return Err(BackendError::Unsupported);
+        }
+        Cpu.matvec(w, x, out)
+    }
+    fn matmat(
+        &self,
+        w: &Mat<'_>,
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.note(w);
+        if self.decline {
+            return Err(BackendError::Unsupported);
+        }
+        Cpu.matmat(w, xs, t, out)
+    }
+}
+
+fn run_with(backend: Option<Arc<dyn Backend>>) -> Vec<f32> {
+    let s = Spec::llama();
+    let w = weights(&s, 8);
+    let mut model = Model::from_bytes(gguf(&s, &w)).unwrap();
+    if let Some(b) = backend {
+        model.set_backend(b);
+    }
+    let mut session = Session::new(&model, 16).unwrap();
+    // A prompt (batched products) then one more token (single-vector products).
+    session.prefill(&[2, 5, 11, 0, 4]).unwrap();
+    session.forward(3).unwrap().to_vec()
+}
+
+#[test]
+fn a_backend_sees_every_product_and_changes_nothing() {
+    let want = run_with(None);
+    let b = Counting::new(false);
+    let got = run_with(Some(b.clone()));
+    assert_eq!(got, want);
+    // Two layers with seven matrices each, plus the output head: at least one call each.
+    assert!(b.calls.load(Ordering::SeqCst) >= 15);
+    assert!(
+        b.keys.lock().unwrap().len() >= 15,
+        "every matrix has its own key"
+    );
+}
+
+#[test]
+fn a_backend_that_declines_falls_back_to_the_cpu() {
+    let want = run_with(None);
+    let b = Counting::new(true);
+    assert_eq!(run_with(Some(b.clone())), want);
+    assert!(b.calls.load(Ordering::SeqCst) > 0);
+}
