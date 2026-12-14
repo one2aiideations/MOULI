@@ -31,6 +31,16 @@ fi
 install -D -m 0755 "${MOULID_BIN}" "${TARGET_DIR}/sbin/moulid"
 ln -sf sbin/moulid "${TARGET_DIR}/init"          # initramfs: the kernel runs /init as PID 1
 ln -sf moulid "${TARGET_DIR}/sbin/init"
+# The Rust model server and command-line tools (built static by os/build.sh); optional here so
+# an older build script still works.
+for pair in "MOULI_SERVE_BIN:mouli-serve" "MOULI_CORE_BIN:mouli-core"; do
+    var="${pair%%:*}"; name="${pair#*:}"
+    eval "bin=\${$var:-}"
+    if [ -n "$bin" ] && [ -x "$bin" ]; then
+        install -D -m 0755 "$bin" "${TARGET_DIR}/usr/bin/$name"
+        echo "MOULI post-build: installed /usr/bin/$name"
+    fi
+done
 "$(dirname "$0")/../../../tools/write-version.sh" "${TARGET_DIR}" "${MOULI_RELEASE_VERSION:-}"
 mkdir -p "${TARGET_DIR}/mouli/models" "${TARGET_DIR}/var/log"
 if [ -n "${MOULI_MODEL:-}" ] && [ -f "${MOULI_MODEL}" ]; then
