@@ -3766,7 +3766,7 @@ pub mod quant {
 
     /// Threads for matrix-matrix products, which do enough arithmetic per byte read that every
     /// hardware thread helps.
-    fn thread_count_batched() -> usize {
+    pub(crate) fn thread_count_batched() -> usize {
         static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *N.get_or_init(|| {
             let env = std::env::var("MOULI_THREADS")
@@ -13840,6 +13840,8 @@ mod session {
 
     /// Tokens processed together when a prompt is read.
     const PREFILL_CHUNK: usize = 32;
+    /// Work (tokens times context times width) below which attention stays on one thread.
+    const ATTENTION_PARALLEL_MIN_WORK: usize = 1 << 22;
 
     /// Receives `(layer, activations)` for every token and layer: the `d_ff` values of
     /// `silu(gate) * up`, the input of the down projection. Return `false` to stop with an error.
@@ -13873,6 +13875,7 @@ mod session {
         /// read another layer's cache).
         g4k: Vec<Vec<f32>>,
         g4v: Vec<Vec<f32>>,
+        attention_min_work: usize,
     }
 
     /// Rotate the first `rope_dim` dimensions of every head (split-half pairing), dividing each
@@ -13994,6 +13997,7 @@ mod session {
                 hidden: vec![0.0; c.n_ff],
                 logits: vec![0.0; c.n_vocab],
                 scores: vec![0.0; max_ctx],
+                attention_min_work: ATTENTION_PARALLEL_MIN_WORK,
                 g4k,
                 g4v,
             })
@@ -14657,6 +14661,92 @@ mod session {
             Ok(&self.logits)
         }
 
+        /// Sets the amount of attention work (tokens times context times width) a prompt chunk
+        /// needs before its attention is shared among threads. The default is chosen so that small
+        /// prompts do not pay for starting threads; the answers are the same either way.
+        pub fn set_attention_threading_threshold(&mut self, work: usize) {
+            self.attention_min_work = work;
+        }
+
+        /// Attention for the `attn.len() / qd` tokens of a chunk that start at `base_pos`, layer
+        /// `l`. Tokens do not depend on each other here (the keys and values of the whole chunk
+        /// are already in the cache), so they are shared among threads; the later ones cost more,
+        /// so each thread takes every n-th token. The answer is the same as doing them in order.
+        fn chunk_attention(
+            &mut self,
+            l: usize,
+            base_pos: usize,
+            q: &[f32],
+            attn: &mut [f32],
+        ) -> Result<(), LlmError> {
+            let c = self.model.config();
+            let (qd, hd, n_head) = (c.n_head * c.head_dim, c.head_dim, c.n_head);
+            let group = c.n_head / c.n_head_kv;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let t = attn.len() / qd;
+            let work = t * (base_pos + t) * qd;
+            let threads = if t >= 4 && work >= self.attention_min_work {
+                crate::quant::thread_count_batched().min(t)
+            } else {
+                1
+            };
+            let bases: Vec<usize> = (0..c.n_head_kv).map(|g| self.cache_base(l, g)).collect();
+            let (k, v) = (&self.k[..], &self.v[..]);
+            let one = |i: usize, out: &mut [f32], scores: &mut [f32]| -> Result<(), LlmError> {
+                let pos = base_pos + i;
+                for h in 0..n_head {
+                    let base = bases[h / group];
+                    let len = (pos + 1) * hd;
+                    map_op(ops::attention(
+                        &q[i * qd + h * hd..i * qd + (h + 1) * hd],
+                        &k[base..base + len],
+                        &v[base..base + len],
+                        pos + 1,
+                        scale,
+                        scores,
+                        &mut out[h * hd..(h + 1) * hd],
+                    ))?;
+                }
+                Ok(())
+            };
+            if threads <= 1 {
+                for (i, out) in attn.chunks_mut(qd).enumerate() {
+                    one(i, out, &mut self.scores)?;
+                }
+                return Ok(());
+            }
+            let mut lanes: Vec<Vec<(usize, &mut [f32])>> =
+                (0..threads).map(|_| Vec::new()).collect();
+            for (i, out) in attn.chunks_mut(qd).enumerate() {
+                lanes[i % threads].push((i, out));
+            }
+            let need = base_pos + t;
+            let mut result = Ok(());
+            std::thread::scope(|s| {
+                let handles: Vec<_> = lanes
+                    .into_iter()
+                    .map(|lane| {
+                        let one = &one;
+                        s.spawn(move || -> Result<(), LlmError> {
+                            let mut scores = vec![0.0f32; need];
+                            for (i, out) in lane {
+                                one(i, out, &mut scores)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    match h.join() {
+                        Ok(Err(e)) => result = Err(e),
+                        Ok(Ok(())) => {}
+                        Err(_) => result = Err(LlmError::NonFinite),
+                    }
+                }
+            });
+            result
+        }
+
         /// Runs `tokens` (at least two) through the network together. Logits are produced only
         /// when `want_logits` is set.
         fn forward_chunk(
@@ -14673,8 +14763,6 @@ mod session {
             }
             let (e, qd, kd, ff) = (c.n_embd, c.n_head * c.head_dim, c.kv_dim(), c.n_ff);
             let base_pos = self.pos;
-            let group = c.n_head / c.n_head_kv;
-            let scale = 1.0 / (c.head_dim as f32).sqrt();
             let mut x = vec![0.0f32; t * e];
             for (i, tok) in tokens.iter().enumerate() {
                 m.embed(*tok, &mut x[i * e..(i + 1) * e])?;
@@ -14746,22 +14834,7 @@ mod session {
                         );
                     }
                 }
-                for i in 0..t {
-                    let pos = base_pos + i;
-                    for h in 0..c.n_head {
-                        let base = self.cache_base(l, h / group);
-                        let len = (pos + 1) * c.head_dim;
-                        map_op(ops::attention(
-                            &q[i * qd + h * c.head_dim..i * qd + (h + 1) * c.head_dim],
-                            &self.k[base..base + len],
-                            &self.v[base..base + len],
-                            pos + 1,
-                            scale,
-                            &mut self.scores,
-                            &mut attn[i * qd + h * c.head_dim..i * qd + (h + 1) * c.head_dim],
-                        ))?;
-                    }
-                }
+                self.chunk_attention(l, base_pos, &q, &mut attn)?;
                 m.matmat(&layer.wo, &attn, t, &mut xn)?;
                 for (xv, o) in x.iter_mut().zip(&xn) {
                     *xv += o;

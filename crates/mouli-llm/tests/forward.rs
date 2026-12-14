@@ -971,3 +971,26 @@ fn qwen3_prefill_equals_stepwise() {
         .fold(0.0f32, f32::max);
     assert!(d < 1e-4, "prefill and stepwise differ by {d}");
 }
+
+#[test]
+fn threaded_prompt_attention_gives_exactly_the_stepwise_answer() {
+    let s = Spec::llama();
+    let w = weights(&s, 8);
+    let model = Model::from_bytes(gguf(&s, &w)).unwrap();
+    let toks = [2u32, 5, 11, 0, 4, 3, 9, 1];
+    let mut a = Session::new(&model, 16).unwrap();
+    let mut last = vec![];
+    for t in toks {
+        last = a.forward(t).unwrap().to_vec();
+    }
+    // Threshold 1: every chunk of four or more tokens shares its attention among threads.
+    let mut b = Session::new(&model, 16).unwrap();
+    b.set_attention_threading_threshold(1);
+    assert_eq!(b.prefill(&toks).unwrap(), &last[..]);
+    // A second prompt after the first, so the chunk starts mid-context.
+    let more = [8u32, 2, 2, 10, 5];
+    for t in more {
+        last = a.forward(t).unwrap().to_vec();
+    }
+    assert_eq!(b.prefill(&more).unwrap(), &last[..]);
+}
