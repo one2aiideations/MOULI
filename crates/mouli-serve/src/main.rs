@@ -7,7 +7,7 @@
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
 //!                   [--ram-gb N] [--context N] [--stream]
-//!                   [--agent [--files DIR] [--state DIR]]
+//!                   [--agent [--files DIR] [--web-allow FILE] [--state DIR]]
 //! ```
 
 use mouli_llm::plan::Budget;
@@ -16,6 +16,7 @@ use mouli_serve::api::{Config, Server};
 use mouli_serve::auth::{hex, key_line, key_line_for, Identity, KeyStore};
 use mouli_serve::engine::Engine;
 use mouli_serve::tools::Files;
+use mouli_serve::web::Web;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
@@ -120,9 +121,34 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             cfg.apps = Arc::new(move || vec![Box::new(Files::new(PathBuf::from(&dir)))]);
         }
+        // Web reading is off unless an operator lists, per tenant, the hosts it may read.
+        let web = match flag(args, "--web-allow") {
+            Some(path) => {
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
+                Some(Web::parse_allow(&text).map_err(|e| format!("{path}: {e}"))?)
+            }
+            None => None,
+        };
+        if let Some(allow) = web.clone() {
+            for (_, perms) in cfg.roles.iter_mut().filter(|(r, _)| r != "approver") {
+                perms.push("web.*".into());
+            }
+            let before = Arc::clone(&cfg.apps);
+            cfg.apps = Arc::new(move || {
+                let mut v = before();
+                v.push(Box::new(Web::new(allow.clone())));
+                v
+            });
+        }
         cfg.state = flag(args, "--state").map(PathBuf::from);
         server.try_enable_agent(&cfg)?;
-        let tools = if files.is_some() { "files" } else { "none" };
+        let tools = match (files.is_some(), web.is_some()) {
+            (true, true) => "files, web",
+            (true, false) => "files",
+            (false, true) => "web",
+            _ => "none",
+        };
         let kept = cfg.state.as_ref().map_or_else(
             || "not kept across restarts".to_string(),
             |d| format!("kept in {}", d.display()),
@@ -169,7 +195,7 @@ fn main() {
             _ => Err("usage: mouli-serve keygen NAME KEYFILE".into()),
         },
         Some("serve") => serve(&args[1..]),
-        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--state DIR]]".into()),
+        _ => Err("usage: mouli-serve keygen NAME KEYFILE [--tenant T --user U --role R] | serve --models DIR --keys KEYFILE [--bind ADDR] [--per-minute N] [--ram-gb N] [--context N] [--stream] [--agent [--files DIR] [--web-allow FILE] [--state DIR]]".into()),
     };
     if let Err(e) = result {
         eprintln!("mouli-serve: {e}");

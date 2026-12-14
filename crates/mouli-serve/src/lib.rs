@@ -22,3 +22,4 @@ pub mod jobs;
 pub mod metrics;
 pub mod store;
 pub mod tools;
+pub mod web;

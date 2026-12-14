@@ -90,3 +90,7 @@ refusal, token and timing counters and the number of requests waiting.
   on it.
 - Requests to the model run one at a time. Per-key rate limit: `--per-minute` (default 60).
 - Back up `/etc/mouli-serve/keys` and `/var/lib/mouli-serve/files`. Models can be downloaded again.
+
+## Reading web pages (`web.fetch`)
+
+Off by default. Start with `--agent --web-allow FILE`, where each line of FILE is `tenant host-pattern` (`acme docs.rs`, `acme *.rust-lang.org`; `#` starts a comment). A tenant can read only its own listed hosts. Always enforced: https only; every address the host resolves to must be public (no loopback, private, link-local or cloud-metadata ranges, also inside IPv6 forms); the connection goes to the checked addresses; at most 3 redirects, each re-checked; text pages only, 32 KiB returned.
