@@ -26,5 +26,6 @@ pub mod metrics;
 pub mod pull;
 pub mod store;
 pub mod tools;
+pub mod ui;
 pub mod usage;
 pub mod web;

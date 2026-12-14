@@ -92,6 +92,8 @@ pub struct Config {
     pub queue: crate::gate::Limits,
     /// Tokens (prompt plus generated) each key may use per UTC day; `0` means no limit.
     pub daily_tokens: u64,
+    /// Serve the built-in chat page at `GET /`.
+    pub ui: bool,
 }
 
 impl Default for Config {
@@ -104,6 +106,7 @@ impl Default for Config {
             max_chars: 256 * 1024,
             queue: crate::gate::Limits::default(),
             daily_tokens: 0,
+            ui: true,
         }
     }
 }
@@ -524,6 +527,22 @@ impl<B: Backend> Server<B> {
         let reply = |w: &mut S, status: u16, kind: &str, msg: &str, extra: &[(&str, &str)]| {
             http::write_response(w, status, json_type, &err_body(kind, msg), extra)
         };
+        if req.path == "/" && self.cfg.ui {
+            if req.method != "GET" {
+                return reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]);
+            }
+            let (html, csp) = crate::ui::page();
+            return http::write_response(
+                w,
+                200,
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                &[
+                    ("Content-Security-Policy", csp),
+                    ("Referrer-Policy", "no-referrer"),
+                ],
+            );
+        }
         if req.path == "/health" {
             if req.method != "GET" {
                 return reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]);
@@ -1318,7 +1337,7 @@ mod tests {
     #[test]
     fn unknown_paths_and_wrong_methods_are_answered_not_ignored() {
         let s = server(60);
-        assert_eq!(call(&s, "GET", "/", None, "", 0).0, 404);
+        assert_eq!(call(&s, "GET", "/index.html", None, "", 0).0, 404);
         assert_eq!(call(&s, "GET", "/v1/other", Some("sk-a"), "", 0).0, 404);
         assert_eq!(call(&s, "POST", "/health", None, "", 0).0, 405);
         assert_eq!(call(&s, "POST", "/v1/models", Some("sk-a"), "", 0).0, 405);
@@ -2436,5 +2455,29 @@ mod tests {
             404
         );
         assert_eq!(call(&s, "GET", "/v1/models/tiny", None, "", 0).0, 401);
+    }
+
+    #[test]
+    fn the_chat_page_is_served_without_a_key_and_can_be_turned_off() {
+        let s = server(60);
+        let (st, t) = call(&s, "GET", "/", None, "", 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(
+            t.contains("Content-Type: text/html")
+                && t.contains("Content-Security-Policy: default-src 'none'"),
+            "{t}"
+        );
+        assert!(t.contains("<title>MOULI</title>"));
+        assert_eq!(call(&s, "POST", "/", None, "", 0).0, 405);
+        let keys = KeyStore::parse(&format!("{}\n", key_line("alice", "sk-a"))).unwrap();
+        let off = Server::new(
+            keys,
+            Config {
+                ui: false,
+                ..Config::default()
+            },
+            Echo,
+        );
+        assert_eq!(call(&off, "GET", "/", None, "", 0).0, 404);
     }
 }
