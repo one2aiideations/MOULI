@@ -54,6 +54,7 @@ mouli-serve keygen me keys.txt --tenant acme --user me --role user   # shows the
 mouli-serve pull OWNER/REPO/FILE.gguf --models ./models             # download a model (Hugging Face or any https address)
 mouli-serve fit ./models/model.gguf                                  # will it fit? how fast?
 mouli-serve serve --models ./models --keys keys.txt                  # a folder of .gguf files
+mouli-serve serve --models ./models --no-auth                        # just trying it: no key, this computer only
 ```
 
 Just looking? `mouli-serve serve --models ./models --no-auth` needs no key and listens on this computer only.
