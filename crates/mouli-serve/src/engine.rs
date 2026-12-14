@@ -18,6 +18,7 @@
 use crate::api::{Backend, ChatRequest, Finish, Role};
 use mouli_llm::chat::{Message, Role as ChatRole, Template};
 use mouli_llm::gguf::parse_header_only;
+use mouli_llm::plan::{plan, Budget, Request, Verdict};
 use mouli_llm::tokenizer::Tokenizer;
 use mouli_llm::{Model, Sampler, Session};
 use std::io::Read;
@@ -140,6 +141,7 @@ pub struct Engine {
     dir: PathBuf,
     names: Vec<String>,
     cache_tokens: usize,
+    memory: Option<Budget>,
     worker: Option<Worker>,
 }
 
@@ -157,6 +159,7 @@ impl Engine {
             dir: dir.to_path_buf(),
             names,
             cache_tokens: DEFAULT_CACHE_TOKENS,
+            memory: None,
             worker: None,
         })
     }
@@ -170,6 +173,14 @@ impl Engine {
         self.worker = None;
     }
 
+    /// Sets the memory the models may use. Without this the RAM the machine reports as
+    /// available is used. A model that does not fit is refused, and a cache that would not fit
+    /// is made shorter. The loaded model is reloaded on the next request.
+    pub fn set_memory(&mut self, budget: Budget) {
+        self.memory = Some(budget);
+        self.worker = None;
+    }
+
     fn load(&mut self, name: &str) -> Result<(), String> {
         if self.worker.as_ref().is_some_and(|w| w.name == name) {
             return Ok(());
@@ -179,9 +190,10 @@ impl Engine {
         let (jobs, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let (label, cache_tokens) = (name.to_string(), self.cache_tokens);
+        let memory = self.memory.clone().or_else(Budget::detect_ram);
         let thread = std::thread::Builder::new()
             .name(format!("mouli-model-{name}"))
-            .spawn(move || run_worker(&path, &label, cache_tokens, &rx, &ready_tx))
+            .spawn(move || run_worker(&path, &label, cache_tokens, memory, &rx, &ready_tx))
             .map_err(|e| format!("starting the model thread: {e}"))?;
         let worker = Worker {
             name: name.to_string(),
@@ -202,15 +214,20 @@ fn run_worker(
     path: &Path,
     name: &str,
     cache_tokens: usize,
+    memory: Option<Budget>,
     jobs: &Receiver<Job>,
     ready: &Sender<Result<(), String>>,
 ) {
+    let mut cache_tokens = cache_tokens;
     let loaded = (|| {
         let mut head = Vec::new();
         std::fs::File::open(path)
             .and_then(|f| f.take(HEADER_BYTES).read_to_end(&mut head))
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
         let g = parse_header_only(&head).map_err(|e| format!("{name}: header: {e:?}"))?;
+        if let Some(budget) = &memory {
+            cache_tokens = fit_memory(name, &g, budget, cache_tokens)?;
+        }
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("{name}: tokenizer: {e:?}"))?;
         let chat_template = g.get_str("tokenizer.chat_template").ok().map(str::to_owned);
         let template = Template::detect(chat_template.as_deref(), g.architecture().unwrap_or(""));
@@ -243,6 +260,36 @@ fn run_worker(
         }
         let _ = job.reply.send(Event::Done(result));
     }
+}
+
+/// Checks that the model fits the memory on offer and returns the cache length to use: the
+/// wanted one, or a shorter one when the whole cache would not fit. Layers read from disk are
+/// not available yet, so a plan that needs them is refused.
+fn fit_memory(
+    name: &str,
+    g: &mouli_llm::gguf::Gguf,
+    budget: &Budget,
+    wanted: usize,
+) -> Result<usize, String> {
+    let request = Request {
+        context: Some(wanted.max(1)),
+        ..Request::default()
+    };
+    let p = plan(g, budget, &request).map_err(|e| format!("{name}: {e}"))?;
+    if p.verdict == Verdict::Streamed {
+        return Err(format!(
+            "{name}: needs {} MiB but {} MiB of RAM is on offer; running from disk is not available yet",
+            (p.ram_bytes + p.disk_bytes) >> 20,
+            budget.ram >> 20
+        ));
+    }
+    if p.context < wanted {
+        eprintln!(
+            "mouli-serve: {name}: cache shortened from {wanted} to {} tokens to fit memory",
+            p.context
+        );
+    }
+    Ok(wanted.min(p.context))
 }
 
 /// How many tokens of conversation may be kept between requests: the wanted number, but no
@@ -430,14 +477,64 @@ impl Backend for Engine {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn tiny() -> mouli_llm::gguf::Gguf {
+        use mouli_llm::gguf::{GgmlType, GgufWriter, Value};
+        let mut w = GgufWriter::new();
+        w.add_metadata("general.architecture", Value::String("llama".into()));
+        for (k, v) in [
+            ("block_count", 4),
+            ("embedding_length", 64),
+            ("attention.head_count", 4),
+            ("attention.head_count_kv", 2),
+            ("context_length", 1024),
+        ] {
+            w.add_metadata(&format!("llama.{k}"), Value::U32(v));
+        }
+        w.add_tensor("token_embd.weight", &[64], GgmlType::F32, vec![0; 256])
+            .unwrap();
+        for l in 0..4 {
+            w.add_tensor(
+                &format!("blk.{l}.ffn_up.weight"),
+                &[1000],
+                GgmlType::F32,
+                vec![0; 4000],
+            )
+            .unwrap();
+        }
+        parse_header_only(&w.finish().unwrap()).unwrap()
+    }
+
+    fn ram(bytes: u64) -> Budget {
+        Budget {
+            ram_reserve: 0,
+            gpu_reserve: 0,
+            ..Budget::ram_only(bytes)
+        }
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_is_refused() {
+        let e = fit_memory("t", &tiny(), &ram(5_000), 1024).unwrap_err();
+        assert!(e.contains("more memory"), "{e}");
+    }
+
+    #[test]
+    fn a_cache_that_does_not_fit_is_shortened() {
+        // Weights 16256 bytes (embedding 256 is also the tied head); cache 1024 bytes per token.
+        let n = fit_memory("t", &tiny(), &ram(16_256 + 1024 * 600), 1024).unwrap();
+        assert_eq!(n, 512);
+        let n = fit_memory("t", &tiny(), &ram(1 << 30), 1024).unwrap();
+        assert_eq!(n, 1024);
+    }
+
     #[test]
     fn prefix_reuse_is_bounded_by_the_context() {
         assert_eq!(cache_cap(4096, 8192), 4096);
         assert_eq!(cache_cap(4096, 2048), 2048);
         assert_eq!(cache_cap(0, 2048), 0, "reuse can still be turned off");
     }
-
-    use super::*;
 
     #[test]
     fn utf8_split_across_tokens_is_sent_whole() {
