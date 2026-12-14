@@ -13445,6 +13445,116 @@ pub mod plan {
     }
 }
 
+pub mod backend {
+    //! Where the matrix products run.
+    //!
+    //! Every weight-matrix product in the model goes through a [`Backend`]. The default,
+    //! [`Cpu`], is the engine's own kernels. A device backend (a GPU, say) implements the same
+    //! trait: it may keep a copy of a weight matrix on the device, looked up by
+    //! [`Weights::key`], and may decline a matrix it does not handle with
+    //! [`BackendError::Unsupported`], in which case the product runs on the CPU. The engine's
+    //! other steps (norms, rope, attention, sampling) still run on the CPU for now.
+
+    use crate::gguf::GgmlType;
+    use crate::quant::QuantError;
+    use std::fmt;
+
+    /// A weight matrix as the backend sees it: `rows` output rows of `cols` inputs each.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Weights<'a> {
+        /// Identity of this matrix for the life of the model (its place in the file), so a
+        /// device backend can upload it once and find it again.
+        pub key: usize,
+        /// Element type.
+        pub ty: GgmlType,
+        /// The packed bytes, `rows * cols` elements.
+        pub bytes: &'a [u8],
+        /// Output rows.
+        pub rows: usize,
+        /// Inputs per row.
+        pub cols: usize,
+    }
+
+    /// Why a backend did not compute a product.
+    #[derive(Debug, PartialEq)]
+    pub enum BackendError {
+        /// This backend does not handle the matrix (type, shape or size); run it on the CPU.
+        Unsupported,
+        /// The product failed.
+        Failed(QuantError),
+        /// The device reported an error.
+        Device(String),
+    }
+
+    impl fmt::Display for BackendError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                BackendError::Unsupported => f.write_str("the backend does not handle this matrix"),
+                BackendError::Failed(e) => write!(f, "{e}"),
+                BackendError::Device(m) => write!(f, "device error: {m}"),
+            }
+        }
+    }
+
+    impl std::error::Error for BackendError {}
+
+    impl From<QuantError> for BackendError {
+        fn from(e: QuantError) -> Self {
+            BackendError::Failed(e)
+        }
+    }
+
+    /// Computes weight-matrix products.
+    pub trait Backend: Send + Sync {
+        /// A short name for logs.
+        fn name(&self) -> &str;
+
+        /// `out[r] = row_r . x`.
+        ///
+        /// # Errors
+        /// [`BackendError::Unsupported`] to have the CPU do it, or a failure.
+        fn matvec(&self, w: &Weights<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError>;
+
+        /// `out[t * rows + r] = row_r . xs[t * cols ..]` for each of `t` input vectors.
+        ///
+        /// # Errors
+        /// As [`Backend::matvec`].
+        fn matmat(
+            &self,
+            w: &Weights<'_>,
+            xs: &[f32],
+            t: usize,
+            out: &mut [f32],
+        ) -> Result<(), BackendError>;
+    }
+
+    /// The engine's own CPU kernels.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Cpu;
+
+    impl Backend for Cpu {
+        fn name(&self) -> &str {
+            "cpu"
+        }
+
+        fn matvec(&self, w: &Weights<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
+            Ok(crate::quant::matvec(w.ty, w.bytes, w.rows, w.cols, x, out)?)
+        }
+
+        fn matmat(
+            &self,
+            w: &Weights<'_>,
+            xs: &[f32],
+            t: usize,
+            out: &mut [f32],
+        ) -> Result<(), BackendError> {
+            Ok(crate::quant::matmat(
+                w.ty, w.bytes, w.rows, w.cols, xs, t, out,
+            )?)
+        }
+    }
+}
+
 mod config {
     //! Model hyper-parameters read from GGUF metadata.
 
@@ -13508,6 +13618,15 @@ mod config {
     impl From<GgufError> for LlmError {
         fn from(e: GgufError) -> Self {
             LlmError::Gguf(e)
+        }
+    }
+
+    impl From<crate::backend::BackendError> for LlmError {
+        fn from(e: crate::backend::BackendError) -> Self {
+            match e {
+                crate::backend::BackendError::Failed(q) => LlmError::Quant(q),
+                other => LlmError::Io(other.to_string()),
+            }
         }
     }
 
@@ -13887,9 +14006,21 @@ mod model {
         pub(crate) token_embd: Mat,
         pub(crate) output_norm: Vec<f32>,
         pub(crate) output: Mat,
+        backend: Arc<dyn crate::backend::Backend>,
     }
 
     impl Model {
+        /// Run the weight-matrix products on `backend` instead of the CPU kernels. Products the
+        /// backend declines still run on the CPU.
+        pub fn set_backend(&mut self, backend: Arc<dyn crate::backend::Backend>) {
+            self.backend = backend;
+        }
+
+        /// The name of the backend in use.
+        pub fn backend_name(&self) -> &str {
+            self.backend.name()
+        }
+
         /// Load from file bytes held in memory.
         pub fn from_bytes(bytes: Vec<u8>) -> Result<Model, LlmError> {
             let gguf = parse(&bytes)?;
@@ -14030,6 +14161,7 @@ mod model {
                     token_embd,
                     output_norm,
                     output,
+                    backend: Arc::new(crate::backend::Cpu),
                 });
             }
             let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -14086,6 +14218,7 @@ mod model {
                 token_embd,
                 output_norm,
                 output,
+                backend: Arc::new(crate::backend::Cpu),
             })
         }
 
@@ -14158,16 +14291,27 @@ mod model {
             })
         }
 
+        /// The matrix as the backend sees it.
+        fn weights_of<'a>(m: &Mat, bytes: &'a [u8]) -> crate::backend::Weights<'a> {
+            crate::backend::Weights {
+                key: m.start,
+                ty: m.ty,
+                bytes,
+                rows: m.rows,
+                cols: m.cols,
+            }
+        }
+
         /// `out = m * x` with on-the-fly dequantisation.
         pub(crate) fn matvec(&self, m: &Mat, x: &[f32], out: &mut [f32]) -> Result<(), LlmError> {
-            Ok(crate::quant::matvec(
-                m.ty,
-                &self.weight(m)?,
-                m.rows,
-                m.cols,
-                x,
-                out,
-            )?)
+            use crate::backend::{Backend, BackendError, Cpu};
+            let bytes = self.weight(m)?;
+            let w = Model::weights_of(m, &bytes);
+            match self.backend.matvec(&w, x, out) {
+                Err(BackendError::Unsupported) => Cpu.matvec(&w, x, out),
+                other => other,
+            }
+            .map_err(LlmError::from)
         }
 
         /// `out[t * rows ..] = m * xs[t * cols ..]` for `t` input vectors.
@@ -14178,15 +14322,14 @@ mod model {
             t: usize,
             out: &mut [f32],
         ) -> Result<(), LlmError> {
-            Ok(crate::quant::matmat(
-                m.ty,
-                &self.weight(m)?,
-                m.rows,
-                m.cols,
-                xs,
-                t,
-                out,
-            )?)
+            use crate::backend::{Backend, BackendError, Cpu};
+            let bytes = self.weight(m)?;
+            let w = Model::weights_of(m, &bytes);
+            match self.backend.matmat(&w, xs, t, out) {
+                Err(BackendError::Unsupported) => Cpu.matmat(&w, xs, t, out),
+                other => other,
+            }
+            .map_err(LlmError::from)
         }
 
         /// The embedding row of `token`.
