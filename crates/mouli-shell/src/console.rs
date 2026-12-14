@@ -86,12 +86,12 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|t| t.as_nanos())
-            .unwrap_or(0);
-        let d =
-            std::env::temp_dir().join(format!("mouli-con-{tag}-{}-{nanos}", std::process::id()));
+        // A counter, not the clock: tests run in parallel and a coarse clock gave two of them the
+        // same folder, so they overwrote each other's files (seen on CI).
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("mouli-con-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
     }
