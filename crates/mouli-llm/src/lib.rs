@@ -3976,15 +3976,29 @@ pub mod quant {
             pieces.push((0, part(0, rows)?));
         } else {
             let mut failure = None;
+            // Threads take blocks of rows one after another (a counter), so a thread that is
+            // slowed down (a shared core, a busy neighbour) simply takes fewer blocks.
+            let block = (per / 4).div_ceil(8).max(1) * 8;
+            let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|s| {
+                let (next, part) = (&next, &part);
                 let handles: Vec<_> = (0..threads)
-                    .map(|i| (i * per, ((i + 1) * per).min(rows)))
-                    .filter(|(a, b)| a < b)
-                    .map(|(a, b)| (a, s.spawn(move || part(a, b))))
+                    .map(|_| {
+                        s.spawn(move || -> Result<Vec<(usize, Vec<f32>)>, QuantError> {
+                            let mut mine = Vec::new();
+                            loop {
+                                let a = next.fetch_add(block, std::sync::atomic::Ordering::Relaxed);
+                                if a >= rows {
+                                    return Ok(mine);
+                                }
+                                mine.push((a, part(a, (a + block).min(rows))?));
+                            }
+                        })
+                    })
                     .collect();
-                for (a, h) in handles {
+                for h in handles {
                     match h.join() {
-                        Ok(Ok(v)) => pieces.push((a, v)),
+                        Ok(Ok(v)) => pieces.extend(v),
                         Ok(Err(e)) => failure = Some(e),
                         Err(_) => failure = Some(QuantError::Overflow),
                     }
