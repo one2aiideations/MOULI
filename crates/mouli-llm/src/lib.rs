@@ -15106,6 +15106,27 @@ mod session {
     use crate::model::Model;
     use crate::sampler::Sampler;
 
+    /// A guess of what comes next, from the text itself: finds the latest earlier place where
+    /// the last three (else two) tokens of `ctx` appeared, and returns up to `max` tokens that
+    /// followed them there. Text that repeats itself (quotes from the prompt, code, lists) is
+    /// guessed well; otherwise the result is empty. The guess is only a proposal: check it with
+    /// [`Session::forward_greedy`].
+    pub fn lookup_draft(ctx: &[u32], max: usize) -> Vec<u32> {
+        for n in [3usize, 2] {
+            if max == 0 || ctx.len() <= n {
+                continue;
+            }
+            let tail = &ctx[ctx.len() - n..];
+            for i in (0..ctx.len() - n).rev() {
+                if &ctx[i..i + n] == tail {
+                    let from = i + n;
+                    return ctx[from..(from + max).min(ctx.len())].to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Tokens processed together when a prompt is read.
     const PREFILL_CHUNK: usize = 32;
     /// Work (tokens times context times width) below which attention stays on one thread.
@@ -15923,7 +15944,7 @@ mod session {
                     // A lone token takes the ordinary path (and a lone final token needs logits).
                     self.forward_inner(ch[0], obs)?;
                 } else {
-                    self.forward_chunk(ch, i == last, obs)?;
+                    self.forward_chunk(ch, i == last, None, obs)?;
                 }
             }
             Ok(&self.logits)
@@ -16021,6 +16042,7 @@ mod session {
             &mut self,
             tokens: &[u32],
             want_logits: bool,
+            picks: Option<&mut Vec<u32>>,
             obs: &mut Option<Observer<'_>>,
         ) -> Result<(), LlmError> {
             let m = self.model;
@@ -16135,6 +16157,29 @@ mod session {
                 }
             }
             self.pos += t;
+            if let Some(picks) = picks {
+                // The best next token after every position (one batched pass over the output
+                // matrix instead of one per token).
+                let vocab = c.n_vocab;
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &m.output_norm,
+                        c.rms_eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                let mut all = vec![0.0f32; t * vocab];
+                m.matmat(&m.output, &xn, t, &mut all)?;
+                let mut greedy = Sampler::greedy();
+                for row in all.chunks(vocab) {
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err(LlmError::NonFinite);
+                    }
+                    picks.push(greedy.sample(row));
+                }
+                return Ok(());
+            }
             if want_logits {
                 self.x.copy_from_slice(&x[(t - 1) * e..t * e]);
                 map_op(ops::rmsnorm(
@@ -16149,6 +16194,22 @@ mod session {
                 }
             }
             Ok(())
+        }
+
+        /// Runs `tokens` through the network together and returns, for each one, the token a
+        /// greedy sampler would pick next. The tokens join the session like `prefill`'s.
+        /// This is how a guess of several tokens is checked in one pass; use
+        /// [`Session::truncate`] to drop the ones that turn out wrong. Not for Gemma 4 models
+        /// (an error), and it needs at least two tokens.
+        pub fn forward_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, LlmError> {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
+                return Err(LlmError::BadConfig(
+                    "forward_greedy needs two tokens and a non-Gemma 4 model",
+                ));
+            }
+            let mut picks = Vec::with_capacity(tokens.len());
+            self.forward_chunk(tokens, false, Some(&mut picks), &mut None)?;
+            Ok(picks)
         }
 
         /// Feed `prompt`, then sample up to `max_new` tokens, stopping early on a token in `stop`
@@ -16181,4 +16242,4 @@ mod session {
 pub use config::{Config, Gemma4Config, LlmError, RopeStyle};
 pub use model::Model;
 pub use sampler::Sampler;
-pub use session::{Observer, Session};
+pub use session::{lookup_draft, Observer, Session};

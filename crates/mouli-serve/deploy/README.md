@@ -90,6 +90,7 @@ refusal, token and timing counters and the number of requests waiting.
 |---|---|
 | `MOULI_THREADS=N` | threads the engine uses (default: the physical cores for generation, up to 8; every hardware thread, up to 8, for reading a prompt). With `docker run`, add `-e MOULI_THREADS=N`; in the unit file, `Environment=MOULI_THREADS=N`. On a shared machine, set it below the core count. |
 | `MOULI_EXACT=1` | round each input to 8 bits twice, as the older engine did: a little closer to the float result, about 1.7 times slower at reading a prompt and 1.2 times slower at generating. |
+| `MOULI_NO_SPECULATE=1` | turn off guessing ahead. With `temperature` 0 the server guesses the next few tokens from text that already appeared (the prompt or the answer so far) and checks them in one pass; the answer is the same, repeated text (quotes, lists, code) comes out faster. |
 
 ## What to know
 
