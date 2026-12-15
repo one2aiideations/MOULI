@@ -84,6 +84,10 @@ busy key cannot starve another. A request that cannot get a turn within `--queue
 `GET /metrics` (needs a key; Prometheus can send it as a bearer token) returns request,
 refusal, token and timing counters and the number of requests waiting.
 
+## Several requests at once (`--slots`)
+
+By default one request is answered at a time and the rest wait in the fair queue. `--slots N` (1 to 16) answers N at once: each slot has its own cached conversation of `--context` tokens (so the cache memory grows N times, and the server shortens it if it would not fit), and the answers are decoded together, reading the weights once for all of them. Decoding is limited by how fast the weights can be read, so this costs little more than one answer: on a 4-core laptop with Llama-3.2-1B, four people asking at once got 15.6 tokens per second in all instead of 10.1 one after the other, and one person alone still gets the usual speed. The answers are word for word the same as when asked one at a time. A prompt is read in pieces and decoding goes on between them. Not with `--fallback` (those requests keep going one by one), and Gemma 4 models are decoded one after the other for now.
+
 ## Environment variables
 
 | Variable | Effect |

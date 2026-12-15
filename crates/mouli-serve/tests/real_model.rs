@@ -435,3 +435,45 @@ fn server_stops_generating_when_the_client_disconnects() {
     );
     assert!(took < full_took / 3, "{took:?} vs {full_took:?}");
 }
+
+#[test]
+fn several_slots_answer_together_as_one_after_the_other_would() {
+    let Some(fx) = fixture("slots") else { return };
+    let asks = [
+        "Name three rivers.",
+        "What is two plus two? Explain.",
+        "Write one sentence about the moon.",
+        "Say hello in Hindi.",
+    ];
+    let mut one = Engine::open(&fx.dir).unwrap();
+    let want: Vec<String> = asks
+        .iter()
+        .map(|a| ask(&mut one, &fx.name, &req(&[(Role::User, a)], 40)).0)
+        .collect();
+    drop(one);
+    let mut engine = Engine::open(&fx.dir).unwrap();
+    engine.set_slots(3);
+    assert_eq!(engine.slots(), 3);
+    // All four at once through the lane, as the server does (three slots, so one waits its turn
+    // inside the worker).
+    let lane = engine.lane(&fx.name).unwrap().expect("a lane with slots");
+    let got: Vec<String> = std::thread::scope(|s| {
+        let hs: Vec<_> = asks
+            .iter()
+            .map(|a| {
+                let (lane, r) = (&lane, req(&[(Role::User, a)], 40));
+                s.spawn(move || {
+                    let mut text = String::new();
+                    lane(&r, &mut |p| {
+                        text.push_str(p);
+                        true
+                    })
+                    .unwrap();
+                    text
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(got, want);
+}

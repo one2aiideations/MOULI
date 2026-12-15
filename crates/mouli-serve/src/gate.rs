@@ -1,6 +1,6 @@
 //! A fair turn at the model.
 //!
-//! One model runs one generation at a time. Instead of letting waiting requests race for a
+//! A model runs one generation at a time (or a few, when it has several slots). Instead of letting waiting requests race for a
 //! lock (the busiest client wins), they queue here: each key has its own line, and the model
 //! goes to the keys in turn, so a key that sends fifty requests cannot starve a key that sends
 //! one. A waiter gives up after a time limit, and a key (and the server as a whole) can have
@@ -42,7 +42,10 @@ impl Default for Limits {
 
 #[derive(Default)]
 struct State {
-    busy: bool,
+    /// Turns being held right now.
+    running: usize,
+    /// How many may be held at once.
+    slots: usize,
     next_ticket: u64,
     /// Waiting tickets of each key, oldest first.
     lines: BTreeMap<String, VecDeque<u64>>,
@@ -56,7 +59,7 @@ struct State {
 impl State {
     /// Picks who goes next: the first waiting key after `last` (wrapping), oldest ticket first.
     fn choose(&mut self) {
-        if self.busy || self.chosen.is_some() {
+        if self.running >= self.slots || self.chosen.is_some() {
             return;
         }
         let after = self.last.clone();
@@ -97,7 +100,7 @@ pub struct Turn<'a> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Ok(mut s) = self.gate.state.lock() {
-            s.busy = false;
+            s.running = s.running.saturating_sub(1);
             s.choose();
         }
         self.gate.changed.notify_all();
@@ -107,9 +110,17 @@ impl Drop for Turn<'_> {
 impl Gate {
     /// A gate with these limits.
     pub fn new(limits: Limits) -> Gate {
+        Gate::with_slots(limits, 1)
+    }
+
+    /// A gate that lets `slots` requests (at least one) hold a turn at once.
+    pub fn with_slots(limits: Limits, slots: usize) -> Gate {
         Gate {
             limits,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                slots: slots.max(1),
+                ..State::default()
+            }),
             changed: Condvar::new(),
         }
     }
@@ -142,7 +153,7 @@ impl Gate {
         loop {
             if s.chosen == Some(ticket) {
                 s.chosen = None;
-                s.busy = true;
+                s.running += 1;
                 s.waiting -= 1;
                 if let Some(q) = s.lines.get_mut(key) {
                     q.retain(|t| *t != ticket);
@@ -150,6 +161,10 @@ impl Gate {
                         s.lines.remove(key);
                     }
                 }
+                // Another slot may be free for the next in line.
+                s.choose();
+                drop(s);
+                self.changed.notify_all();
                 return Ok(Turn {
                     gate: self,
                     waited: start.elapsed(),
@@ -202,6 +217,24 @@ mod tests {
         assert!(t.waited < Duration::from_millis(50));
         drop(t);
         assert!(g.enter("a").is_ok());
+    }
+
+    #[test]
+    fn two_slots_let_two_in_and_the_third_waits() {
+        let g = Arc::new(Gate::with_slots(
+            Limits {
+                wait: Duration::from_millis(150),
+                per_key: 4,
+                total: 8,
+            },
+            2,
+        ));
+        let a = g.enter("a").unwrap();
+        let b = g.enter("b").unwrap();
+        assert_eq!(g.enter("c").err(), Some(Refused::Timeout));
+        drop(a);
+        let c = g.enter("c").unwrap();
+        drop((b, c));
     }
 
     #[test]
