@@ -51,6 +51,7 @@ pub enum ReadError {
 pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -162,6 +163,33 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+static CORS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Lets pages from `origin` (or from anywhere, for `*`) call this server from a browser: every
+/// response then names it, and `OPTIONS` preflight requests are answered. Keys still decide who
+/// may do what; this only lifts the browser's same-origin rule. Set once, before serving.
+///
+/// # Errors
+/// A message when `origin` is not `*` or something like `https://app.example.com`.
+pub fn set_cors(origin: &str) -> Result<(), String> {
+    let ok = origin == "*"
+        || ((origin.starts_with("http://") || origin.starts_with("https://"))
+            && !origin.ends_with('/')
+            && !origin.contains(|c: char| c.is_whitespace() || c.is_control()));
+    if !ok {
+        return Err(format!(
+            "{origin}: use * or an origin like https://app.example.com (no path)"
+        ));
+    }
+    CORS.set(origin.to_string())
+        .map_err(|_| "the origin was already set".to_string())
+}
+
+/// The origin allowed by [`set_cors`], if any.
+pub fn cors() -> Option<&'static str> {
+    CORS.get().map(String::as_str)
+}
+
 fn head(
     w: &mut impl Write,
     status: u16,
@@ -173,6 +201,9 @@ fn head(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         reason(status)
     )?;
+    if let Some(o) = cors() {
+        write!(w, "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")?;
+    }
     for (k, v) in extra {
         // Header values come from this program, never from a request; refuse line breaks anyway.
         if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {

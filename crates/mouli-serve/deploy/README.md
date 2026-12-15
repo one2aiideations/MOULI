@@ -128,6 +128,8 @@ What the chat endpoint understands beyond plain messages:
 
 `GET /` serves a single self-contained page: paste an API key, pick a model, chat with streaming answers, stop a long one, see the token counts. The key stays in that tab's session storage and is sent only to this server; model text is shown as text, never as HTML; a Content-Security-Policy allows only the page's own script and style (by hash) and connections back to the same server. It needs no key to load (it is only the page); every call it makes needs one. Start the server with `--no-ui` to serve nothing at `/`.
 
+**Calling it from a web page.** Browsers refuse calls to another origin unless the server allows it. `--cors-origin https://app.example.com` (or `*`) adds `Access-Control-Allow-Origin` to every answer and replies to the browser's `OPTIONS` check under `/v1/`. It does not replace the key: the page still has to send `Authorization: Bearer ...`, and anyone who can read the page's code can read that key, so give such pages their own key with a small allowance (`--daily-tokens`).
+
 ## Getting a model (`pull`)
 
 ```

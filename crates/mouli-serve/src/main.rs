@@ -271,6 +271,9 @@ fn serve(args: &[String]) -> Result<(), String> {
         server.allow_without_key();
         eprintln!("mouli-serve: --no-auth: no key is needed; everyone who can reach {bind} uses the model as 'local'");
     }
+    if let Some(origin) = flag(args, "--cors-origin") {
+        mouli_serve::http::set_cors(&origin)?;
+    }
     if let Some(log) = flag(args, "--log") {
         server
             .set_log(std::path::Path::new(&log))
@@ -434,6 +437,7 @@ serve options:
   --daily-tokens N       tokens per key per UTC day (0 = no limit)
   --no-ui                do not serve the chat page at /
   --log FILE             request log (never holds message text)
+  --cors-origin ORIGIN   let browser pages from ORIGIN (or * for any) call the API
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --no-auth              no key needed (this computer only; --allow-open-network overrides)
