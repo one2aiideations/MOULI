@@ -13,7 +13,7 @@ ln -s mouli-core ls && ./ls -l             # ... or link it under the tool's nam
 About seventy tools (tar packs and unpacks the ustar format, without compression):
 
 - text: cat echo head tail wc sort uniq tr cut tee seq tac rev nl printf od yes fold paste comm strings base64 cksum expr cal
-- files: tar ls pwd mkdir rmdir rm cp mv touch ln basename dirname chmod realpath readlink stat mktemp du cmp diff sha256sum
+- files: tar gzip gunzip zcat ls pwd mkdir rmdir rm cp mv touch ln basename dirname chmod realpath readlink stat mktemp du cmp diff sha256sum
 - search and edit: grep sed find xargs
 - system: date ps free uptime hostname uname id whoami nproc env which sleep pidof pgrep timeout
 - shell helpers: test `[` true false
