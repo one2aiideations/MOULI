@@ -1,0 +1,39 @@
+# Changelog
+
+MOULI has no tagged release yet; this lists what is on `main`, newest first, grouped by area.
+Numbers in brackets are pull requests.
+
+## Unreleased
+
+### Server (`mouli-serve`)
+- OpenAI-style API: chat completions with streaming, stop sequences, function calling, JSON mode,
+  content parts, usage in streams, `GET /v1/models/{id}` (#102, #104), plain `POST /v1/completions` (#111).
+- Governed access: hashed API keys that expire and can be revoked without a restart, a daily token
+  allowance with `GET /v1/usage`, a request log, an agent loop guard (#96); `--no-auth` for a
+  loopback-only trial run (#107).
+- Memory planning before a model loads, `--stream` for models bigger than RAM (#76), `fit` command
+  and `GET /v1/fit` (#97), a fair queue with 503 when busy and `/metrics` (#82).
+- `pull` downloads a model, resuming and checking it (#103); `web.fetch` tool, off by default (#85).
+- A built-in chat page at `/` (#105), `--help` and `--version` (#118), `healthcheck` and a Docker
+  `HEALTHCHECK` (#117), a polite stop on SIGTERM/SIGINT (#113).
+- A 1.2 MB static Docker image with a compose file (#90); examples for curl, Python and Node (#106).
+
+### Engine (`mouli-llm`, `mouli-gpu`)
+- Own GGUF engine with AVX2 integer kernels; Q2_K to Q6_K, IQ4_NL, IQ4_XS and MXFP4 weights
+  (#78, #84); faster decode (#77, #99) and prefill (#93).
+- A backend trait for weight-matrix products and a wgpu backend for Vulkan, Metal and DX12 (#80, #81).
+- A memory planner that places a model across GPU, RAM and disk (#75).
+- Guessing ahead from the text itself for greedy answers (#120).
+
+### Userland (`mouli-coreutils`, `mouli-init`)
+- About seventy everyday commands in one small safe-Rust program, and a service supervisor (#98,
+  #110, #114, #119, #121).
+
+### OS image
+- The image ships `mouli-serve` and `mouli-core` (#101); `mouli.engine=mouli` on the kernel command
+  line starts MOULI's own server instead of llama.cpp (#109).
+
+### Project
+- Licence AGPL-3.0-or-later with commercial licences (#88); security policy, architecture
+  one-pager, issue and pull request templates (#95, #112); ARM test job (#108);
+  benchmark harness and first measured numbers (#92, #100).
