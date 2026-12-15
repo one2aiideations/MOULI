@@ -12,3 +12,7 @@ workspace = true
 [[bin]]
 name = "mouli-core"
 path = "src/main.rs"
+
+[dependencies]
+# Safe wrappers over the system calls kill, statvfs, mount and sync (this crate forbids unsafe).
+nix = { version = "0.29", default-features = false, features = ["signal", "fs", "mount"] }
