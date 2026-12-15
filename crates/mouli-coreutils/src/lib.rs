@@ -5,6 +5,7 @@
 //! The commands read whole files into memory, which is fine for the sizes a small system sees.
 #![forbid(unsafe_code)]
 
+mod extra;
 mod files;
 mod grep;
 mod misc;
@@ -37,6 +38,7 @@ fn table() -> Vec<(&'static str, Applet)> {
     t.extend(files::TABLE);
     t.extend(misc::TABLE);
     t.extend(more::TABLE);
+    t.extend(extra::TABLE);
     t.extend(sys::TABLE);
     t.push(("grep", grep::grep));
     t
