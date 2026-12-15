@@ -224,6 +224,27 @@ fn m_atom(a: &Atom, t: &[char], p: usize, k: Cont, b: &Cell<u32>) -> bool {
     }
 }
 
+/// A folder's files, in name order, folders entered but links not followed; a plain file is itself.
+fn walk(path: &str) -> Vec<String> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return vec![path.to_string()];
+    };
+    if !meta.is_dir() {
+        return vec![path.to_string()];
+    }
+    let mut kids: Vec<String> = std::fs::read_dir(path)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    kids.sort();
+    kids.iter()
+        .flat_map(|k| walk(&format!("{}/{k}", path.trim_end_matches('/'))))
+        .collect()
+}
+
 pub(crate) fn grep(args: &[String], io: &mut Io) -> i32 {
     let o = match Opts::parse(args, "e") {
         Ok(o) => o,
@@ -236,13 +257,36 @@ pub(crate) fn grep(args: &[String], io: &mut Io) -> i32 {
     let pattern = match o.value('e') {
         Some(p) => p.to_string(),
         None if ops.is_empty() => {
-            let _ = writeln!(io.err, "grep: usage: grep [-ivnclFE] PATTERN [FILE...]");
+            let _ = writeln!(
+                io.err,
+                "grep: usage: grep [-ivnclqFExwrhH] PATTERN [FILE...]"
+            );
             return 2;
         }
         None => ops.remove(0),
     };
     let fold = o.has('i');
-    let fixed = o.has('F');
+    // -F with -w or -x is an ordinary pattern whose special characters are escaped.
+    let fixed = o.has('F') && !(o.has('w') || o.has('x'));
+    let pattern = if o.has('F') && !fixed {
+        let mut e = String::new();
+        for c in pattern.chars() {
+            if "\\.[]()*+?{}|^$".contains(c) {
+                e.push('\\');
+            }
+            e.push(c);
+        }
+        e
+    } else {
+        pattern
+    };
+    let pattern = if o.has('x') {
+        format!("^({pattern})$")
+    } else if o.has('w') {
+        format!("(^|[^A-Za-z0-9_])({pattern})($|[^A-Za-z0-9_])")
+    } else {
+        pattern
+    };
     let pat: Vec<char> = if fold {
         pattern.to_lowercase().chars().collect()
     } else {
@@ -263,7 +307,15 @@ pub(crate) fn grep(args: &[String], io: &mut Io) -> i32 {
             }
         }
     };
-    let many = ops.len() > 1;
+    let recursive = o.has('r') || o.has('R');
+    if recursive {
+        if ops.is_empty() {
+            ops.push(".".into());
+        }
+        ops = ops.iter().flat_map(|p| walk(p)).collect();
+    }
+    let many = (ops.len() > 1 || recursive) && !o.has('h') || o.has('H');
+    let quiet = o.has('q');
     let (invert, number, count_only, names_only) = (o.has('v'), o.has('n'), o.has('c'), o.has('l'));
     let mut any = false;
     let ok = inputs("grep", &ops, io, |name, b, io| {
@@ -284,7 +336,7 @@ pub(crate) fn grep(args: &[String], io: &mut Io) -> i32 {
             }
             hits += 1;
             any = true;
-            if count_only || names_only {
+            if count_only || names_only || quiet {
                 continue;
             }
             if many {
@@ -304,8 +356,10 @@ pub(crate) fn grep(args: &[String], io: &mut Io) -> i32 {
             let _ = writeln!(io.out, "{name}");
         }
     });
-    // 0 = something matched, 1 = nothing matched, 2 = an error.
-    if !ok {
+    // 0 = something matched, 1 = nothing matched, 2 = an error (-q: a match wins over errors).
+    if quiet && any {
+        0
+    } else if !ok {
         2
     } else {
         code(any)
@@ -320,6 +374,119 @@ mod tests {
         super::Regex::new(p)
             .unwrap()
             .is_match(&t.chars().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn whole_words_whole_lines_quiet_and_recursive() {
+        assert_eq!(
+            sh(
+                "grep -w cat",
+                "cat
+cats
+the cat sat
+bobcat
+"
+            )
+            .1,
+            "cat
+the cat sat
+"
+        );
+        assert_eq!(
+            sh(
+                "grep -x cat",
+                "cat
+cats
+the cat
+"
+            )
+            .1,
+            "cat
+"
+        );
+        assert_eq!(
+            sh(
+                "grep -Fx a.b",
+                "a.b
+axb
+"
+            )
+            .1,
+            "a.b
+"
+        );
+        assert_eq!(
+            sh(
+                "grep -Fw a.b",
+                "a.b c
+axb
+"
+            )
+            .1,
+            "a.b c
+"
+        );
+        assert_eq!(
+            sh(
+                "grep -q cat",
+                "cat
+"
+            )
+            .1,
+            ""
+        );
+        assert_eq!(
+            sh(
+                "grep -q cat",
+                "cat
+"
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            sh(
+                "grep -q dog",
+                "cat
+"
+            )
+            .0,
+            1
+        );
+        let d = crate::testkit::tmp("grepr");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(
+            d.join("a.txt"),
+            "needle here
+nothing
+",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("sub/b.txt"),
+            "another needle
+",
+        )
+        .unwrap();
+        let top = d.display().to_string();
+        let out = sh(&format!("grep -rn needle {top}"), "").1;
+        assert_eq!(
+            out,
+            format!("{top}/a.txt:1:needle here\n{top}/sub/b.txt:1:another needle\n")
+        );
+        assert_eq!(
+            sh(&format!("grep -rh needle {top}"), "").1,
+            "needle here\nanother needle\n"
+        );
+        assert_eq!(
+            sh(&format!("grep -rl needle {top}"), "").1,
+            format!("{top}/a.txt\n{top}/sub/b.txt\n")
+        );
+        assert_eq!(
+            sh(&format!("grep -H needle {top}/a.txt"), "").1,
+            format!("{top}/a.txt:needle here\n")
+        );
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
