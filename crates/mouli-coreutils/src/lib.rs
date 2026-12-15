@@ -9,6 +9,7 @@ mod archive;
 mod extra;
 mod files;
 mod grep;
+mod gzip;
 mod misc;
 mod more;
 mod sys;
@@ -41,6 +42,7 @@ fn table() -> Vec<(&'static str, Applet)> {
     t.extend(more::TABLE);
     t.extend(extra::TABLE);
     t.extend(archive::TABLE);
+    t.extend(gzip::TABLE);
     t.extend(sys::TABLE);
     t.push(("grep", grep::grep));
     t
