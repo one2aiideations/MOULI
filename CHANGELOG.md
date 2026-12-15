@@ -16,6 +16,8 @@ Numbers in brackets are pull requests.
 - `pull` downloads a model, resuming and checking it (#103); `web.fetch` tool, off by default (#85).
 - A built-in chat page at `/` (#105), `--help` and `--version` (#118), `healthcheck` and a Docker
   `HEALTHCHECK` (#117), a polite stop on SIGTERM/SIGINT (#113).
+- `--upstream` and `--fallback`: other OpenAI-style servers as models, with a circuit breaker (#129);
+  `--cors-origin` for web pages (#125).
 - A 1.2 MB static Docker image with a compose file (#90); examples for curl, Python and Node (#106).
 
 ### Engine (`mouli-llm`, `mouli-gpu`)
@@ -23,11 +25,14 @@ Numbers in brackets are pull requests.
   (#78, #84); faster decode (#77, #99) and prefill (#93).
 - A backend trait for weight-matrix products and a wgpu backend for Vulkan, Metal and DX12 (#80, #81).
 - A memory planner that places a model across GPU, RAM and disk (#75).
-- Guessing ahead from the text itself for greedy answers (#120).
+- Guessing ahead from the text itself for greedy answers (#120); a worker-thread pool, row blocks
+  and a branch-free half-to-float (#124): decode 8.6 -> 9.9 tokens/s and a 476-token prompt
+  16 s -> 13.7 s on the benchmark laptop.
+- `POST /v1/embeddings` (#124).
 
 ### Userland (`mouli-coreutils`, `mouli-init`)
-- About seventy everyday commands in one small safe-Rust program, and a service supervisor (#98,
-  #110, #114, #119, #121).
+- About eighty everyday commands (tar, gzip, kill, df, mount among them) in one small safe-Rust program, and a service supervisor (#98,
+  #110, #114, #119, #121, #126-#128, #130).
 
 ### OS image
 - The image ships `mouli-serve` and `mouli-core` (#101); `mouli.engine=mouli` on the kernel command

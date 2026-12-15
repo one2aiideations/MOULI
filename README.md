@@ -29,8 +29,8 @@ by a second person, a signed audit chain).
 ## Honest status
 
 Early development; nothing here is production-ready. The engine is **slower than llama.cpp**: on the same laptop
-(i5-8350U, 8 threads, Llama-3.2-1B Q4_K_M, `bench/run.py`) generation runs at about 8.6 tokens/s against 14.3, and a
-476-token prompt takes about 16 s against 8.5 s. The GPU path is correct but not yet fast (about 2.5 s per token on an
+(i5-8350U, 8 threads, Llama-3.2-1B Q4_K_M, `bench/run.py`) generation runs at about 9.9 tokens/s against 14.3, and a
+476-token prompt takes about 13.7 s against 8.5 s. The GPU path is correct but not yet fast (about 2.5 s per token on an
 integrated GPU). Closing both is the main work. The desktop, the applications and the screens below are tested in
 software only and are not yet part of the boot image, which still runs `moulid`'s own console with llama.cpp
 (`os/README.md`).
