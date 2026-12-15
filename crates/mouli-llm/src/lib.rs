@@ -16830,6 +16830,185 @@ mod session {
             Ok(())
         }
 
+        /// The logits after the last token the session processed (zeros before the first).
+        #[must_use]
+        pub fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+
+        /// Advances several sessions of the same model by one token each, in one pass: every
+        /// weight is read once for all of them instead of once per session, which is what makes
+        /// decoding several conversations at once cost little more than decoding one (decoding is
+        /// limited by reading the weights from memory). Afterwards each session holds the logits
+        /// for its own token ([`Session::logits`]) and its position is one further.
+        ///
+        /// On an error no session is advanced, but some of their caches may have been written
+        /// past their position (harmless: the next token overwrites them).
+        ///
+        /// # Errors
+        /// [`LlmError::BadConfig`] when the sessions are for different models, or for Gemma 4,
+        /// [`LlmError::ContextFull`] when one is full, [`LlmError::NonFinite`] for bad numbers.
+        pub fn forward_batch(
+            sessions: &mut [&mut Session<'m>],
+            tokens: &[u32],
+        ) -> Result<(), LlmError> {
+            let n = sessions.len();
+            if n == 0 || n != tokens.len() {
+                return Err(LlmError::BadConfig("one token for each session"));
+            }
+            let m = sessions[0].model;
+            let c = m.config();
+            if c.gemma4.is_some() {
+                return Err(LlmError::BadConfig("batched decoding is not for Gemma 4"));
+            }
+            if sessions.iter().any(|s| !std::ptr::eq(s.model, m)) {
+                return Err(LlmError::BadConfig("the sessions are for different models"));
+            }
+            if sessions.iter().any(|s| s.pos >= s.limit) {
+                return Err(LlmError::ContextFull);
+            }
+            let (e, qd, kd, ff, hd) = (
+                c.n_embd,
+                c.n_head * c.head_dim,
+                c.kv_dim(),
+                c.n_ff,
+                c.head_dim,
+            );
+            let group = c.n_head / c.n_head_kv;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut x = vec![0.0f32; n * e];
+            for (i, tok) in tokens.iter().enumerate() {
+                m.embed(*tok, &mut x[i * e..(i + 1) * e])?;
+            }
+            let mut xn = vec![0.0f32; n * e];
+            let mut q = vec![0.0f32; n * qd];
+            let mut kb = vec![0.0f32; n * kd];
+            let mut vb = vec![0.0f32; n * kd];
+            let mut attn = vec![0.0f32; n * qd];
+            let mut gate = vec![0.0f32; n * ff];
+            let mut up = vec![0.0f32; n * ff];
+            let mut hidden = vec![0.0f32; n * ff];
+            for (l, layer) in m.layers.iter().enumerate() {
+                for i in 0..n {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &layer.attn_norm,
+                        c.rms_eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                m.matmat(&layer.wq, &xn, n, &mut q)?;
+                m.matmat(&layer.wk, &xn, n, &mut kb)?;
+                m.matmat(&layer.wv, &xn, n, &mut vb)?;
+                for (buf, bias, width) in [
+                    (&mut q, &layer.bq, qd),
+                    (&mut kb, &layer.bk, kd),
+                    (&mut vb, &layer.bv, kd),
+                ] {
+                    if let Some(b) = bias {
+                        for row in buf.chunks_mut(width) {
+                            for (v, b) in row.iter_mut().zip(b) {
+                                *v += b;
+                            }
+                        }
+                    }
+                }
+                if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
+                    head_norm(&mut q, hd, qn, c.rms_eps)?;
+                    head_norm(&mut kb, hd, kn, c.rms_eps)?;
+                }
+                for (i, sess) in sessions.iter_mut().enumerate() {
+                    let pos = sess.pos;
+                    rope(
+                        &mut q[i * qd..(i + 1) * qd],
+                        c.n_head,
+                        hd,
+                        c.rope_dim,
+                        pos,
+                        c.rope_base,
+                        c.rope_style,
+                    );
+                    rope(
+                        &mut kb[i * kd..(i + 1) * kd],
+                        c.n_head_kv,
+                        hd,
+                        c.rope_dim,
+                        pos,
+                        c.rope_base,
+                        c.rope_style,
+                    );
+                    for h in 0..c.n_head_kv {
+                        let at = sess.cache_base(l, h) + pos * hd;
+                        store_f16(
+                            &mut sess.k[at..at + hd],
+                            &kb[i * kd + h * hd..i * kd + (h + 1) * hd],
+                        );
+                        store_f16(
+                            &mut sess.v[at..at + hd],
+                            &vb[i * kd + h * hd..i * kd + (h + 1) * hd],
+                        );
+                    }
+                    for h in 0..c.n_head {
+                        let base = sess.cache_base(l, h / group);
+                        let len = (pos + 1) * hd;
+                        map_op(ops::attention_f16(
+                            &q[i * qd + h * hd..i * qd + (h + 1) * hd],
+                            &sess.k[base..base + len],
+                            &sess.v[base..base + len],
+                            pos + 1,
+                            scale,
+                            &mut sess.scores,
+                            &mut attn[i * qd + h * hd..i * qd + (h + 1) * hd],
+                        ))?;
+                    }
+                }
+                m.matmat(&layer.wo, &attn, n, &mut xn)?;
+                for (xv, o) in x.iter_mut().zip(&xn) {
+                    *xv += o;
+                }
+                for i in 0..n {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &layer.ffn_norm,
+                        c.rms_eps,
+                        &mut xn[i * e..(i + 1) * e],
+                    ))?;
+                }
+                m.matmat(&layer.w_gate, &xn, n, &mut gate)?;
+                m.matmat(&layer.w_up, &xn, n, &mut up)?;
+                for i in 0..n {
+                    map_op(ops::swiglu(
+                        &gate[i * ff..(i + 1) * ff],
+                        &up[i * ff..(i + 1) * ff],
+                        &mut hidden[i * ff..(i + 1) * ff],
+                    ))?;
+                }
+                m.matmat(&layer.w_down, &hidden, n, &mut xn)?;
+                for (xv, o) in x.iter_mut().zip(&xn) {
+                    *xv += o;
+                }
+            }
+            for i in 0..n {
+                map_op(ops::rmsnorm(
+                    &x[i * e..(i + 1) * e],
+                    &m.output_norm,
+                    c.rms_eps,
+                    &mut xn[i * e..(i + 1) * e],
+                ))?;
+            }
+            let vocab = c.n_vocab;
+            let mut all = vec![0.0f32; n * vocab];
+            m.matmat(&m.output, &xn, n, &mut all)?;
+            if all.iter().any(|v| !v.is_finite()) {
+                return Err(LlmError::NonFinite);
+            }
+            for (sess, row) in sessions.iter_mut().zip(all.chunks(vocab)) {
+                sess.logits.copy_from_slice(row);
+                sess.pos += 1;
+            }
+            Ok(())
+        }
+
         /// Runs `tokens` through the network together and returns, for each one, the token a
         /// greedy sampler would pick next. The tokens join the session like `prefill`'s.
         /// This is how a guess of several tokens is checked in one pass; use

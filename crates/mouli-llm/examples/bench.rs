@@ -31,6 +31,44 @@ fn main() {
         model.config().n_layer
     );
     let vocab = model.config().n_vocab as u32;
+    // MOULI_BATCH=n decodes n sessions together (one pass over the weights for all of them) and
+    // prints the total tokens per second; each session sees the same prompt.
+    if let Some(n) = std::env::var("MOULI_BATCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 1)
+    {
+        let prompt: Vec<u32> = (0..np as u32)
+            .map(|i| 1 + (i * 7919) % (vocab - 1))
+            .collect();
+        let mut sessions: Vec<Session> = (0..n)
+            .map(|_| Session::new(&model, np + ng + 1).expect("session"))
+            .collect();
+        let mut next = Vec::new();
+        for s in &mut sessions {
+            let l = s.prefill(&prompt).expect("prefill").to_vec();
+            next.push(Sampler::greedy().sample(&l));
+        }
+        let first = next[0];
+        let t = Instant::now();
+        let mut out = vec![first];
+        for _ in 0..ng {
+            let mut refs: Vec<&mut Session> = sessions.iter_mut().collect();
+            Session::forward_batch(&mut refs, &next).expect("batch");
+            for (i, s) in sessions.iter().enumerate() {
+                next[i] = Sampler::greedy().sample(s.logits());
+            }
+            out.push(next[0]);
+        }
+        let secs = t.elapsed().as_secs_f64();
+        println!(
+            "batch {n}: {:.2} t/s in all, {:.2} t/s each",
+            (n * ng) as f64 / secs,
+            ng as f64 / secs
+        );
+        println!("fingerprint: {:?}", &out[..out.len().min(12)]);
+        return;
+    }
     let prompt: Vec<u32> = (0..np as u32)
         .map(|i| 1 + (i * 7919) % (vocab - 1))
         .collect();
