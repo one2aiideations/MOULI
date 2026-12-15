@@ -306,6 +306,10 @@ impl<B: Backend> Backend for Router<B> {
             _ => result,
         }
     }
+
+    fn embed(&mut self, model: &str, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize), String> {
+        self.local.embed(model, inputs)
+    }
 }
 
 #[cfg(test)]
@@ -376,6 +380,9 @@ mod tests {
                 completion_tokens: 1,
             })
         }
+        fn embed(&mut self, _: &str, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize), String> {
+            Ok((inputs.iter().map(|_| vec![1.0]).collect(), 1))
+        }
     }
 
     fn router(url: &str, fallback: Option<&str>) -> Router<Local> {
@@ -429,6 +436,8 @@ mod tests {
             ("length", 7, 2)
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Embeddings are answered by the local backend.
+        assert_eq!(r.embed("mine", &["x".to_string()]).unwrap().1, 1);
         // The local model is untouched.
         let mut got = String::new();
         r.chat(&req(), "mine", &mut |p| {
