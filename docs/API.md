@@ -1,0 +1,66 @@
+# mouli-serve HTTP API
+
+Everything is JSON over HTTP/1.1. Send `Authorization: Bearer KEY` (not needed with `--no-auth`). Errors
+look like `{"error":{"message":"...","type":"..."}}` with the usual status codes: 400 invalid request,
+401 no or wrong key, 403 not allowed, 404 unknown model or endpoint, 405 wrong method, 429 too many
+requests or the daily allowance used (`Retry-After` says when), 503 the model is busy (`Retry-After`),
+500 the model failed (details are in the server log, never in the answer). The examples below were
+run against Llama-3.2-1B; see `examples/` for scripts.
+
+## Models
+
+| Call | What it does |
+|---|---|
+| `GET /v1/models` | The model names (local files and `--upstream` names). |
+| `GET /v1/models/{id}` | One model, or 404. |
+
+## Generating
+
+| Call | What it does |
+|---|---|
+| `POST /v1/chat/completions` | Chat. `model`, `messages` (roles `system`, `user`, `assistant`, `tool`; content a string or a list of `{"type":"text"}` parts), `max_tokens`, `temperature`, `top_p`, `seed`, `stop` (string or list), `stream` (+ `stream_options.include_usage`), `tools` / `tool_choice` (function calling), `response_format: {"type":"json_object"}`. |
+| `POST /v1/completions` | Plain text continuation: `prompt` (a string), the same sampling fields, `stream`. |
+| `POST /v1/embeddings` | `input` (a string or up to 64 strings) gives one vector of length 1 each: the mean of the model's final hidden states. |
+
+```sh
+curl -s localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"temperature":0}'
+# {"id":"chatcmpl-1","object":"chat.completion","model":"...","choices":[{"index":0,"message":{"role":"assistant","content":"Hello, it's nice to meet you."},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":10,"total_tokens":26}}
+```
+
+Streaming sends `data: {...}` lines (`chat.completion.chunk`, or `text_completion` for `/v1/completions`)
+and ends with `data: [DONE]`. With temperature 0 the server guesses ahead from text that already
+appeared and checks the guesses in one pass; the answer is the same, repeated text comes out faster
+(`MOULI_NO_SPECULATE=1` turns it off).
+
+## Looking at the server
+
+| Call | What it does |
+|---|---|
+| `GET /health` | `{"status":"ok"}`; no key needed. `mouli-serve healthcheck ADDR` calls it. |
+| `GET /v1/usage` | The calling key's tokens used today and its allowance. |
+| `GET /v1/fit` | Which models fit this machine's memory, and the expected speed. |
+| `GET /metrics` | Prometheus text: requests, tokens, queue wait, refusals. |
+| `GET /` | The chat page (off with `--no-ui`). |
+
+## The governed agent (`--agent`)
+
+A key made with `--tenant`, `--user` and `--role` acts as that person. Every action goes through one
+gateway: roles decide what is allowed, consequential actions wait for a second person, and everything
+lands in a hash-chained audit log (`--state DIR`).
+
+| Call | What it does |
+|---|---|
+| `POST /v1/agent/sessions` | Opens a session: `{"events":[{"event":"session","session":"ses-000001"}]}`. |
+| `POST /v1/agent/sessions/{id}/messages` | `{"text":"..."}`: chat, or `/capability key=value ...` to call a tool (`files.write`, `files.read`, `files.list`, `files.delete`, `web.fetch`). Replies are `output`, `approval` (waiting for someone else) or `error` events. |
+| `GET /v1/agent/sessions/{id}/history` | The conversation so far. |
+| `POST /v1/agent/approvals/{id}/decision` | `{"approve":true}` by a person with the approver role who is not the requester. |
+| `POST /v1/agent/jobs`, `GET /v1/agent/jobs`, `DELETE /v1/agent/jobs/{id}` | Scheduled jobs that run as the person. |
+
+`examples/governed.sh` runs the whole story, including a tampered audit log that stops the server
+from starting.
+
+## Limits worth knowing
+
+`--per-minute` requests per key, `--daily-tokens` per key, a fair queue for the model (one answer at a
+time), `max_tokens` capped by the server, prompts limited in size. Browser pages need
+`--cors-origin`. Chats for `--upstream` models leave this computer; the server says so at start.
