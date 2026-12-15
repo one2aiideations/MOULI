@@ -336,10 +336,7 @@ fn fit_memory(
     budget: &Budget,
     wanted: usize,
 ) -> Result<Fit, String> {
-    let request = Request {
-        context: Some(wanted.max(1)),
-        ..Request::default()
-    };
+    let request = Request::for_session(g, wanted.max(1));
     let p = plan(g, budget, &request).map_err(|e| format!("{name}: {e}"))?;
     if p.context < wanted {
         eprintln!(
