@@ -78,7 +78,23 @@ pub trait Backend: Send {
         model: &str,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Finish, String>;
+
+    /// One vector of length 1 for each text, and the number of tokens read. The default says
+    /// the backend cannot.
+    ///
+    /// # Errors
+    /// A description of the failure (logged, not sent to the client).
+    fn embed(
+        &mut self,
+        _model: &str,
+        _inputs: &[String],
+    ) -> Result<(Vec<Vec<f32>>, usize), String> {
+        Err("this backend cannot make embeddings".into())
+    }
 }
+
+/// Most texts one embeddings request may carry.
+const MAX_EMBED_INPUTS: usize = 64;
 
 /// Limits the server enforces.
 #[derive(Debug, Clone)]
@@ -641,6 +657,7 @@ impl<B: Backend> Server<B> {
                 "/v1/models"
                     | "/v1/chat/completions"
                     | "/v1/completions"
+                    | "/v1/embeddings"
                     | "/metrics"
                     | "/v1/usage"
                     | "/v1/fit"
@@ -771,6 +788,7 @@ impl<B: Backend> Server<B> {
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             ("POST", "/v1/chat/completions") => self.chat(w, req, now, key, false),
             ("POST", "/v1/completions") => self.chat(w, req, now, key, true),
+            ("POST", "/v1/embeddings") => self.embeddings(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             _ => reply(w, 405, "invalid_request", "use POST", &[("Allow", "POST")]),
         }
@@ -797,6 +815,153 @@ impl<B: Backend> Server<B> {
                     .add(key, now, (f.prompt_tokens + f.completion_tokens) as u64);
             }
             Err(_) => Metrics::add(&self.metrics.chats_failed, 1),
+        }
+    }
+
+    /// `POST /v1/embeddings`: `input` is a text or a list of texts; each gets a vector.
+    fn embeddings<S: Write>(
+        &self,
+        w: &mut S,
+        req: &http::Request,
+        now: u64,
+        key: &str,
+    ) -> std::io::Result<()> {
+        let json_type = "application/json";
+        let bad = |w: &mut S, m: &str| {
+            http::write_response(w, 400, json_type, &err_body("invalid_request", m), &[])
+        };
+        let Ok(text) = std::str::from_utf8(&req.body) else {
+            return bad(w, "the body must be UTF-8 JSON");
+        };
+        let Ok(v) = json::parse(text) else {
+            return bad(w, "invalid JSON");
+        };
+        let inputs: Vec<String> = match v.get("input") {
+            Some(Value::Str(t)) => vec![t.clone()],
+            Some(Value::Arr(a)) if !a.is_empty() && a.len() <= MAX_EMBED_INPUTS => {
+                let mut out = Vec::new();
+                for x in a {
+                    match x {
+                        Value::Str(t) => out.push(t.clone()),
+                        _ => return bad(w, "input must be a string or a list of strings"),
+                    }
+                }
+                out
+            }
+            _ => return bad(w, "input must be a string or a short list of strings"),
+        };
+        if inputs
+            .iter()
+            .any(|t| t.is_empty() || t.len() > self.cfg.max_chars)
+        {
+            return bad(w, "an input is empty or too long");
+        }
+        let wanted = v.str("model").map(String::from);
+        if let Err(wait) = self.usage.check(key, now) {
+            Metrics::add(&self.metrics.quota_refused, 1);
+            return http::write_response(
+                w,
+                429,
+                json_type,
+                &err_body(
+                    "quota_exceeded",
+                    "this key has used its daily token allowance",
+                ),
+                &[("Retry-After", &wait.to_string())],
+            );
+        }
+        let turn = match self.gate.enter(key) {
+            Ok(t) => t,
+            Err(_) => {
+                Metrics::add(&self.metrics.busy, 1);
+                return http::write_response(
+                    w,
+                    503,
+                    json_type,
+                    &err_body("server_busy", "the model is busy; try again shortly"),
+                    &[("Retry-After", "5")],
+                );
+            }
+        };
+        Metrics::add(&self.metrics.queue_wait_ms, turn.waited.as_millis() as u64);
+        let Ok(mut backend) = self.backend.lock() else {
+            return http::write_response(
+                w,
+                500,
+                json_type,
+                &err_body("server_error", "the model is unavailable"),
+                &[],
+            );
+        };
+        let names = backend.models();
+        let model = match wanted {
+            Some(m) if names.contains(&m) => m,
+            Some(m) => {
+                let msg = format!("the model '{m}' does not exist");
+                return http::write_response(
+                    w,
+                    404,
+                    json_type,
+                    &err_body("model_not_found", &msg),
+                    &[],
+                );
+            }
+            None => match names.first() {
+                Some(m) => m.clone(),
+                None => {
+                    return http::write_response(
+                        w,
+                        503,
+                        json_type,
+                        &err_body("server_error", "no model is loaded"),
+                        &[],
+                    )
+                }
+            },
+        };
+        match backend.embed(&model, &inputs) {
+            Ok((vectors, tokens)) => {
+                self.usage.add(key, now, tokens as u64);
+                Metrics::add(&self.metrics.prompt_tokens, tokens as u64);
+                let data: Vec<Value> = vectors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        json::obj(vec![
+                            ("object", json::s("embedding")),
+                            ("index", Value::Num(i as f64)),
+                            (
+                                "embedding",
+                                Value::Arr(e.iter().map(|x| Value::Num(f64::from(*x))).collect()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                let body = json::obj(vec![
+                    ("object", json::s("list")),
+                    ("data", Value::Arr(data)),
+                    ("model", json::s(&model)),
+                    (
+                        "usage",
+                        json::obj(vec![
+                            ("prompt_tokens", Value::Num(tokens as f64)),
+                            ("total_tokens", Value::Num(tokens as f64)),
+                        ]),
+                    ),
+                ])
+                .to_json();
+                http::write_response(w, 200, json_type, body.as_bytes(), &[])
+            }
+            Err(e) => {
+                eprintln!("mouli-serve: embedding failed: {e}");
+                http::write_response(
+                    w,
+                    500,
+                    json_type,
+                    &err_body("server_error", "the model failed"),
+                    &[],
+                )
+            }
         }
     }
 
@@ -1139,6 +1304,13 @@ mod tests {
     impl Backend for Echo {
         fn models(&self) -> Vec<String> {
             vec!["tiny".into(), "other".into()]
+        }
+        fn embed(&mut self, _: &str, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize), String> {
+            if inputs.iter().any(|t| t == "FAIL") {
+                return Err("boom".into());
+            }
+            let v = inputs.iter().map(|t| vec![t.len() as f32, 0.5]).collect();
+            Ok((v, inputs.len() * 2))
         }
         fn chat(
             &mut self,
@@ -2172,6 +2344,46 @@ mod tests {
         assert!(t.contains("Access-Control-Allow-Origin: https://app.example.com"));
         let (st, t) = call(&s, "OPTIONS", "/metrics", None, "", 0);
         assert_ne!(st, 204, "{t}");
+    }
+
+    #[test]
+    fn embeddings_take_one_text_or_a_list_and_count_tokens() {
+        let s = server(100);
+        let url = "/v1/embeddings";
+        let (st, t) = call(&s, "POST", url, Some("sk-a"), r#"{"input":"abc"}"#, 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains(r#""object":"list""#) && t.contains(r#""index":0"#));
+        assert!(t.contains(r#""embedding":[3,0.5]"#), "{t}");
+        assert!(t.contains(r#""model":"tiny""#) && t.contains(r#""total_tokens":2"#));
+        let body = r#"{"model":"other","input":["a","bcd"]}"#;
+        let (st, t) = call(&s, "POST", url, Some("sk-a"), body, 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains(r#""index":1"#) && t.contains(r#""embedding":[3,0.5]"#));
+        assert!(t.contains(r#""total_tokens":4"#));
+        for bad in [
+            "{}",
+            r#"{"input":""}"#,
+            r#"{"input":[]}"#,
+            r#"{"input":[1]}"#,
+            r#"{"input":{"a":1}}"#,
+            "not json",
+        ] {
+            assert_eq!(call(&s, "POST", url, Some("sk-a"), bad, 0).0, 400, "{bad}");
+        }
+        let (st, _) = call(
+            &s,
+            "POST",
+            url,
+            Some("sk-a"),
+            r#"{"model":"nope","input":"a"}"#,
+            0,
+        );
+        assert_eq!(st, 404);
+        assert_eq!(call(&s, "POST", url, None, r#"{"input":"a"}"#, 0).0, 401);
+        assert_eq!(call(&s, "GET", url, Some("sk-a"), "", 0).0, 405);
+        let (st, t) = call(&s, "POST", url, Some("sk-a"), r#"{"input":"FAIL"}"#, 0);
+        assert_eq!(st, 500);
+        assert!(!t.contains("boom"));
     }
 
     #[test]

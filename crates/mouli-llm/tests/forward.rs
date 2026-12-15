@@ -1120,3 +1120,19 @@ fn lookup_draft_finds_repeats() {
         vec![8, 1, 2, 3]
     );
 }
+
+#[test]
+fn embedding_is_a_unit_vector_that_depends_on_the_text() {
+    let s = Spec::llama();
+    let w = weights(&s, 10);
+    let model = Model::from_bytes(gguf(&s, &w)).unwrap();
+    let embed = |toks: &[u32]| Session::new(&model, 16).unwrap().embedding(toks).unwrap();
+    let a = embed(&[2, 5, 11, 0]);
+    assert_eq!(a.len(), s.n_embd);
+    let len: f32 = a.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((len - 1.0).abs() < 1e-4, "length {len}");
+    assert_eq!(a, embed(&[2, 5, 11, 0]));
+    assert_ne!(a, embed(&[7, 3, 1, 9]));
+    let mut one = Session::new(&model, 16).unwrap();
+    assert!(one.embedding(&[3]).is_err());
+}

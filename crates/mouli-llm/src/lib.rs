@@ -3716,6 +3716,7 @@ pub mod quant {
 
     use crate::gguf::types::GgmlType;
     use std::fmt;
+    use std::sync::Mutex;
 
     pub use float::{bf16_to_f32, f16_to_f32};
 
@@ -3887,27 +3888,24 @@ pub mod quant {
         if threads <= 1 {
             return matvec_rows(ty, bytes, row_bytes, cols, x, acts, out);
         }
-        // Each thread takes a run of whole rows; the result does not depend on how rows are split.
-        let per = rows.div_ceil(threads);
-        let mut result: Result<(), QuantError> = Ok(());
-        std::thread::scope(|s| {
-            let handles: Vec<_> = out
-                .chunks_mut(per)
-                .enumerate()
-                .map(|(i, o)| {
-                    let part = &bytes[i * per * row_bytes..(i * per + o.len()) * row_bytes];
-                    s.spawn(move || matvec_rows(ty, part, row_bytes, cols, x, acts, o))
-                })
-                .collect();
-            for h in handles {
-                match h.join() {
-                    Ok(Err(e)) => result = Err(e),
-                    Ok(Ok(())) => {}
-                    Err(_) => result = Err(QuantError::Overflow),
+        // Blocks of whole rows are handed out one after another; the result does not depend on
+        // how rows are split.
+        let block = (rows.div_ceil(threads) / 4).div_ceil(4).max(1) * 4;
+        let slots: Vec<Mutex<&mut [f32]>> = out.chunks_mut(block).map(Mutex::new).collect();
+        let failure: Mutex<Option<QuantError>> = Mutex::new(None);
+        let ok = pool::run(slots.len(), threads, &|i| {
+            let Ok(mut o) = slots[i].lock() else { return };
+            let part = &bytes[i * block * row_bytes..(i * block + o.len()) * row_bytes];
+            if let Err(e) = matvec_rows(ty, part, row_bytes, cols, x, acts, &mut o) {
+                if let Ok(mut f) = failure.lock() {
+                    *f = Some(e);
                 }
             }
         });
-        result
+        if !ok {
+            return Err(QuantError::Overflow);
+        }
+        failure.into_inner().unwrap_or(None).map_or(Ok(()), Err)
     }
 
     /// Matrix times several vectors: `out[t * rows + r] = row_r · xs[t * cols ..]` for each of `t`
@@ -3975,21 +3973,33 @@ pub mod quant {
         if threads <= 1 {
             pieces.push((0, part(0, rows)?));
         } else {
-            let mut failure = None;
-            std::thread::scope(|s| {
-                let handles: Vec<_> = (0..threads)
-                    .map(|i| (i * per, ((i + 1) * per).min(rows)))
-                    .filter(|(a, b)| a < b)
-                    .map(|(a, b)| (a, s.spawn(move || part(a, b))))
-                    .collect();
-                for (a, h) in handles {
-                    match h.join() {
-                        Ok(Ok(v)) => pieces.push((a, v)),
-                        Ok(Err(e)) => failure = Some(e),
-                        Err(_) => failure = Some(QuantError::Overflow),
+            // Blocks of rows are handed out one after another, so a thread that is slowed down
+            // (a shared core, a busy neighbour) simply takes fewer of them.
+            let block = (per / 4).div_ceil(8).max(1) * 8;
+            let blocks = rows.div_ceil(block);
+            let done: Mutex<Vec<(usize, Vec<f32>)>> = Mutex::new(Vec::new());
+            let failure: Mutex<Option<QuantError>> = Mutex::new(None);
+            let ok = pool::run(blocks, threads, &|i| {
+                let (a, b) = (i * block, ((i + 1) * block).min(rows));
+                match part(a, b) {
+                    Ok(v) => {
+                        if let Ok(mut d) = done.lock() {
+                            d.push((a, v));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut f) = failure.lock() {
+                            *f = Some(e);
+                        }
                     }
                 }
             });
+            pieces = done.into_inner().unwrap_or_default();
+            let failure = if ok {
+                failure.into_inner().unwrap_or(None)
+            } else {
+                Some(QuantError::Overflow)
+            };
             if let Some(e) = failure {
                 return Err(e);
             }
@@ -4039,6 +4049,270 @@ pub mod quant {
             }
         });
         out
+    }
+
+    /// A small set of threads that stay alive between products, so each product does not pay
+    /// for starting and joining threads (about 130 microseconds for four, which is more than
+    /// a tenth of one generated token on a laptop).
+    ///
+    /// This is the only place besides the SIMD kernels that uses `unsafe`: [`run`] hands the
+    /// workers a pointer to a closure that lives on the caller's stack. The pointer is used only
+    /// for tasks claimed before the call returns, and the call returns only when every claimed
+    /// task has finished, so the closure is alive whenever it is called.
+    #[allow(unsafe_code)]
+    mod pool {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::thread::Thread;
+
+        type Task = dyn Fn(usize) + Sync;
+
+        /// A closure pointer with its lifetime erased (see the module note).
+        struct TaskPtr(*const Task);
+        // SAFETY: the pointee is `Sync`, and it outlives every use (module note).
+        unsafe impl Send for TaskPtr {}
+        // SAFETY: as above; the pointer is only read.
+        unsafe impl Sync for TaskPtr {}
+
+        struct Job {
+            task: TaskPtr,
+            count: usize,
+            /// Workers with a number at or above this sit the job out.
+            helpers: usize,
+            next: AtomicUsize,
+            done: AtomicUsize,
+            panicked: AtomicBool,
+        }
+
+        impl Job {
+            /// Claims tasks until none are left and runs them.
+            fn work(&self) {
+                loop {
+                    let i = self.next.fetch_add(1, Ordering::AcqRel);
+                    if i >= self.count {
+                        return;
+                    }
+                    // SAFETY: task `i` was claimed before `run` returned (it waits for `done` to
+                    // reach `count`), so the closure is still alive.
+                    let f = unsafe { &*self.task.0 };
+                    if catch_unwind(AssertUnwindSafe(|| f(i))).is_err() {
+                        self.panicked.store(true, Ordering::Release);
+                    }
+                    self.done.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        struct State {
+            generation: u64,
+            job: Option<Arc<Job>>,
+        }
+
+        struct Pool {
+            state: Mutex<State>,
+            /// The workers, to wake the first few of them for a job.
+            threads: OnceLock<Vec<Thread>>,
+            generation: std::sync::atomic::AtomicU64,
+            /// Held by the caller of `run`, so two products never share the workers.
+            busy: Mutex<()>,
+            workers: usize,
+        }
+
+        /// How long an idle worker keeps looking for the next job before it sleeps.
+        const SPIN: u32 = 1000;
+
+        fn worker(pool: &Pool, me: usize) {
+            let mut seen = 0u64;
+            let mut look = true;
+            loop {
+                if look {
+                    for _ in 0..SPIN {
+                        if pool.generation.load(Ordering::Acquire) != seen {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+                while pool.generation.load(Ordering::Acquire) == seen {
+                    std::thread::park();
+                }
+                let (generation, job) = match pool.state.lock() {
+                    Ok(st) => (st.generation, st.job.clone()),
+                    Err(_) => return,
+                };
+                seen = generation;
+                // A worker that sat a job out goes straight back to sleep: it was not needed,
+                // and looking for more work would only take time from the busy ones.
+                look = false;
+                if let Some(job) = job {
+                    if me < job.helpers {
+                        job.work();
+                        look = true;
+                    }
+                }
+            }
+        }
+
+        fn pool() -> Option<&'static Pool> {
+            static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+            *POOL.get_or_init(|| {
+                let workers = super::thread_count_batched().saturating_sub(1);
+                if workers == 0 {
+                    return None;
+                }
+                let p: &'static Pool = Box::leak(Box::new(Pool {
+                    state: Mutex::new(State {
+                        generation: 0,
+                        job: None,
+                    }),
+                    threads: OnceLock::new(),
+                    generation: std::sync::atomic::AtomicU64::new(0),
+                    busy: Mutex::new(()),
+                    workers,
+                }));
+                let mut threads = Vec::new();
+                for me in 0..workers {
+                    match std::thread::Builder::new()
+                        .name(format!("mouli-pool-{me}"))
+                        .spawn(move || worker(p, me))
+                    {
+                        Ok(h) => threads.push(h.thread().clone()),
+                        Err(_) => return None,
+                    }
+                }
+                p.threads.set(threads).ok()?;
+                Some(p)
+            })
+        }
+
+        /// Runs `task(0)`, ..., `task(count - 1)` on up to `threads` threads (this one included)
+        /// and returns when all are done. Tasks are handed out one after another, so a slow
+        /// thread simply does fewer. Returns false if a task panicked.
+        pub(super) fn run(count: usize, threads: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+            let threads = threads.min(count);
+            if threads <= 1 {
+                return (0..count).all(|i| catch_unwind(AssertUnwindSafe(|| task(i))).is_ok());
+            }
+            let pooled = pool().and_then(|p| p.busy.try_lock().ok().map(|g| (p, g)));
+            let Some((p, _guard)) = pooled else {
+                return run_scoped(count, threads, task);
+            };
+            // SAFETY: only the lifetime is changed; see the module note for why the closure
+            // outlives every call.
+            let erased: *const Task = unsafe {
+                std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(
+                    task,
+                )
+            };
+            let job = Arc::new(Job {
+                task: TaskPtr(erased),
+                count,
+                helpers: (threads - 1).min(p.workers),
+                next: AtomicUsize::new(0),
+                done: AtomicUsize::new(0),
+                panicked: AtomicBool::new(false),
+            });
+            {
+                let Ok(mut st) = p.state.lock() else {
+                    return run_scoped(count, threads, task);
+                };
+                st.generation += 1;
+                st.job = Some(Arc::clone(&job));
+                p.generation.store(st.generation, Ordering::Release);
+            }
+            if let Some(t) = p.threads.get() {
+                for w in t.iter().take(job.helpers) {
+                    w.unpark();
+                }
+            }
+            job.work();
+            while job.done.load(Ordering::Acquire) < count {
+                std::hint::spin_loop();
+            }
+            if let Ok(mut st) = p.state.lock() {
+                st.job = None;
+            }
+            !job.panicked.load(Ordering::Acquire)
+        }
+
+        /// The same without the pool: threads started for this call alone.
+        fn run_scoped(count: usize, threads: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+            let next = AtomicUsize::new(0);
+            let bad = AtomicBool::new(false);
+            let go = || loop {
+                let i = next.fetch_add(1, Ordering::AcqRel);
+                if i >= count {
+                    return;
+                }
+                if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+                    bad.store(true, Ordering::Release);
+                }
+            };
+            std::thread::scope(|s| {
+                for _ in 1..threads {
+                    s.spawn(go);
+                }
+                go();
+            });
+            !bad.load(Ordering::Acquire)
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use std::sync::atomic::AtomicUsize;
+
+            #[test]
+            fn every_task_runs_exactly_once() {
+                for (count, threads) in [(0, 4), (1, 4), (5, 1), (64, 3), (1000, 8)] {
+                    let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                    let ok = run(count, threads, &|i| {
+                        hits[i].fetch_add(1, Ordering::SeqCst);
+                    });
+                    assert!(ok);
+                    assert!(
+                        hits.iter().all(|h| h.load(Ordering::SeqCst) == 1),
+                        "{count}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_panicking_task_is_reported_and_the_rest_still_run() {
+                let ran = AtomicUsize::new(0);
+                let ok = run(16, 4, &|i| {
+                    if i == 7 {
+                        panic!("task seven");
+                    }
+                    ran.fetch_add(1, Ordering::SeqCst);
+                });
+                assert!(!ok);
+                assert_eq!(ran.load(Ordering::SeqCst), 15);
+                // The pool is still usable afterwards.
+                assert!(run(8, 4, &|_| {}));
+            }
+
+            #[test]
+            fn calls_from_several_threads_and_nested_calls_are_correct() {
+                let total = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..4 {
+                        s.spawn(|| {
+                            for _ in 0..50 {
+                                assert!(run(8, 4, &|_| {
+                                    // A call from inside a task cannot use the busy pool.
+                                    assert!(run(3, 2, &|_| {
+                                        total.fetch_add(1, Ordering::SeqCst);
+                                    }));
+                                }));
+                            }
+                        });
+                    }
+                });
+                assert_eq!(total.load(Ordering::SeqCst), 4 * 50 * 8 * 3);
+            }
+        }
     }
 
     /// Work (rows times columns) below which threads are not worth starting.
@@ -4172,7 +4446,29 @@ pub mod quant {
         use crate::quant::float::f16_to_f32;
 
         fn h(b: &[u8], at: usize) -> f32 {
-            f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+            f16_fast(u16::from_le_bytes([b[at], b[at + 1]]))
+        }
+
+        /// [`f16_to_f32`] without branches for every finite value (the block scales that the
+        /// kernels read for each block of 256 weights): the half's exponent and fraction are
+        /// moved into place and one multiplication by 2^112 fixes the exponent bias, also for
+        /// subnormal halves. Infinities and NaNs take the general function.
+        #[inline(always)]
+        pub(super) fn f16_fast(h: u16) -> f32 {
+            if h & 0x7c00 == 0x7c00 {
+                return f16_to_f32(h);
+            }
+            let magnitude =
+                f32::from_bits(u32::from(h & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+            f32::from_bits(magnitude.to_bits() | (u32::from(h & 0x8000) << 16))
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn the_fast_half_conversion_equals_the_general_one_for_every_half() {
+            for h in 0..=u16::MAX {
+                assert_eq!(f16_fast(h).to_bits(), f16_to_f32(h).to_bits(), "{h:#06x}");
+            }
         }
 
         fn sum8(a: &[f32; 8]) -> f32 {
@@ -15127,6 +15423,16 @@ mod session {
         Vec::new()
     }
 
+    /// What a chunk pass hands back besides the cache it fills.
+    enum Tail<'a> {
+        /// The logits of the last token, if the caller wanted them.
+        Logits,
+        /// The greedy pick after every token.
+        Picks(&'a mut Vec<u32>),
+        /// One vector standing for the whole text.
+        Pooled(&'a mut Vec<f32>),
+    }
+
     /// Tokens processed together when a prompt is read.
     const PREFILL_CHUNK: usize = 32;
     /// Work (tokens times context times width) below which attention stays on one thread.
@@ -15944,7 +16250,7 @@ mod session {
                     // A lone token takes the ordinary path (and a lone final token needs logits).
                     self.forward_inner(ch[0], obs)?;
                 } else {
-                    self.forward_chunk(ch, i == last, None, obs)?;
+                    self.forward_chunk(ch, i == last, Tail::Logits, obs)?;
                 }
             }
             Ok(&self.logits)
@@ -16042,7 +16348,7 @@ mod session {
             &mut self,
             tokens: &[u32],
             want_logits: bool,
-            picks: Option<&mut Vec<u32>>,
+            tail: Tail<'_>,
             obs: &mut Option<Observer<'_>>,
         ) -> Result<(), LlmError> {
             let m = self.model;
@@ -16157,7 +16463,30 @@ mod session {
                 }
             }
             self.pos += t;
-            if let Some(picks) = picks {
+            if let Tail::Pooled(out) = tail {
+                // The mean of the final-normed states of all the tokens, scaled to length 1.
+                out.clear();
+                out.resize(e, 0.0);
+                let mut row = vec![0.0f32; e];
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &m.output_norm,
+                        c.rms_eps,
+                        &mut row,
+                    ))?;
+                    for (o, r) in out.iter_mut().zip(&row) {
+                        *o += r / t as f32;
+                    }
+                }
+                let len = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if !len.is_finite() || len == 0.0 {
+                    return Err(LlmError::NonFinite);
+                }
+                out.iter_mut().for_each(|v| *v /= len);
+                return Ok(());
+            }
+            if let Tail::Picks(picks) = tail {
                 // The best next token after every position (one batched pass over the output
                 // matrix instead of one per token).
                 let vocab = c.n_vocab;
@@ -16208,8 +16537,22 @@ mod session {
                 ));
             }
             let mut picks = Vec::with_capacity(tokens.len());
-            self.forward_chunk(tokens, false, Some(&mut picks), &mut None)?;
+            self.forward_chunk(tokens, false, Tail::Picks(&mut picks), &mut None)?;
             Ok(picks)
+        }
+
+        /// A vector of length 1 that stands for `tokens` read as one text: the mean of the
+        /// model's final hidden states, normalised. Works on a fresh or reset session; the
+        /// tokens use up cache space like any others. At least two tokens, and not for Gemma 4.
+        pub fn embedding(&mut self, tokens: &[u32]) -> Result<Vec<f32>, LlmError> {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
+                return Err(LlmError::BadConfig(
+                    "embedding needs two tokens and a non-Gemma 4 model",
+                ));
+            }
+            let mut v = Vec::new();
+            self.forward_chunk(tokens, false, Tail::Pooled(&mut v), &mut None)?;
+            Ok(v)
         }
 
         /// Feed `prompt`, then sample up to `max_new` tokens, stopping early on a token in `stop`
