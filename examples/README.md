@@ -14,5 +14,6 @@ export MODEL=Llama-3.2-1B-Instruct-Q4_K_M   # a file name (without .gguf) from y
 | `openai_python.py` | the official OpenAI Python client: chat, streaming, JSON mode, a function call and its result |
 | `openai_node.mjs` | the same API from Node 18+ with plain `fetch` (no packages) |
 | `agent.sh` | the governed agent: open a session, call a capability, chat, see an approval wait for a second person |
+| `governed.sh` | a self-contained demo: two people, a delete that waits for the second person, a refused self-approval, and a tampered audit log that stops the server from starting. Needs `MODEL=file.gguf` (it is only listed, never asked) |
 
 The server has a chat page of its own: open `$BASE/` in a browser. Examples that call a model were run against Llama-3.2-1B Q4_K_M; a small model sometimes answers in words where a larger one would call a function.
