@@ -616,6 +616,23 @@ impl<B: Backend> Server<B> {
             }
             return http::write_response(w, 200, json_type, br#"{"status":"ok"}"#, &[]);
         }
+        if req.method == "OPTIONS" && http::cors().is_some() && req.path.starts_with("/v1/") {
+            // A browser's preflight: say what a page may send. No key is needed to ask.
+            return http::write_response(
+                w,
+                204,
+                json_type,
+                b"",
+                &[
+                    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                    (
+                        "Access-Control-Allow-Headers",
+                        "Authorization, Content-Type",
+                    ),
+                    ("Access-Control-Max-Age", "600"),
+                ],
+            );
+        }
         let agent_path = req.path.starts_with("/v1/agent/");
         let known = agent_path
             || req.path.starts_with("/v1/models/")
@@ -2127,6 +2144,34 @@ mod tests {
             Some(Value::Arr(a)) => a.clone(),
             _ => panic!("{t}"),
         }
+    }
+
+    #[test]
+    fn cors_is_off_until_an_origin_is_set_then_answers_preflights() {
+        for bad in [
+            "",
+            "app.example.com",
+            "https://a.example/",
+            "https://a b",
+            "ftp://x",
+        ] {
+            assert!(http::set_cors(bad).is_err(), "{bad}");
+        }
+        let s = server(100);
+        let (st, t) = call(&s, "OPTIONS", "/v1/chat/completions", None, "", 0);
+        assert_ne!(st, 204, "{t}");
+        assert!(!t.contains("Access-Control"));
+        http::set_cors("https://app.example.com").unwrap();
+        assert!(http::set_cors("*").is_err(), "only once");
+        let (st, t) = call(&s, "OPTIONS", "/v1/chat/completions", None, "", 0);
+        assert_eq!(st, 204, "{t}");
+        assert!(t.contains("Access-Control-Allow-Origin: https://app.example.com"));
+        assert!(t.contains("Access-Control-Allow-Headers: Authorization, Content-Type"));
+        let (st, t) = call(&s, "GET", "/v1/models", Some("sk-a"), "", 0);
+        assert_eq!(st, 200);
+        assert!(t.contains("Access-Control-Allow-Origin: https://app.example.com"));
+        let (st, t) = call(&s, "OPTIONS", "/metrics", None, "", 0);
+        assert_ne!(st, 204, "{t}");
     }
 
     #[test]
