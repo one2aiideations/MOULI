@@ -478,6 +478,9 @@ fn pick_json(
     })
 }
 
+/// Most tokens guessed ahead and checked together.
+const DRAFT_TOKENS: usize = 4;
+
 /// Processes `ids[history.len()..]` and generates, streaming pieces to the caller. `history` is
 /// the tokens already in the session's cache; it is kept equal to what the cache holds.
 fn generate(
@@ -499,15 +502,27 @@ fn generate(
     let (mut pending, mut produced, mut reason) = (Vec::new(), 0usize, "length");
     let mut cancelled = false;
     let mut json = job.json.then(Json::new);
+    // Greedy answers can guess ahead from the text itself (see `mouli_llm::lookup_draft`):
+    // a guess of a few tokens is checked in one pass, and the right ones cost no extra pass.
+    let speculate = job.temperature <= 0.0
+        && json.is_none()
+        && std::env::var_os("MOULI_NO_SPECULATE").is_none();
+    let mut text: Vec<u32> = if speculate { ids.to_vec() } else { Vec::new() };
+    let mut ready: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+    let mut carried: Option<u32> = None;
     while produced < max_new {
-        let next = match &mut json {
-            None => sampler.sample(&logits),
-            Some(j) => match pick_json(j, &logits, &mut sampler, stops, tok) {
-                Some(id) => id,
-                None => {
-                    reason = "stop";
-                    break;
-                }
+        let cached = ready.pop_front();
+        let next = match cached.or_else(|| carried.take()) {
+            Some(t) => t,
+            None => match &mut json {
+                None => sampler.sample(&logits),
+                Some(j) => match pick_json(j, &logits, &mut sampler, stops, tok) {
+                    Some(id) => id,
+                    None => {
+                        reason = "stop";
+                        break;
+                    }
+                },
             },
         };
         if stops.contains(&next) {
@@ -526,6 +541,31 @@ fn generate(
         }
         if produced == max_new || session.remaining() == 0 {
             break;
+        }
+        if cached.is_some() {
+            // Already in the cache from a checked guess.
+            continue;
+        }
+        if speculate {
+            text.push(next);
+            let room = (max_new - produced).min(session.remaining().saturating_sub(1));
+            let draft = mouli_llm::lookup_draft(&text, room.min(DRAFT_TOKENS));
+            if !draft.is_empty() {
+                let mut chunk = vec![next];
+                chunk.extend_from_slice(&draft);
+                let picks = session
+                    .forward_greedy(&chunk)
+                    .map_err(|e| format!("{e:?}"))?;
+                let ok = draft.iter().zip(&picks).take_while(|(d, p)| d == p).count();
+                let keep = session.position() - (draft.len() - ok);
+                session.truncate(keep).map_err(|e| format!("{e:?}"))?;
+                history.push(next);
+                history.extend_from_slice(&draft[..ok]);
+                text.extend_from_slice(&draft[..ok]);
+                ready.extend(draft[..ok].iter().copied());
+                carried = Some(picks[ok]);
+                continue;
+            }
         }
         logits = session
             .forward(next)

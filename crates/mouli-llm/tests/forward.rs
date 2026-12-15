@@ -2,7 +2,7 @@
 
 use mouli_llm::gguf::types::GgmlType;
 use mouli_llm::gguf::{GgufWriter, Value};
-use mouli_llm::{LlmError, Model, Sampler, Session};
+use mouli_llm::{lookup_draft, LlmError, Model, Sampler, Session};
 
 #[derive(Clone)]
 struct Spec {
@@ -1081,4 +1081,42 @@ fn a_backend_that_declines_falls_back_to_the_cpu() {
     let b = Counting::new(true);
     assert_eq!(run_with(Some(b.clone())), want);
     assert!(b.calls.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn forward_greedy_picks_what_stepwise_would() {
+    let s = Spec::llama();
+    let w = weights(&s, 9);
+    let model = Model::from_bytes(gguf(&s, &w)).unwrap();
+    let toks = [2u32, 5, 11, 0, 4, 7];
+    let mut a = Session::new(&model, 16).unwrap();
+    let mut greedy = Sampler::greedy();
+    let mut want = vec![];
+    for t in toks {
+        want.push(greedy.sample(a.forward(t).unwrap()));
+    }
+    let mut b = Session::new(&model, 16).unwrap();
+    assert_eq!(b.forward_greedy(&toks).unwrap(), want);
+    assert_eq!(b.position(), 6);
+    // After a rewind the session carries on as if the dropped tokens never came.
+    b.truncate(3).unwrap();
+    let next = greedy.sample(b.forward(0).unwrap());
+    assert_eq!(next, want[3]);
+    assert!(b.forward_greedy(&[1]).is_err());
+}
+
+#[test]
+fn lookup_draft_finds_repeats() {
+    assert_eq!(lookup_draft(&[1, 2, 3, 4, 5, 1, 2, 3], 4), vec![4, 5, 1, 2]);
+    assert_eq!(lookup_draft(&[1, 2, 3, 4, 5, 1, 2, 3], 2), vec![4, 5]);
+    // Two tokens match when three do not.
+    assert_eq!(lookup_draft(&[9, 1, 2, 7, 8, 5, 1, 2], 3), vec![7, 8, 5]);
+    assert!(lookup_draft(&[1, 2, 3, 4], 4).is_empty());
+    assert!(lookup_draft(&[1, 1], 4).is_empty());
+    assert!(lookup_draft(&[1, 2, 1, 2], 0).is_empty());
+    // The latest earlier match wins and the copy stops at the end of the text.
+    assert_eq!(
+        lookup_draft(&[1, 2, 3, 9, 1, 2, 3, 8, 1, 2, 3], 5),
+        vec![8, 1, 2, 3]
+    );
 }
