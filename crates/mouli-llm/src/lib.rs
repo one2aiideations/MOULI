@@ -4446,7 +4446,29 @@ pub mod quant {
         use crate::quant::float::f16_to_f32;
 
         fn h(b: &[u8], at: usize) -> f32 {
-            f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+            f16_fast(u16::from_le_bytes([b[at], b[at + 1]]))
+        }
+
+        /// [`f16_to_f32`] without branches for every finite value (the block scales that the
+        /// kernels read for each block of 256 weights): the half's exponent and fraction are
+        /// moved into place and one multiplication by 2^112 fixes the exponent bias, also for
+        /// subnormal halves. Infinities and NaNs take the general function.
+        #[inline(always)]
+        pub(super) fn f16_fast(h: u16) -> f32 {
+            if h & 0x7c00 == 0x7c00 {
+                return f16_to_f32(h);
+            }
+            let magnitude =
+                f32::from_bits(u32::from(h & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+            f32::from_bits(magnitude.to_bits() | (u32::from(h & 0x8000) << 16))
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn the_fast_half_conversion_equals_the_general_one_for_every_half() {
+            for h in 0..=u16::MAX {
+                assert_eq!(f16_fast(h).to_bits(), f16_to_f32(h).to_bits(), "{h:#06x}");
+            }
         }
 
         fn sum8(a: &[f32; 8]) -> f32 {
