@@ -8,6 +8,7 @@
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
 //!                   [--ram-gb N] [--context N] [--stream]
 //!                   [--agent [--files DIR] [--web-allow FILE] [--state DIR]]
+//!                   [--upstream NAME=URL[#MODEL] ...] [--upstream-key-file FILE] [--fallback NAME]
 //! ```
 
 use mouli_llm::plan::Budget;
@@ -263,7 +264,40 @@ fn serve(args: &[String]) -> Result<(), String> {
         "mouli-serve: {} key(s), models from {models}, listening on http://{bind}",
         keys.len()
     );
-    let mut server = Server::new(keys, cfg, engine);
+    let mut remotes = Vec::new();
+    let key = match flag(args, "--upstream-key-file") {
+        Some(f) => Some(
+            std::fs::read_to_string(&f)
+                .map_err(|e| format!("{f}: {e}"))?
+                .trim()
+                .to_string(),
+        )
+        .filter(|k| !k.is_empty()),
+        None => None,
+    };
+    for (i, a) in args.iter().enumerate() {
+        if a == "--upstream" {
+            let spec = args
+                .get(i + 1)
+                .ok_or("--upstream needs NAME=https://host/v1")?;
+            remotes.push(mouli_serve::upstream::Upstream::parse(spec, key.clone())?);
+        }
+    }
+    let client = if remotes.is_empty() {
+        mouli_http::Client::new(Default::default())
+    } else {
+        mouli_http::Client::system()
+            .map_err(|e| format!("cannot read the system certificates: {e:?}"))?
+    };
+    for r in &remotes {
+        eprintln!(
+            "mouli-serve: model {} is served by another server; its chats leave this computer",
+            r.name
+        );
+    }
+    let router =
+        mouli_serve::upstream::Router::new(engine, remotes, flag(args, "--fallback"), client)?;
+    let mut server = Server::new(keys, cfg, router);
     if let Some(p) = &keys_path {
         server.watch_keys(PathBuf::from(p));
     }
@@ -440,6 +474,9 @@ serve options:
   --cors-origin ORIGIN   let browser pages from ORIGIN (or * for any) call the API
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
+  --upstream NAME=URL[#MODEL]   serve NAME by sending its chats to another OpenAI-style server
+                         (https://host/v1; repeat for more); --upstream-key-file FILE holds its key
+  --fallback NAME        when a local chat fails before any text, answer it from upstream NAME
   --no-auth              no key needed (this computer only; --allow-open-network overrides)
 
 other: --version, --help. Docs: crates/mouli-serve/deploy/README.md";
