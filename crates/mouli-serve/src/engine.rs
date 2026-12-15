@@ -100,6 +100,8 @@ struct Job {
     seed: u64,
     /// Constrain the answer to one valid JSON object.
     json: bool,
+    /// Texts to turn into vectors instead of generating (empty for a chat).
+    embed: Vec<String>,
     /// Set by the caller when the client has gone.
     cancel: Arc<AtomicBool>,
     reply: Sender<Event>,
@@ -109,6 +111,8 @@ struct Job {
 enum Event {
     Piece(String),
     Done(Result<Finish, String>),
+    /// The vectors for an embedding job, and how many tokens were read.
+    Vectors(Result<(Vec<Vec<f32>>, usize), String>),
 }
 
 /// A model loaded on its own thread. The thread owns the model and its one cached session (a
@@ -280,12 +284,38 @@ fn run_worker(
     let cap = cache_cap(cache_tokens, model.config().n_ctx);
     let mut cache: Option<Cache<'_>> = None;
     while let Ok(job) = jobs.recv() {
+        if !job.embed.is_empty() {
+            let r = embed_all(&model, &tok, cap, &job.embed);
+            let _ = job.reply.send(Event::Vectors(r));
+            continue;
+        }
         let result = serve(&model, (&tok, &template, &stops), cap, &mut cache, &job);
         if result.is_err() {
             cache = None; // never trust a cache after a failure
         }
         let _ = job.reply.send(Event::Done(result));
     }
+}
+
+/// A vector for each text (each read in a session of its own, so the chat cache stays as it was).
+fn embed_all(
+    model: &Model,
+    tok: &Tokenizer,
+    cap: usize,
+    texts: &[String],
+) -> Result<(Vec<Vec<f32>>, usize), String> {
+    let (mut out, mut tokens) = (Vec::new(), 0);
+    for t in texts {
+        let mut ids = tok.encode(t, true, false);
+        ids.truncate(cap);
+        if ids.len() < 2 {
+            return Err("the text is too short to embed".into());
+        }
+        tokens += ids.len();
+        let mut s = Session::new(model, ids.len()).map_err(|e| format!("{e:?}"))?;
+        out.push(s.embedding(&ids).map_err(|e| format!("{e:?}"))?);
+    }
+    Ok((out, tokens))
 }
 
 /// How to load a model that fits.
@@ -591,6 +621,46 @@ impl Backend for Engine {
         self.names.clone()
     }
 
+    fn embed(&mut self, model: &str, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize), String> {
+        self.names
+            .iter()
+            .any(|n| n == model)
+            .then_some(())
+            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.load(model)?;
+        let (reply, events) = channel();
+        let job = Job {
+            messages: Vec::new(),
+            max_tokens: 0,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            json: false,
+            embed: inputs.to_vec(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply,
+        };
+        let sent = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.jobs.as_ref())
+            .is_some_and(|j| j.send(job).is_ok());
+        if !sent {
+            self.worker = None;
+            return Err("the model thread is gone".into());
+        }
+        loop {
+            match events.recv() {
+                Ok(Event::Vectors(r)) => return r,
+                Ok(_) => {}
+                Err(_) => {
+                    self.worker = None;
+                    return Err("the model thread stopped".into());
+                }
+            }
+        }
+    }
+
     fn chat(
         &mut self,
         req: &ChatRequest,
@@ -612,6 +682,7 @@ impl Backend for Engine {
             top_p: req.top_p,
             seed: req.seed,
             json: req.json,
+            embed: Vec::new(),
             cancel: Arc::clone(&cancel),
             reply,
         };
@@ -632,6 +703,7 @@ impl Backend for Engine {
                     }
                 }
                 Ok(Event::Done(r)) => return r,
+                Ok(Event::Vectors(_)) => {}
                 Err(_) => {
                     self.worker = None;
                     return Err("the model thread stopped".into());

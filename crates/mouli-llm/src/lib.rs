@@ -15127,6 +15127,16 @@ mod session {
         Vec::new()
     }
 
+    /// What a chunk pass hands back besides the cache it fills.
+    enum Tail<'a> {
+        /// The logits of the last token, if the caller wanted them.
+        Logits,
+        /// The greedy pick after every token.
+        Picks(&'a mut Vec<u32>),
+        /// One vector standing for the whole text.
+        Pooled(&'a mut Vec<f32>),
+    }
+
     /// Tokens processed together when a prompt is read.
     const PREFILL_CHUNK: usize = 32;
     /// Work (tokens times context times width) below which attention stays on one thread.
@@ -15944,7 +15954,7 @@ mod session {
                     // A lone token takes the ordinary path (and a lone final token needs logits).
                     self.forward_inner(ch[0], obs)?;
                 } else {
-                    self.forward_chunk(ch, i == last, None, obs)?;
+                    self.forward_chunk(ch, i == last, Tail::Logits, obs)?;
                 }
             }
             Ok(&self.logits)
@@ -16042,7 +16052,7 @@ mod session {
             &mut self,
             tokens: &[u32],
             want_logits: bool,
-            picks: Option<&mut Vec<u32>>,
+            tail: Tail<'_>,
             obs: &mut Option<Observer<'_>>,
         ) -> Result<(), LlmError> {
             let m = self.model;
@@ -16157,7 +16167,30 @@ mod session {
                 }
             }
             self.pos += t;
-            if let Some(picks) = picks {
+            if let Tail::Pooled(out) = tail {
+                // The mean of the final-normed states of all the tokens, scaled to length 1.
+                out.clear();
+                out.resize(e, 0.0);
+                let mut row = vec![0.0f32; e];
+                for i in 0..t {
+                    map_op(ops::rmsnorm(
+                        &x[i * e..(i + 1) * e],
+                        &m.output_norm,
+                        c.rms_eps,
+                        &mut row,
+                    ))?;
+                    for (o, r) in out.iter_mut().zip(&row) {
+                        *o += r / t as f32;
+                    }
+                }
+                let len = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if !len.is_finite() || len == 0.0 {
+                    return Err(LlmError::NonFinite);
+                }
+                out.iter_mut().for_each(|v| *v /= len);
+                return Ok(());
+            }
+            if let Tail::Picks(picks) = tail {
                 // The best next token after every position (one batched pass over the output
                 // matrix instead of one per token).
                 let vocab = c.n_vocab;
@@ -16208,8 +16241,22 @@ mod session {
                 ));
             }
             let mut picks = Vec::with_capacity(tokens.len());
-            self.forward_chunk(tokens, false, Some(&mut picks), &mut None)?;
+            self.forward_chunk(tokens, false, Tail::Picks(&mut picks), &mut None)?;
             Ok(picks)
+        }
+
+        /// A vector of length 1 that stands for `tokens` read as one text: the mean of the
+        /// model's final hidden states, normalised. Works on a fresh or reset session; the
+        /// tokens use up cache space like any others. At least two tokens, and not for Gemma 4.
+        pub fn embedding(&mut self, tokens: &[u32]) -> Result<Vec<f32>, LlmError> {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
+                return Err(LlmError::BadConfig(
+                    "embedding needs two tokens and a non-Gemma 4 model",
+                ));
+            }
+            let mut v = Vec::new();
+            self.forward_chunk(tokens, false, Tail::Pooled(&mut v), &mut None)?;
+            Ok(v)
         }
 
         /// Feed `prompt`, then sample up to `max_new` tokens, stopping early on a token in `stop`
