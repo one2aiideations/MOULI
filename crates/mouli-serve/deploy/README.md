@@ -139,6 +139,23 @@ mouli-serve pull https://example.org/some/where/model.gguf --models ./models
 
 `OWNER/REPO/FILE.gguf` reads from Hugging Face; an https address reads from anywhere. The file is written as `FILE.gguf.part` and renamed when complete, so a half-finished download is never served; running the same command again resumes it. If the server states the file's SHA-256 (Hugging Face does for large files) the download is checked against it, and the file must start with the GGUF marker. An existing file is never overwritten. No key or cookie is sent.
 
+## Other servers as models (`--upstream`)
+
+```sh
+mouli-serve serve --models /srv/models --keys keys \
+  --upstream big=https://gpu-box.example.com/v1#llama-70b --upstream-key-file /etc/mouli-serve/upstream.key \
+  --fallback big
+```
+
+`big` then appears in `/v1/models` next to the local models, and chats that ask for it are sent to
+that OpenAI-compatible server (another MOULI machine with a GPU, a hosted service) and streamed
+back; its token counts go against the caller's allowance. **Those chats leave this computer**, so
+nothing like this is on unless you name a server; the server prints a line for each one at start.
+Plain `http` is accepted only for loopback addresses (use `https` otherwise); the key is read from
+a file so it does not appear in the process list. A server that fails three times in a row is left
+alone for 30 seconds (one quick error instead of a long wait). `--fallback NAME` runs a chat on
+upstream `NAME` when the local model fails before it has sent any text. Embeddings stay local.
+
 ## Will it fit? (`fit` and `/v1/fit`)
 
 `mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.
