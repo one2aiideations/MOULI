@@ -336,10 +336,7 @@ fn fit_memory(
     budget: &Budget,
     wanted: usize,
 ) -> Result<Fit, String> {
-    let request = Request {
-        context: Some(wanted.max(1)),
-        ..Request::default()
-    };
+    let request = Request::for_session(g, wanted.max(1));
     let p = plan(g, budget, &request).map_err(|e| format!("{name}: {e}"))?;
     if p.context < wanted {
         eprintln!(
@@ -760,11 +757,12 @@ mod tests {
 
     #[test]
     fn streaming_is_used_only_when_allowed_and_needed() {
-        // Cache for 512 tokens costs 524288; the head 256; each layer's weights 4000. Room for
-        // the caches, the head, the two-layer buffer (8000) and one layer: not all four.
+        // Cache for 512 tokens costs 262144 (512 bytes a token, 16-bit numbers); the head 256;
+        // each layer's weights 4000. Room for the caches, the head, the two-layer buffer (8000)
+        // and one layer: not all four.
         let tight = Budget {
             stream_from_disk: true,
-            ..ram(524_288 + 256 + 8000 + 4000)
+            ..ram(262_144 + 256 + 8000 + 4000)
         };
         let f = fit_memory("t", &tiny(), &tight, 512).unwrap();
         assert!(f.stream_budget.is_some());
@@ -778,8 +776,8 @@ mod tests {
 
     #[test]
     fn a_cache_that_does_not_fit_is_shortened() {
-        // Weights 16256 bytes (embedding 256 is also the tied head); cache 1024 bytes per token.
-        let n = fit_memory("t", &tiny(), &ram(16_256 + 1024 * 600), 1024).unwrap();
+        // Weights 16256 bytes (embedding 256 is also the tied head); cache 512 bytes per token.
+        let n = fit_memory("t", &tiny(), &ram(16_256 + 512 * 600), 1024).unwrap();
         assert_eq!(n.cache_tokens, 512);
         let n = fit_memory("t", &tiny(), &ram(1 << 30), 1024).unwrap();
         assert_eq!(n.cache_tokens, 1024);

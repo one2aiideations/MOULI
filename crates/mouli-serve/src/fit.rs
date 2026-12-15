@@ -59,10 +59,7 @@ pub fn check(
     };
     let file = MappedGguf::open(path).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     // Without a given context, plan for what the server would keep: its default cache size.
-    let request = Request {
-        context: Some(context.unwrap_or(DEFAULT_CACHE_TOKENS)),
-        ..Request::default()
-    };
+    let request = Request::for_session(file.gguf(), context.unwrap_or(DEFAULT_CACHE_TOKENS));
     let p = plan(file.gguf(), budget, &request).map_err(|e| refuse(e.to_string()))?;
     Ok(Report {
         name: name.to_string(),

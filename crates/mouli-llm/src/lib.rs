@@ -2683,6 +2683,58 @@ pub mod kernels {
             Ok(())
         }
 
+        /// [`attention`] over a key/value cache kept as binary16 (two bytes a number instead of
+        /// four). The queries and the results stay `f32`.
+        pub fn attention_f16(
+            q: &[f32],
+            k: &[u16],
+            v: &[u16],
+            tokens: usize,
+            scale: f32,
+            scratch: &mut [f32],
+            out: &mut [f32],
+        ) -> Result<(), OpError> {
+            use crate::quant::f16_to_f32_fast as half;
+            let dim = q.len();
+            if dim == 0 || tokens == 0 || !positive(scale) {
+                return Err(OpError::Param);
+            }
+            let kv = tokens.checked_mul(dim).ok_or(OpError::Param)?;
+            if k.len() != kv || v.len() != kv || out.len() != dim || scratch.len() < tokens {
+                return Err(OpError::Shape);
+            }
+            let scores = &mut scratch[..tokens];
+            let fast = crate::quant::f16c::available();
+            for (s, krow) in scores.iter_mut().zip(k.chunks_exact(dim)) {
+                if fast {
+                    *s = crate::quant::f16c::dot(q, krow) * scale;
+                    continue;
+                }
+                // Eight running sums, so the CPU can add in parallel (like `dot`).
+                let mut acc = [0.0f32; 8];
+                let ((qc, qr), (kc, kr)) = (q.as_chunks::<8>(), krow.as_chunks::<8>());
+                for (a, b) in qc.iter().zip(kc) {
+                    for i in 0..8 {
+                        acc[i] += a[i] * half(b[i]);
+                    }
+                }
+                let tail: f32 = qr.iter().zip(kr).map(|(a, b)| a * half(*b)).sum();
+                *s = (acc.iter().sum::<f32>() + tail) * scale;
+            }
+            softmax(scores)?;
+            out.fill(0.0);
+            for (&p, vrow) in scores.iter().zip(v.chunks_exact(dim)) {
+                if fast {
+                    crate::quant::f16c::axpy(out, p, vrow);
+                    continue;
+                }
+                for (o, &x) in out.iter_mut().zip(vrow) {
+                    *o += p * half(x);
+                }
+            }
+            Ok(())
+        }
+
         /// `out = silu(gate) * up`.
         pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), OpError> {
             if gate.is_empty() {
@@ -2930,6 +2982,62 @@ pub mod quant {
             f32::from_bits(bits)
         }
 
+        /// `f32` to IEEE 754 binary16, rounding to nearest (ties to even); too large becomes
+        /// infinity, too small becomes a subnormal half or zero, NaN stays NaN.
+        pub fn f32_to_f16(x: f32) -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let frac = bits & 0x007f_ffff;
+            if exp == 0xff {
+                return sign
+                    | 0x7c00
+                    | if frac != 0 {
+                        0x0200 | (frac >> 13) as u16
+                    } else {
+                        0
+                    };
+            }
+            let e = exp - 127 + 15;
+            if e >= 0x1f {
+                return sign | 0x7c00;
+            }
+            if e <= 0 {
+                if e < -10 {
+                    return sign;
+                }
+                // A subnormal half: the implicit leading one joins the fraction.
+                let m = frac | 0x0080_0000;
+                let shift = (14 - e) as u32;
+                let half = m >> shift;
+                let rest = m & ((1 << shift) - 1);
+                let mid = 1u32 << (shift - 1);
+                let up = rest > mid || (rest == mid && half & 1 == 1);
+                return sign | (half + u32::from(up)) as u16;
+            }
+            let half = u32::from(sign) | ((e as u32) << 10) | (frac >> 13);
+            let rest = frac & 0x1fff;
+            let up = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
+            // A carry out of the fraction correctly bumps the exponent (up to infinity).
+            (half + u32::from(up)) as u16
+        }
+
+        /// [`f16_to_f32`] without branches (selects instead), so loops over many halves can use
+        /// vector instructions: the exponent and fraction are moved into place and a multiplication
+        /// by 2^112 fixes the exponent bias, also for subnormal halves.
+        #[inline(always)]
+        pub fn f16_to_f32_fast(h: u16) -> f32 {
+            let h = u32::from(h);
+            let scaled = f32::from_bits((h & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+            let special = f32::from_bits(0x7f80_0000 | ((h & 0x3ff) << 13));
+            let v = if h & 0x7c00 == 0x7c00 {
+                special
+            } else {
+                scaled
+            };
+            f32::from_bits(v.to_bits() | ((h & 0x8000) << 16))
+        }
+
         /// bfloat16 to `f32` (the top 16 bits of an `f32`).
         pub fn bf16_to_f32(b: u16) -> f32 {
             f32::from_bits(u32::from(b) << 16)
@@ -2956,6 +3064,39 @@ pub mod quant {
         #[cfg(test)]
         mod tests {
             use super::*;
+
+            #[test]
+            fn f32_to_f16_round_trips_every_half_and_rounds_like_ieee() {
+                for h in 0..=u16::MAX {
+                    let x = f16_to_f32(h);
+                    if x.is_nan() {
+                        assert!(f16_to_f32(f32_to_f16(x)).is_nan());
+                    } else {
+                        assert_eq!(f32_to_f16(x), h, "{h:#06x}");
+                    }
+                }
+                for h in 0..=u16::MAX {
+                    assert_eq!(
+                        f16_to_f32_fast(h).to_bits(),
+                        f16_to_f32(h).to_bits(),
+                        "{h:#06x}"
+                    );
+                }
+                assert_eq!(f32_to_f16(1.0), 0x3c00);
+                assert_eq!(f32_to_f16(-2.0), 0xc000);
+                assert_eq!(f32_to_f16(65504.0), 0x7bff);
+                assert_eq!(f32_to_f16(65520.0), 0x7c00, "rounds up to infinity");
+                assert_eq!(f32_to_f16(65519.0), 0x7bff);
+                assert_eq!(f32_to_f16(1e-9), 0, "too small");
+                assert_eq!(f32_to_f16(-1e-9), 0x8000);
+                assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+                // Halfway between 1.0 and the next half: ties go to the even one.
+                assert_eq!(f32_to_f16(1.0 + 2f32.powi(-11)), 0x3c00);
+                assert_eq!(f32_to_f16(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+                // The smallest subnormal half, and half of it (a tie to even: zero).
+                assert_eq!(f32_to_f16(2f32.powi(-24)), 1);
+                assert_eq!(f32_to_f16(2f32.powi(-25)), 0);
+            }
 
             #[test]
             fn f16_known_values() {
@@ -3718,7 +3859,7 @@ pub mod quant {
     use std::fmt;
     use std::sync::Mutex;
 
-    pub use float::{bf16_to_f32, f16_to_f32};
+    pub use float::{bf16_to_f32, f16_to_f32, f16_to_f32_fast, f32_to_f16};
 
     /// Dequantisation failure.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4311,6 +4452,142 @@ pub mod quant {
                     }
                 });
                 assert_eq!(total.load(Ordering::SeqCst), 4 * 50 * 8 * 3);
+            }
+        }
+    }
+
+    /// Reading 16-bit cache numbers with the CPU's own conversion instruction (F16C, present on
+    /// every CPU that has AVX2). Used by attention. Each function says whether it could run; the
+    /// callers keep a portable path for other CPUs. Like the SIMD kernels, it is entered only
+    /// after the CPU is checked, and every pointer comes from a slice whose length is checked.
+    #[allow(unsafe_code)]
+    pub(crate) mod f16c {
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{
+            __m256, _mm256_add_ps, _mm256_cvtph_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+            _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_loadu_si128,
+        };
+
+        /// Whether this CPU has what the functions need.
+        #[must_use]
+        pub(crate) fn available() -> bool {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                    && std::arch::is_x86_feature_detected!("f16c")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        }
+
+        /// `sum(q[i] * k[i])` over the shorter of the two. Only call when [`available`].
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn dot(q: &[f32], k: &[u16]) -> f32 {
+            debug_assert!(available());
+            // SAFETY: the caller checked `available()`; the loads stay inside the slices (the
+            // loop runs over whole groups of eight within the shorter length).
+            unsafe { dot_impl(q, k) }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn dot_impl(q: &[f32], k: &[u16]) -> f32 {
+            let n = q.len().min(k.len());
+            let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let mut i = 0;
+            while i + 16 <= n {
+                let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.as_ptr().add(i).cast()));
+                let k1 = _mm256_cvtph_ps(_mm_loadu_si128(k.as_ptr().add(i + 8).cast()));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(i)), k0, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(i + 8)), k1, a1);
+                i += 16;
+            }
+            if i + 8 <= n {
+                let k0 = _mm256_cvtph_ps(_mm_loadu_si128(k.as_ptr().add(i).cast()));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(i)), k0, a0);
+                i += 8;
+            }
+            let mut lanes = [0.0f32; 8];
+            let sum: __m256 = _mm256_add_ps(a0, a1);
+            _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
+            let mut total: f32 = lanes.iter().sum();
+            while i < n {
+                total += q[i] * crate::quant::f16_to_f32(k[i]);
+                i += 1;
+            }
+            total
+        }
+
+        /// `out[i] += p * v[i]` over the shorter of the two. Only call when [`available`].
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn axpy(out: &mut [f32], p: f32, v: &[u16]) {
+            debug_assert!(available());
+            // SAFETY: as for `dot`.
+            unsafe { axpy_impl(out, p, v) }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn axpy_impl(out: &mut [f32], p: f32, v: &[u16]) {
+            let n = out.len().min(v.len());
+            let pv = _mm256_set1_ps(p);
+            let mut i = 0;
+            while i + 8 <= n {
+                let x = _mm256_cvtph_ps(_mm_loadu_si128(v.as_ptr().add(i).cast()));
+                let o = _mm256_fmadd_ps(pv, x, _mm256_loadu_ps(out.as_ptr().add(i)));
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), o);
+                i += 8;
+            }
+            while i < n {
+                out[i] += p * crate::quant::f16_to_f32(v[i]);
+                i += 1;
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(crate) fn dot(_: &[f32], _: &[u16]) -> f32 {
+            0.0
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(crate) fn axpy(_: &mut [f32], _: f32, _: &[u16]) {}
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn matches_the_portable_loop() {
+                if !available() {
+                    return;
+                }
+                for n in [1usize, 7, 8, 9, 16, 17, 64, 100, 128] {
+                    let q: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                    let k: Vec<u16> = (0..n)
+                        .map(|i| crate::quant::f32_to_f16((i as f32 * 0.91).cos() * 3.0))
+                        .collect();
+                    let want: f32 = q
+                        .iter()
+                        .zip(&k)
+                        .map(|(a, b)| a * crate::quant::f16_to_f32(*b))
+                        .sum();
+                    assert!(
+                        (dot(&q, &k) - want).abs() < 1e-4 * (1.0 + want.abs()),
+                        "{n}"
+                    );
+                    let mut out: Vec<f32> = (0..n).map(|i| i as f32).collect();
+                    let mut expect = out.clone();
+                    for (o, b) in expect.iter_mut().zip(&k) {
+                        *o += 0.25 * crate::quant::f16_to_f32(*b);
+                    }
+                    axpy(&mut out, 0.25, &k);
+                    for (a, b) in out.iter().zip(&expect) {
+                        assert!((a - b).abs() < 1e-5, "{n}");
+                    }
+                }
             }
         }
     }
@@ -13634,6 +13911,19 @@ pub mod plan {
         }
     }
 
+    impl Request {
+        /// What a [`crate::Session`] of this model really stores: keys and values as 16-bit
+        /// numbers, except for Gemma 4 whose caches are still 32-bit.
+        #[must_use]
+        pub fn for_session(g: &Gguf, context: usize) -> Request {
+            let gemma4 = g.architecture().is_ok_and(|a| a == "gemma4");
+            Request {
+                context: Some(context),
+                kv_element_bytes: if gemma4 { 4 } else { 2 },
+            }
+        }
+    }
+
     /// Where a part of the model lives.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Place {
@@ -15423,6 +15713,14 @@ mod session {
         Vec::new()
     }
 
+    /// Writes `src` into the cache as binary16.
+    fn store_f16(dst: &mut [u16], src: &[f32]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            // Past the largest half the number saturates instead of becoming infinity.
+            *d = crate::quant::f32_to_f16(s.clamp(-65504.0, 65504.0));
+        }
+    }
+
     /// What a chunk pass hands back besides the cache it fills.
     enum Tail<'a> {
         /// The logits of the last token, if the caller wanted them.
@@ -15451,10 +15749,11 @@ mod session {
         model: &'m Model,
         limit: usize,
         pos: usize,
-        /// Keys, laid out `[layer][kv_head][position][head_dim]`.
-        k: Vec<f32>,
+        /// Keys, laid out `[layer][kv_head][position][head_dim]`, as binary16 (half the memory of
+        /// `f32`; the rounding is far below what a quantised model already carries).
+        k: Vec<u16>,
         /// Values, same layout.
-        v: Vec<f32>,
+        v: Vec<u16>,
         x: Vec<f32>,
         xn: Vec<f32>,
         q: Vec<f32>,
@@ -15579,8 +15878,8 @@ mod session {
                 model,
                 limit: max_ctx,
                 pos: 0,
-                k: vec![0.0; cache],
-                v: vec![0.0; cache],
+                k: vec![0; cache],
+                v: vec![0; cache],
                 x: vec![0.0; c.n_embd],
                 xn: vec![0.0; c.n_embd],
                 q: vec![0.0; q_dim],
@@ -16138,15 +16437,19 @@ mod session {
 
                 for h in 0..c.n_head_kv {
                     let at = self.cache_base(l, h) + pos * c.head_dim;
-                    self.k[at..at + c.head_dim]
-                        .copy_from_slice(&self.kbuf[h * c.head_dim..(h + 1) * c.head_dim]);
-                    self.v[at..at + c.head_dim]
-                        .copy_from_slice(&self.vbuf[h * c.head_dim..(h + 1) * c.head_dim]);
+                    store_f16(
+                        &mut self.k[at..at + c.head_dim],
+                        &self.kbuf[h * c.head_dim..(h + 1) * c.head_dim],
+                    );
+                    store_f16(
+                        &mut self.v[at..at + c.head_dim],
+                        &self.vbuf[h * c.head_dim..(h + 1) * c.head_dim],
+                    );
                 }
                 for h in 0..c.n_head {
                     let base = self.cache_base(l, h / group);
                     let len = (pos + 1) * c.head_dim;
-                    map_op(ops::attention(
+                    map_op(ops::attention_f16(
                         &self.q[h * c.head_dim..(h + 1) * c.head_dim],
                         &self.k[base..base + len],
                         &self.v[base..base + len],
@@ -16292,7 +16595,7 @@ mod session {
                 for h in 0..n_head {
                     let base = bases[h / group];
                     let len = (pos + 1) * hd;
-                    map_op(ops::attention(
+                    map_op(ops::attention_f16(
                         &q[i * qd + h * hd..i * qd + (h + 1) * hd],
                         &k[base..base + len],
                         &v[base..base + len],
@@ -16422,10 +16725,12 @@ mod session {
                     );
                     for h in 0..c.n_head_kv {
                         let at = self.cache_base(l, h) + pos * c.head_dim;
-                        self.k[at..at + c.head_dim].copy_from_slice(
+                        store_f16(
+                            &mut self.k[at..at + c.head_dim],
                             &kb[i * kd + h * c.head_dim..i * kd + (h + 1) * c.head_dim],
                         );
-                        self.v[at..at + c.head_dim].copy_from_slice(
+                        store_f16(
+                            &mut self.v[at..at + c.head_dim],
                             &vb[i * kd + h * c.head_dim..i * kd + (h + 1) * c.head_dim],
                         );
                     }

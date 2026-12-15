@@ -382,8 +382,14 @@ impl<'a> Reference<'a> {
             }
             self.rope(&mut q, s.n_head, pos);
             self.rope(&mut k, s.n_head_kv, pos);
-            self.k[l].push(k);
-            self.v[l].push(v);
+            // The session keeps its cache as 16-bit numbers; so does the reference.
+            let half = |x: &Vec<f64>| -> Vec<f64> {
+                x.iter()
+                    .map(|a| f64::from(f16_bits_to_f32(f32_to_f16_bits(*a as f32))))
+                    .collect()
+            };
+            self.k[l].push(half(&k));
+            self.v[l].push(half(&v));
             let mut ctx = vec![0.0f64; qd];
             for h in 0..s.n_head {
                 let kvh = h * s.n_head_kv / s.n_head;
