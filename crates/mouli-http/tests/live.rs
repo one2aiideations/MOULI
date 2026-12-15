@@ -101,7 +101,13 @@ impl Tls {
         {
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("mouli-http-{}", std::process::id()));
+        // One folder per call: the tests run in parallel and must not overwrite each other's keys.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mouli-http-{}-{}",
+            std::process::id(),
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(
             dir.join("leaf.ext"),

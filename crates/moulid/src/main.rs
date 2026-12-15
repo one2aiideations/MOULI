@@ -53,8 +53,34 @@ fn log_path(pid1: bool) -> &'static str {
     }
 }
 
+/// True when the server to start is MOULI's own (`mouli-serve`), not llama.cpp's.
+fn is_mouli_serve(server: &Path) -> bool {
+    server.file_name().is_some_and(|n| n == "mouli-serve")
+}
+
+/// mouli-serve serves a folder, and moulid picked one file: a folder holding only a link to it.
+fn single_model_dir(model: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("mouli-serving");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let name = model.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::os::unix::fs::symlink(model, dir.join(name))?;
+    Ok(dir)
+}
+
 fn start_server(a: &Args, model: &Path, plan: &Plan, pid1: bool) -> std::io::Result<Child> {
     let log = std::fs::File::create(log_path(pid1))?;
+    if is_mouli_serve(&a.server) {
+        // Only this computer can reach it, and no key is needed: the console is the one client.
+        return Command::new(&a.server)
+            .arg("serve")
+            .arg("--models")
+            .arg(single_model_dir(model)?)
+            .args(["--no-auth", "--bind", &format!("127.0.0.1:{}", a.port)])
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn();
+    }
     Command::new(&a.server)
         .args(["-m"])
         .arg(model)
@@ -202,6 +228,14 @@ fn selftest(a: &Args, plan: &Plan, pid1: bool, store: Option<&Store>) -> ExitCod
         "MOULI: starting inference server with {}",
         model.display()
     ));
+    say(&format!(
+        "MOULI engine: {}",
+        if is_mouli_serve(&a.server) {
+            "mouli-serve"
+        } else {
+            "llama.cpp"
+        }
+    ));
     let mut child = match launch(a, &model, plan, pid1) {
         Ok(c) => c,
         Err(e) => {
@@ -211,7 +245,12 @@ fn selftest(a: &Args, plan: &Plan, pid1: bool, store: Option<&Store>) -> ExitCod
         }
     };
     say("MOULI ready");
-    let code = match http::chat(a.port, "hello MOULI", 8) {
+    let reply = if is_mouli_serve(&a.server) {
+        http::chat_messages(a.port, &[("user", "hello MOULI")], 8, &[])
+    } else {
+        http::chat(a.port, "hello MOULI", 8)
+    };
+    let code = match reply {
         Ok(r) => {
             say(&format!("MOULI chat reply: {r}"));
             if let Some(s) = store {
@@ -565,6 +604,14 @@ fn main() -> ExitCode {
     if cmdline_has(&system::kernel_cmdline(), "mouli.selftest=1") {
         args.selftest = true;
     }
+    // `mouli.engine=mouli` on the kernel command line runs MOULI's own engine (when the image
+    // has it and no --server was given); llama.cpp stays the default until this has proven itself.
+    if cmdline_has(&system::kernel_cmdline(), "mouli.engine=mouli")
+        && args.server == Path::new(moulid::args::DEFAULT_SERVER)
+        && Path::new("/usr/bin/mouli-serve").exists()
+    {
+        args.server = "/usr/bin/mouli-serve".into();
+    }
     if moulid::banner::use_color(&system::kernel_cmdline()) {
         say(&moulid::banner::palette_sequence());
         say(&moulid::banner::banner_color(moulid::VERSION));
@@ -653,5 +700,28 @@ fn main() -> ExitCode {
         selftest(&args, &plan, pid1, store.as_ref())
     } else {
         interactive(&args, &plan, pid1, store.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_named_mouli_serve_is_the_own_engine() {
+        assert!(is_mouli_serve(Path::new("/usr/bin/mouli-serve")));
+        assert!(!is_mouli_serve(Path::new("/usr/bin/llama-server")));
+        assert!(!is_mouli_serve(Path::new("/usr/bin/mouli-serve-old")));
+    }
+
+    #[test]
+    fn the_model_is_served_from_a_folder_holding_a_link_to_it() {
+        let dir = std::env::temp_dir().join(format!("moulid-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        let served = single_model_dir(&model).unwrap();
+        assert_eq!(std::fs::read(served.join("m.gguf")).unwrap(), b"GGUF");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
