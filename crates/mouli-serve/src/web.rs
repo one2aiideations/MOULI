@@ -18,8 +18,9 @@ use mouli_http::{Client, Request, Url};
 use mouli_interface::capability::{Application, Call, Caller, CapabilitySpec, Output, Risk};
 use mouli_interface::{Error, Result};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Most redirects followed.
@@ -89,8 +90,56 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// A record of every outbound web request: one line each with the time, tenant, method, host and
+/// what came of it. Never the path, query or body, which can hold a secret.
+pub struct Egress {
+    file: Mutex<std::fs::File>,
+}
+
+impl Egress {
+    /// Opens `path` for appending (created with mode 0600).
+    ///
+    /// # Errors
+    /// When the file cannot be opened.
+    pub fn open(path: &std::path::Path) -> std::io::Result<Arc<Self>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Arc::new(Self {
+            file: Mutex::new(file),
+        }))
+    }
+
+    /// Writes one line. A failure to write is reported on stderr and does not stop the request.
+    pub fn record(&self, tenant: &str, method: &str, host: &str, outcome: &str) {
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_control() || c == '\t' { '_' } else { c })
+                .collect()
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let line = format!(
+            "{now}\t{}\t{method}\t{}\t{}\n",
+            clean(tenant),
+            clean(host),
+            clean(outcome)
+        );
+        if let Ok(mut f) = self.file.lock() {
+            if let Err(e) = f.write_all(line.as_bytes()) {
+                eprintln!("mouli-serve: egress log: {e}");
+            }
+        }
+    }
+}
+
 /// The web tool and its per-tenant allow-lists.
 pub struct Web {
+    egress: Option<Arc<Egress>>,
     allow: BTreeMap<String, Vec<String>>,
     client: Option<Client>,
     #[cfg(test)]
@@ -103,6 +152,7 @@ impl Web {
     #[must_use]
     pub fn new(allow: BTreeMap<String, Vec<String>>) -> Self {
         Self {
+            egress: None,
             allow,
             client: None,
             #[cfg(test)]
@@ -129,6 +179,19 @@ impl Web {
             }
         }
         Ok(m)
+    }
+
+    /// The same, and every request is written to `log`.
+    #[must_use]
+    pub fn with_egress(mut self, log: Arc<Egress>) -> Self {
+        self.egress = Some(log);
+        self
+    }
+
+    fn note(&self, tenant: &str, method: &str, url: &Url, outcome: &str) {
+        if let Some(log) = &self.egress {
+            log.record(tenant, method, &url.host, outcome);
+        }
     }
 
     /// A tool that reads from `http://127.0.0.1` too, for tests with a local server.
@@ -206,19 +269,29 @@ impl Web {
             let plain_ok = self.loopback_ok;
             #[cfg(not(test))]
             let plain_ok = false;
+            let method = if post.is_some() { "POST" } else { "GET" };
             if url.scheme != mouli_http::Scheme::Https && !plain_ok {
+                self.note(tenant, method, &url, "refused: not https");
                 return Err(Error::Invalid(
                     "web: only https addresses can be fetched".into(),
                 ));
             }
             if !self.allowed(tenant, &url.host) {
+                self.note(tenant, method, &url, "refused: not on the list");
                 return Err(Error::Invalid(format!(
                     "web: {} is not on this tenant's list",
                     url.host
                 )));
             }
-            let addrs = self.vet(&url)?;
+            let addrs = match self.vet(&url) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.note(tenant, method, &url, "refused: address");
+                    return Err(e);
+                }
+            };
             if started.elapsed() > DEADLINE {
+                self.note(tenant, method, &url, "refused: too slow");
                 return Err(Error::Limit("web: took too long".into()));
             }
             let req = match &post {
@@ -227,10 +300,16 @@ impl Web {
             }
             .header("User-Agent", "mouli-serve")
             .header("Accept", "text/*, application/json");
-            let mut resp = self.client()?.request_to(&req, &addrs).map_err(|e| {
-                eprintln!("mouli-serve: web: {e:?}");
-                Error::Handler("web: the request failed".into())
-            })?;
+            let sent = self.client()?.request_to(&req, &addrs);
+            let mut resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("mouli-serve: web: {e:?}");
+                    self.note(tenant, method, &url, "failed");
+                    return Err(Error::Handler("web: the request failed".into()));
+                }
+            };
+            self.note(tenant, method, &url, &resp.status.to_string());
             if (300..400).contains(&resp.status) {
                 let Some(loc) = resp.header("location").map(str::to_string) else {
                     return Err(Error::Handler("web: a redirect without a place".into()));
@@ -599,5 +678,42 @@ mod tests {
             .fetch("acme", &format!("http://127.0.0.1:{port}/"))
             .unwrap();
         assert!(t.len() < MAX_TEXT + 40 && t.contains("[cut at"));
+    }
+
+    #[test]
+    fn every_request_is_logged_with_its_host_and_result_but_never_its_path() {
+        let dir = std::env::temp_dir().join(format!("mouli-egress-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let log = Egress::open(&dir).unwrap();
+        let port = serve(vec![
+            reply("302 Found", "Location: /secret/path?token=abc\r\n", ""),
+            reply("200 OK", "Content-Type: text/html\r\n", "<p>hi</p>"),
+        ]);
+        let mut w = local("acme 127.0.0.1").with_egress(Arc::clone(&log));
+        w.fetch(
+            "acme",
+            &format!("http://127.0.0.1:{port}/start?key=hunter2"),
+        )
+        .unwrap();
+        assert!(w.fetch("acme", "https://evil.test/x").is_err());
+        assert!(w
+            .fetch("beta", &format!("http://127.0.0.1:{port}/"))
+            .is_err());
+        let text = std::fs::read_to_string(&dir).unwrap();
+        let _ = std::fs::remove_file(&dir);
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 4, "{text}");
+        let cols = |i: usize| (rows[i][1], rows[i][2], rows[i][3], rows[i][4]);
+        assert_eq!(cols(0), ("acme", "GET", "127.0.0.1", "302"));
+        assert_eq!(cols(1), ("acme", "GET", "127.0.0.1", "200"));
+        assert_eq!(
+            cols(2),
+            ("acme", "GET", "evil.test", "refused: not on the list")
+        );
+        assert_eq!(
+            cols(3),
+            ("beta", "GET", "127.0.0.1", "refused: not on the list")
+        );
+        assert!(!text.contains("hunter2") && !text.contains("token") && !text.contains("/start"));
     }
 }

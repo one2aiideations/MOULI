@@ -7,7 +7,7 @@
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
 //!                   [--ram-gb N] [--context N] [--stream]
-//!                   [--agent [--files DIR] [--web-allow FILE [--secrets FILE]] [--state DIR]] [--sandbox]
+//!                   [--agent [--files DIR] [--web-allow FILE [--secrets FILE] [--egress-log FILE]] [--state DIR]] [--sandbox]
 //!                   [--upstream NAME=URL[#MODEL] ...] [--upstream-key-file FILE] [--fallback NAME]
 //! ```
 
@@ -408,6 +408,23 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             None => mouli_serve::vault::Vault::default(),
         };
+        let egress = match flag(args, "--egress-log") {
+            Some(path) => {
+                if web.is_none() {
+                    return Err("--egress-log needs --web-allow".into());
+                }
+                // Opened now, before --sandbox: an open file stays writable afterwards.
+                Some(
+                    mouli_serve::web::Egress::open(std::path::Path::new(&path))
+                        .map_err(|e| format!("{path}: {e}"))?,
+                )
+            }
+            None => None,
+        };
+        let with_log = move |w: Web| match &egress {
+            Some(log) => w.with_egress(Arc::clone(log)),
+            None => w,
+        };
         if let Some(allow) = web.clone() {
             for (_, perms) in cfg.roles.iter_mut().filter(|(r, _)| r != "approver") {
                 perms.push("web.*".into());
@@ -416,9 +433,9 @@ fn serve(args: &[String]) -> Result<(), String> {
             let before = Arc::clone(&cfg.apps);
             cfg.apps = Arc::new(move || {
                 let mut v = before();
-                v.push(Box::new(Web::new(allow.clone())));
+                v.push(Box::new(with_log(Web::new(allow.clone()))));
                 v.push(Box::new(
-                    Browser::new(Web::new(allow.clone())).with_vault(vault.clone()),
+                    Browser::new(with_log(Web::new(allow.clone()))).with_vault(vault.clone()),
                 ));
                 v
             });
@@ -539,6 +556,7 @@ serve options:
   --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
+  --egress-log FILE      (with --web-allow) one line per outbound web request: time, tenant, method, host, result (no paths)
   --secrets FILE         (with --web-allow) secrets the agent can use by name: `tenant name host-pattern value`, chmod 600
   --upstream NAME=URL[#MODEL]   serve NAME by sending its chats to another OpenAI-style server
                          (https://host/v1; repeat for more); --upstream-key-file FILE holds its key
