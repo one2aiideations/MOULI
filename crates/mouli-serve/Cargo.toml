@@ -13,6 +13,7 @@ mouli-agentic = { path = "../mouli-agentic" }
 mouli-crypto = { path = "../mouli-crypto" }
 mouli-interface = { path = "../mouli-interface" }
 mouli-http = { path = "../mouli-http" }
+mouli-sandbox = { path = "../mouli-sandbox" }
 sha2 = "0.10"
 nix = { version = "0.29", default-features = false, features = ["signal"] }
 

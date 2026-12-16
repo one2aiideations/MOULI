@@ -2795,6 +2795,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mouli-screen"
 version = "0.1.0"
 dependencies = [
@@ -2817,6 +2824,7 @@ dependencies = [
  "mouli-http",
  "mouli-interface",
  "mouli-llm",
+ "mouli-sandbox",
  "mouli-systems",
  "nix",
  "sha2",

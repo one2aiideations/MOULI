@@ -7,7 +7,7 @@
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
 //!                   [--ram-gb N] [--context N] [--stream]
-//!                   [--agent [--files DIR] [--web-allow FILE] [--state DIR]]
+//!                   [--agent [--files DIR] [--web-allow FILE] [--state DIR]] [--sandbox]
 //!                   [--upstream NAME=URL[#MODEL] ...] [--upstream-key-file FILE] [--fallback NAME]
 //! ```
 
@@ -338,6 +338,32 @@ fn serve(args: &[String]) -> Result<(), String> {
             })
             .clone()
     }));
+    if args.iter().any(|a| a == "--sandbox") {
+        // From here the server can write only in the agent's folders (and the log it already
+        // opened). Done before the agent starts its threads, so they are limited too.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for flag_name in ["--files", "--state"] {
+            if let Some(d) = flag(args, flag_name) {
+                std::fs::create_dir_all(&d).map_err(|e| format!("{d}: {e}"))?;
+                dirs.push(PathBuf::from(d));
+            }
+        }
+        let refs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let applied = mouli_sandbox::restrict_writes(&refs)
+            .map_err(|e| format!("--sandbox: {e} (not starting without it)"))?;
+        eprintln!(
+            "mouli-serve: --sandbox: writes are limited to {} (Landlock {})",
+            if dirs.is_empty() {
+                "nothing but /dev/null".to_string()
+            } else {
+                dirs.iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            applied.abi
+        );
+    }
     if agent {
         let mut cfg = AgentConfig::default();
         let files = flag(args, "--files");
@@ -481,6 +507,7 @@ serve options:
   --log FILE             request log (never holds message text)
   --cors-origin ORIGIN   let browser pages from ORIGIN (or * for any) call the API
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
+  --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --upstream NAME=URL[#MODEL]   serve NAME by sending its chats to another OpenAI-style server

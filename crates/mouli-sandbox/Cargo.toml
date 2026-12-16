@@ -1,0 +1,13 @@
+[package]
+name = "mouli-sandbox"
+version = "0.1.0"
+description = "Limits what a process may write on this computer (Linux Landlock), so a bug in a tool cannot damage files outside its folders"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
