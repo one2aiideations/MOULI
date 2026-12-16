@@ -150,6 +150,9 @@ struct Job {
     owner: Option<(String, String)>,
 }
 
+/// Most sessions one person may have open at once.
+pub const MAX_SESSIONS: usize = 32;
+
 /// The running agent: a thread that owns the gateway, and the record of who owns which session.
 pub struct Agent {
     guards: crate::guard::Guards,
@@ -297,7 +300,13 @@ impl Agent {
                 match rx.recv_timeout(wait) {
                     Ok(Msg::Line(job)) => {
                         let mut session = None;
+                        let mut closed = None;
                         gw.handle(&job.line, &mut |l| {
+                            if l.contains("\"event\":\"closed\"") {
+                                closed = json::parse(&l)
+                                    .ok()
+                                    .and_then(|v| v.str("session").map(str::to_string));
+                            }
                             if job.owner.is_some() && session.is_none() {
                                 session = json::parse(&l)
                                     .ok()
@@ -310,6 +319,12 @@ impl Agent {
                         if let (Some(sid), Some(who)) = (session, job.owner) {
                             if let Ok(mut o) = shared_owners.lock() {
                                 o.insert(sid, who);
+                            }
+                        }
+                        // A closed session has no owner any more.
+                        if let Some(sid) = closed {
+                            if let Ok(mut o) = shared_owners.lock() {
+                                o.remove(&sid);
                             }
                         }
                         save(&mut store, &gw);
@@ -361,6 +376,15 @@ impl Agent {
         }
     }
 
+    /// How many sessions `who` has open.
+    fn sessions_of(&self, who: &Identity) -> usize {
+        self.owners.lock().map_or(0, |o| {
+            o.values()
+                .filter(|(t, u)| *t == who.tenant && *u == who.user)
+                .count()
+        })
+    }
+
     fn owns(&self, sid: &str, who: &Identity) -> bool {
         self.owners.lock().is_ok_and(|o| {
             o.get(sid)
@@ -406,6 +430,13 @@ impl Agent {
                 if req.method != "POST" {
                     return wrong_method(w, "POST");
                 }
+                if self.sessions_of(who) >= MAX_SESSIONS {
+                    return fail(
+                        w,
+                        "limit",
+                        "too many open sessions; close one with DELETE /v1/agent/sessions/{id}",
+                    );
+                }
                 let line = json::obj(vec![
                     ("op", json::s("open")),
                     ("tenant", json::s(&who.tenant)),
@@ -419,6 +450,24 @@ impl Agent {
                 };
                 let events = collect(&rx);
                 respond(w, &events)
+            }
+            ["sessions", sid] => {
+                if req.method != "DELETE" {
+                    return wrong_method(w, "DELETE");
+                }
+                if !plain_id(sid) || !self.owns(sid, who) {
+                    return fail(w, "not_found", "no such session");
+                }
+                let line = json::obj(vec![
+                    ("op", json::s("close")),
+                    ("tenant", json::s(&who.tenant)),
+                    ("session", json::s(sid)),
+                ])
+                .to_json();
+                let Some(rx) = self.submit(line, None) else {
+                    return fail(w, "handler", "the agent is unavailable");
+                };
+                respond(w, &collect(&rx))
             }
             ["sessions", sid, "messages"] => {
                 if req.method != "POST" {

@@ -1804,6 +1804,83 @@ mod tests {
     }
 
     #[test]
+    fn a_session_can_be_closed_by_its_owner_and_a_person_has_a_limit() {
+        let s = agent_server();
+        let sid = open_session(&s, "sk-ann");
+        let path = format!("/v1/agent/sessions/{sid}");
+        // Not someone else's, not a made-up one, and only DELETE.
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-bob"), "", 0).0, 404);
+        assert_eq!(
+            call(
+                &s,
+                "DELETE",
+                "/v1/agent/sessions/ses-nope",
+                Some("sk-ann"),
+                "",
+                0
+            )
+            .0,
+            404
+        );
+        assert_eq!(call(&s, "GET", &path, Some("sk-ann"), "", 0).0, 405);
+        let (st, t) = call(&s, "DELETE", &path, Some("sk-ann"), "", 0);
+        assert!(st == 200 && t.contains("closed"), "{t}");
+        // It is gone, and closing again is "not found".
+        assert_eq!(call(&s, "DELETE", &path, Some("sk-ann"), "", 0).0, 404);
+        let msg = format!("{path}/messages");
+        assert_eq!(
+            call(&s, "POST", &msg, Some("sk-ann"), r#"{"text":"hi"}"#, 0).0,
+            404
+        );
+        // A session with an approval waiting cannot be closed.
+        let held = open_session(&s, "sk-ann");
+        let msg = format!("/v1/agent/sessions/{held}/messages");
+        let (st, _) = call(
+            &s,
+            "POST",
+            &msg,
+            Some("sk-ann"),
+            r#"{"text":"/notes.delete"}"#,
+            0,
+        );
+        assert_eq!(st, 200);
+        let (st, t) = call(
+            &s,
+            "DELETE",
+            &format!("/v1/agent/sessions/{held}"),
+            Some("sk-ann"),
+            "",
+            0,
+        );
+        assert!(st == 400 && t.contains("approval pending"), "{st} {t}");
+        // Ann has one open (held). Fill up to the limit, then the next is refused; another
+        // person is not affected, and closing one makes room.
+        let mut last = held.clone();
+        for _ in 1..crate::agent::MAX_SESSIONS {
+            last = open_session(&s, "sk-ann");
+        }
+        let (st, t) = call(&s, "POST", "/v1/agent/sessions", Some("sk-ann"), "", 0);
+        assert!(
+            st == 429 && t.contains("too many open sessions"),
+            "{st} {t}"
+        );
+        let _ = open_session(&s, "sk-bob");
+        assert_eq!(
+            call(
+                &s,
+                "DELETE",
+                &format!("/v1/agent/sessions/{last}"),
+                Some("sk-ann"),
+                "",
+                0
+            )
+            .0,
+            200
+        );
+        let _ = open_session(&s, "sk-ann");
+    }
+
+    #[test]
     fn the_agent_is_off_until_enabled_and_needs_a_key_with_an_identity() {
         let off = server(60);
         assert_eq!(

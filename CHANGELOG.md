@@ -20,6 +20,7 @@ Numbers in brackets are pull requests.
 - `browser.*` tools (open, read, click, fill, back): a web page as numbered data items, not a window. It goes through the `web.fetch` client (host list, public addresses, redirects re-checked), runs no script, and marks every view as data, not instructions.
 - `--secrets FILE`: secrets the agent uses by name (`browser.fill secret=NAME`) without seeing them: tied to hosts, sent only in POST forms through `browser.send` (needs a second person's approval), removed from what pages echo back. The vault file must be `chmod 600`.
 - `--egress-log FILE`: one line for every outbound web request (time, tenant, method, host, result), refusals included, never the path or body.
+- `DELETE /v1/agent/sessions/{id}` closes a session (sessions used to stay until restart), and a person may have 32 open at once.
 - `--sandbox` (new crate `mouli-sandbox`, Landlock): after start the server can write only in `--files` and `--state`.
 - `--upstream` and `--fallback`: other OpenAI-style servers as models, with a circuit breaker (#129);
   `--cors-origin` for web pages (#125).
