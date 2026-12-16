@@ -15,7 +15,8 @@
 //! The pure parts (model listing, UTF-8 cutting) are tested in CI; load, prefill and generation
 //! are tested against a real GGUF by `tests/real_model.rs` when `MOULI_TEST_MODEL` is set.
 
-use crate::api::{Backend, ChatRequest, Finish, Role};
+use crate::api::{Backend, ChatRequest, Finish, Lane, Role};
+use crate::batch::{Batcher, Shared};
 use crate::jsonmode::Json;
 use mouli_llm::chat::{Message, Role as ChatRole, Template};
 use mouli_llm::gguf::parse_header_only;
@@ -26,7 +27,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 /// How much of a model file is read to find its tokenizer and chat template.
@@ -134,9 +135,159 @@ impl Drop for Worker {
 
 /// What the worker keeps between requests: the session and the tokens whose cache it holds.
 struct Cache<'m> {
-    session: Session<'m>,
+    session: Shared<'m>,
     /// Exactly the tokens in the session's cache (`history.len() == session.position()`).
     history: Vec<u32>,
+}
+
+/// The sessions a model keeps between requests, one per slot. A request takes the one whose
+/// cache shares the longest start with its prompt (so a conversation finds its own again) and
+/// gives it back when done; when every slot is busy it waits.
+struct Pool<'m> {
+    free: Mutex<PoolState<'m>>,
+    freed: Condvar,
+    slots: usize,
+}
+
+struct PoolState<'m> {
+    idle: Vec<Cache<'m>>,
+    /// Sessions that exist, idle or in use.
+    made: usize,
+}
+
+impl<'m> Pool<'m> {
+    fn new(slots: usize) -> Self {
+        Pool {
+            free: Mutex::new(PoolState {
+                idle: Vec::new(),
+                made: 0,
+            }),
+            freed: Condvar::new(),
+            slots: slots.max(1),
+        }
+    }
+
+    fn acquire(&self, ids: &[u32], model: &'m Model, cap: usize) -> Result<Cache<'m>, String> {
+        let mut st = self
+            .free
+            .lock()
+            .map_err(|_| "the slots are broken".to_string())?;
+        loop {
+            let best = st
+                .idle
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, c)| {
+                    c.history
+                        .iter()
+                        .zip(ids)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = best {
+                return Ok(st.idle.swap_remove(i));
+            }
+            if st.made < self.slots {
+                st.made += 1;
+                drop(st);
+                return Session::new(model, cap)
+                    .map(|s| Cache {
+                        session: Arc::new(Mutex::new(s)),
+                        history: Vec::new(),
+                    })
+                    .map_err(|e| {
+                        self.release(None);
+                        format!("{e:?}")
+                    });
+            }
+            st = self
+                .freed
+                .wait(st)
+                .map_err(|_| "the slots are broken".to_string())?;
+        }
+    }
+
+    /// Gives a session back; `None` when it is not to be trusted any more (its slot is freed).
+    fn release(&self, cache: Option<Cache<'m>>) {
+        if let Ok(mut st) = self.free.lock() {
+            match cache {
+                Some(c) => st.idle.push(c),
+                None => st.made = st.made.saturating_sub(1),
+            }
+        }
+        self.freed.notify_one();
+    }
+}
+
+/// A session as one conversation uses it. With a batcher (several slots) every use of the CPU
+/// goes through it, so conversations take turns in small pieces and decode together.
+struct Run<'a, 'm> {
+    session: &'a Shared<'m>,
+    batch: Option<&'a Batcher<'m>>,
+}
+
+impl<'m> Run<'_, 'm> {
+    fn with<R>(&self, f: impl FnOnce(&mut Session<'m>) -> R) -> Result<R, String> {
+        let go = || {
+            let mut g = self
+                .session
+                .lock()
+                .map_err(|_| "the session is broken".to_string())?;
+            Ok(f(&mut g))
+        };
+        match self.batch {
+            Some(b) => b.exclusive(go),
+            None => go(),
+        }
+    }
+
+    /// Reads the prompt and returns the logits after its last token. With a batcher it goes in
+    /// chunks, so decoding conversations are not kept waiting for a whole long prompt.
+    fn prefill(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let step = if self.batch.is_some() {
+            64
+        } else {
+            tokens.len().max(1)
+        };
+        let mut logits = Vec::new();
+        for part in tokens.chunks(step) {
+            logits = self
+                .with(|s| s.prefill(part).map(<[f32]>::to_vec))?
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(logits)
+    }
+
+    /// Feeds one token and returns the logits after it.
+    fn step(&self, token: u32) -> Result<Vec<f32>, String> {
+        match self.batch {
+            Some(b) => {
+                b.step(self.session, token)?;
+                let g = self
+                    .session
+                    .lock()
+                    .map_err(|_| "the session is broken".to_string())?;
+                Ok(g.logits().to_vec())
+            }
+            None => self
+                .with(|s| s.forward(token).map(<[f32]>::to_vec))?
+                .map_err(|e| format!("{e:?}")),
+        }
+    }
+
+    /// Reads something cheap from the session without taking a turn at the CPU.
+    fn peek<R>(&self, f: impl FnOnce(&Session<'m>) -> R) -> Result<R, String> {
+        let g = self
+            .session
+            .lock()
+            .map_err(|_| "the session is broken".to_string())?;
+        Ok(f(&g))
+    }
+
+    fn remaining(&self) -> Result<usize, String> {
+        self.peek(Session::remaining)
+    }
 }
 
 /// Serves the models in a folder with `mouli-llm`.
@@ -150,6 +301,7 @@ pub struct Engine {
     cache_tokens: usize,
     memory: Option<Budget>,
     stream: bool,
+    slots: usize,
     worker: Option<Worker>,
 }
 
@@ -169,6 +321,7 @@ impl Engine {
             cache_tokens: DEFAULT_CACHE_TOKENS,
             memory: None,
             stream: false,
+            slots: 1,
             worker: None,
         })
     }
@@ -190,6 +343,14 @@ impl Engine {
         self.worker = None;
     }
 
+    /// Sets how many requests are answered at once (default 1). Each slot has its own cached
+    /// session, so the memory for the cache grows with it; the answers are decoded together,
+    /// which costs little more than one. The loaded model is reloaded on the next request.
+    pub fn set_slots(&mut self, n: usize) {
+        self.slots = n.max(1);
+        self.worker = None;
+    }
+
     /// Lets a model that does not fit in RAM run by reading layers from its file as needed
     /// (slow, but it runs). Off by default. The loaded model is reloaded on the next request.
     pub fn allow_streaming(&mut self, on: bool) {
@@ -205,7 +366,7 @@ impl Engine {
         let path = self.dir.join(format!("{name}.gguf"));
         let (jobs, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<(), String>>();
-        let (label, cache_tokens) = (name.to_string(), self.cache_tokens);
+        let (label, cache_tokens, slots) = (name.to_string(), self.cache_tokens, self.slots);
         let memory = self
             .memory
             .clone()
@@ -216,7 +377,7 @@ impl Engine {
             });
         let thread = std::thread::Builder::new()
             .name(format!("mouli-model-{name}"))
-            .spawn(move || run_worker(&path, &label, cache_tokens, memory, &rx, &ready_tx))
+            .spawn(move || run_worker(&path, &label, cache_tokens, memory, slots, &rx, &ready_tx))
             .map_err(|e| format!("starting the model thread: {e}"))?;
         let worker = Worker {
             name: name.to_string(),
@@ -238,6 +399,7 @@ fn run_worker(
     name: &str,
     cache_tokens: usize,
     memory: Option<Budget>,
+    slots: usize,
     jobs: &Receiver<Job>,
     ready: &Sender<Result<(), String>>,
 ) {
@@ -250,8 +412,9 @@ fn run_worker(
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
         let g = parse_header_only(&head).map_err(|e| format!("{name}: header: {e:?}"))?;
         if let Some(budget) = &memory {
-            let fit = fit_memory(name, &g, budget, cache_tokens)?;
-            cache_tokens = fit.cache_tokens;
+            // The memory is shared by all the slots' caches.
+            let fit = fit_memory(name, &g, budget, cache_tokens * slots.max(1))?;
+            cache_tokens = fit.cache_tokens / slots.max(1);
             stream_budget = fit.stream_budget;
         }
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("{name}: tokenizer: {e:?}"))?;
@@ -282,19 +445,37 @@ fn run_worker(
         }
     };
     let cap = cache_cap(cache_tokens, model.config().n_ctx);
-    let mut cache: Option<Cache<'_>> = None;
-    while let Ok(job) = jobs.recv() {
-        if !job.embed.is_empty() {
-            let r = embed_all(&model, &tok, cap, &job.embed);
-            let _ = job.reply.send(Event::Vectors(r));
-            continue;
+    let pool = Pool::new(slots);
+    let parts = (&tok, &template, &stops[..]);
+    if slots <= 1 {
+        while let Ok(job) = jobs.recv() {
+            if !job.embed.is_empty() {
+                let r = embed_all(&model, &tok, cap, &job.embed);
+                let _ = job.reply.send(Event::Vectors(r));
+                continue;
+            }
+            let result = serve(&model, parts, cap, (&pool, None), &job);
+            let _ = job.reply.send(Event::Done(result));
         }
-        let result = serve(&model, (&tok, &template, &stops), cap, &mut cache, &job);
-        if result.is_err() {
-            cache = None; // never trust a cache after a failure
-        }
-        let _ = job.reply.send(Event::Done(result));
+        return;
     }
+    // Several slots: each request runs on its own thread, and the batcher makes them take turns
+    // at the CPU and decode together.
+    let batcher = Batcher::new();
+    std::thread::scope(|sc| {
+        while let Ok(job) = jobs.recv() {
+            if !job.embed.is_empty() {
+                let r = batcher.exclusive(|| embed_all(&model, &tok, cap, &job.embed));
+                let _ = job.reply.send(Event::Vectors(r));
+                continue;
+            }
+            let (model, pool, batcher) = (&model, &pool, &batcher);
+            sc.spawn(move || {
+                let result = serve(model, parts, cap, (pool, Some(batcher)), &job);
+                let _ = job.reply.send(Event::Done(result));
+            });
+        }
+    });
 }
 
 /// A vector for each text (each read in a session of its own, so the chat cache stays as it was).
@@ -377,7 +558,7 @@ fn serve<'m>(
     model: &'m Model,
     (tok, template, stops): (&Tokenizer, &Template, &[u32]),
     cap: usize,
-    cache: &mut Option<Cache<'m>>,
+    (pool, batch): (&Pool<'m>, Option<&Batcher<'m>>),
     job: &Job,
 ) -> Result<Finish, String> {
     let msgs: Vec<Message<'_>> = job
@@ -406,37 +587,39 @@ fn serve<'m>(
     }
     let max_new = job.max_tokens.min(n_ctx - ids.len());
     if ids.len() + max_new <= cap {
-        if cache.is_none() {
-            *cache = Some(Cache {
-                session: Session::new(model, cap).map_err(|e| format!("{e:?}"))?,
-                history: Vec::new(),
-            });
-        }
-        let Some(Cache { session, history }) = cache.as_mut() else {
-            return Err("no session".into());
-        };
-        // Reuse the shared start, but always leave one token to process so the logits are fresh.
-        let keep = history
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(ids.len() - 1)
-            .min(session.position());
-        session.truncate(keep).map_err(|e| format!("{e:?}"))?;
-        history.truncate(keep);
-        generate(session, history, &ids, max_new, stops, tok, job)
+        let mut cache = pool.acquire(&ids, model, cap)?;
+        let result = (|| {
+            let run = Run {
+                session: &cache.session,
+                batch,
+            };
+            // Reuse the shared start, but always leave one token to process so the logits are fresh.
+            let position = run.peek(Session::position)?;
+            let keep = cache
+                .history
+                .iter()
+                .zip(&ids)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(ids.len() - 1)
+                .min(position);
+            run.with(|s| s.truncate(keep))?
+                .map_err(|e| format!("{e:?}"))?;
+            cache.history.truncate(keep);
+            generate(&run, &mut cache.history, &ids, max_new, stops, tok, job)
+        })();
+        // Never trust a cache after a failure.
+        pool.release(result.is_ok().then_some(cache));
+        result
     } else {
-        let mut session = Session::new(model, ids.len() + max_new).map_err(|e| format!("{e:?}"))?;
-        generate(
-            &mut session,
-            &mut Vec::new(),
-            &ids,
-            max_new,
-            stops,
-            tok,
-            job,
-        )
+        let session: Shared<'m> = Arc::new(Mutex::new(
+            Session::new(model, ids.len() + max_new).map_err(|e| format!("{e:?}"))?,
+        ));
+        let run = Run {
+            session: &session,
+            batch,
+        };
+        generate(&run, &mut Vec::new(), &ids, max_new, stops, tok, job)
     }
 }
 
@@ -511,7 +694,7 @@ const DRAFT_TOKENS: usize = 4;
 /// Processes `ids[history.len()..]` and generates, streaming pieces to the caller. `history` is
 /// the tokens already in the session's cache; it is kept equal to what the cache holds.
 fn generate(
-    session: &mut Session<'_>,
+    run: &Run<'_, '_>,
     history: &mut Vec<u32>,
     ids: &[u32],
     max_new: usize,
@@ -520,10 +703,8 @@ fn generate(
     job: &Job,
 ) -> Result<Finish, String> {
     let mut sampler = Sampler::new(job.temperature, 0, job.top_p, job.seed);
-    let mut logits = session
-        .prefill(&ids[history.len()..])
-        .map_err(|e| format!("{e:?}"))?
-        .to_vec();
+    let mut logits = run.prefill(&ids[history.len()..])?;
+    let _decoding = run.batch.map(Batcher::decoding);
     history.clear();
     history.extend_from_slice(ids);
     let (mut pending, mut produced, mut reason) = (Vec::new(), 0usize, "length");
@@ -566,7 +747,7 @@ fn generate(
             cancelled = true;
             break;
         }
-        if produced == max_new || session.remaining() == 0 {
+        if produced == max_new || run.remaining()? == 0 {
             break;
         }
         if cached.is_some() {
@@ -575,17 +756,21 @@ fn generate(
         }
         if speculate {
             text.push(next);
-            let room = (max_new - produced).min(session.remaining().saturating_sub(1));
+            let room = (max_new - produced).min(run.remaining()?.saturating_sub(1));
             let draft = mouli_llm::lookup_draft(&text, room.min(DRAFT_TOKENS));
             if !draft.is_empty() {
                 let mut chunk = vec![next];
                 chunk.extend_from_slice(&draft);
-                let picks = session
-                    .forward_greedy(&chunk)
+                let picks = run
+                    .with(|s| {
+                        let picks = s.forward_greedy(&chunk)?;
+                        let ok = draft.iter().zip(&picks).take_while(|(d, p)| d == p).count();
+                        let keep = s.position() - (draft.len() - ok);
+                        s.truncate(keep)?;
+                        Ok::<_, mouli_llm::LlmError>(picks)
+                    })?
                     .map_err(|e| format!("{e:?}"))?;
                 let ok = draft.iter().zip(&picks).take_while(|(d, p)| d == p).count();
-                let keep = session.position() - (draft.len() - ok);
-                session.truncate(keep).map_err(|e| format!("{e:?}"))?;
                 history.push(next);
                 history.extend_from_slice(&draft[..ok]);
                 text.extend_from_slice(&draft[..ok]);
@@ -594,10 +779,7 @@ fn generate(
                 continue;
             }
         }
-        logits = session
-            .forward(next)
-            .map_err(|e| format!("{e:?}"))?
-            .to_vec();
+        logits = run.step(next)?;
         history.push(next);
     }
     if !cancelled {
@@ -670,42 +852,87 @@ impl Backend for Engine {
             .then_some(())
             .ok_or_else(|| format!("unknown model {model}"))?;
         self.load(model)?;
-        let (reply, events) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job = Job {
-            messages: req.messages.clone(),
-            max_tokens: req.max_tokens,
-            temperature: req.temperature,
-            top_p: req.top_p,
-            seed: req.seed,
-            json: req.json,
-            embed: Vec::new(),
-            cancel: Arc::clone(&cancel),
-            reply,
-        };
-        let sent = self
+        let jobs = self
             .worker
             .as_ref()
-            .and_then(|w| w.jobs.as_ref())
-            .is_some_and(|j| j.send(job).is_ok());
-        if !sent {
+            .and_then(|w| w.jobs.clone())
+            .ok_or("the model thread is gone")?;
+        let result = run_job(&jobs, req, emit);
+        if matches!(result, Err(JobError::Gone(_))) {
             self.worker = None;
-            return Err("the model thread is gone".into());
         }
-        loop {
-            match events.recv() {
-                Ok(Event::Piece(p)) => {
-                    if !cancel.load(Ordering::Relaxed) && !emit(&p) {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-                Ok(Event::Done(r)) => return r,
-                Ok(Event::Vectors(_)) => {}
-                Err(_) => {
-                    self.worker = None;
-                    return Err("the model thread stopped".into());
+        result.map_err(|e| match e {
+            JobError::Gone(m) | JobError::Failed(m) => m,
+        })
+    }
+
+    fn slots(&self) -> usize {
+        self.slots
+    }
+
+    fn lane(&mut self, model: &str) -> Result<Option<Lane>, String> {
+        if self.slots <= 1 {
+            return Ok(None);
+        }
+        self.names
+            .iter()
+            .any(|n| n == model)
+            .then_some(())
+            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.load(model)?;
+        let jobs = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.jobs.clone())
+            .ok_or("the model thread is gone")?;
+        Ok(Some(Arc::new(move |req, emit| {
+            run_job(&jobs, req, emit).map_err(|e| match e {
+                JobError::Gone(m) | JobError::Failed(m) => m,
+            })
+        })))
+    }
+}
+
+/// Why a job did not finish.
+enum JobError {
+    /// The model thread is no longer there (the engine should load it again).
+    Gone(String),
+    /// The generation itself failed.
+    Failed(String),
+}
+
+/// Sends one chat to the model thread and passes its text on to `emit` as it comes.
+fn run_job(
+    jobs: &Sender<Job>,
+    req: &ChatRequest,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> Result<Finish, JobError> {
+    let (reply, events) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = Job {
+        messages: req.messages.clone(),
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req.seed,
+        json: req.json,
+        embed: Vec::new(),
+        cancel: Arc::clone(&cancel),
+        reply,
+    };
+    if jobs.send(job).is_err() {
+        return Err(JobError::Gone("the model thread is gone".into()));
+    }
+    loop {
+        match events.recv() {
+            Ok(Event::Piece(p)) => {
+                if !cancel.load(Ordering::Relaxed) && !emit(&p) {
+                    cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Ok(Event::Done(r)) => return r.map_err(JobError::Failed),
+            Ok(Event::Vectors(_)) => {}
+            Err(_) => return Err(JobError::Gone("the model thread stopped".into())),
         }
     }
 }

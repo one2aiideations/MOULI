@@ -1112,6 +1112,59 @@ fn forward_greedy_picks_what_stepwise_would() {
 }
 
 #[test]
+fn a_batch_of_sessions_steps_as_each_would_alone() {
+    for spec in [
+        Spec::llama(),
+        Spec {
+            arch: "qwen2",
+            ..Spec::llama()
+        },
+        Spec {
+            arch: "qwen3",
+            ..Spec::llama()
+        },
+    ] {
+        let w = weights(&spec, 13);
+        let model = Model::from_bytes(gguf(&spec, &w)).unwrap();
+        // Three conversations of different lengths, fed on together, a token at a time.
+        let starts: [&[u32]; 3] = [&[1, 4, 9, 2], &[7], &[3, 3, 5, 8, 0, 6]];
+        let more = [[5u32, 2, 7], [1, 1, 4], [9, 0, 2]];
+        let mut alone: Vec<Session> = starts
+            .iter()
+            .map(|st| {
+                let mut s = Session::new(&model, 16).unwrap();
+                s.prefill(st).unwrap();
+                s
+            })
+            .collect();
+        let mut together: Vec<Session> = starts
+            .iter()
+            .map(|st| {
+                let mut s = Session::new(&model, 16).unwrap();
+                s.prefill(st).unwrap();
+                s
+            })
+            .collect();
+        for step in 0..3 {
+            let toks: Vec<u32> = more.iter().map(|m| m[step]).collect();
+            let mut refs: Vec<&mut Session> = together.iter_mut().collect();
+            Session::forward_batch(&mut refs, &toks).unwrap();
+            for (i, a) in alone.iter_mut().enumerate() {
+                let want = a.forward(toks[i]).unwrap().to_vec();
+                let got = together[i].logits();
+                assert_eq!(together[i].position(), a.position());
+                let d = want
+                    .iter()
+                    .zip(got)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d < 1e-4, "{} session {i} step {step}: {d}", spec.arch);
+            }
+        }
+    }
+}
+
+#[test]
 fn lookup_draft_finds_repeats() {
     assert_eq!(lookup_draft(&[1, 2, 3, 4, 5, 1, 2, 3], 4), vec![4, 5, 1, 2]);
     assert_eq!(lookup_draft(&[1, 2, 3, 4, 5, 1, 2, 3], 2), vec![4, 5]);

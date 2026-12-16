@@ -63,8 +63,29 @@ pub struct Finish {
     pub completion_tokens: usize,
 }
 
-/// What produces answers. One request runs at a time.
+/// A way into one model that does not hold the backend while it answers, so several requests can
+/// be answered together (see [`Backend::lane`]). It is what [`Backend::chat`] would do, for the
+/// model it was made for.
+pub type Lane = std::sync::Arc<
+    dyn Fn(&ChatRequest, &mut dyn FnMut(&str) -> bool) -> Result<Finish, String> + Send + Sync,
+>;
+
+/// What produces answers. One request runs at a time unless the backend offers a [`Lane`].
 pub trait Backend: Send {
+    /// How many requests the backend can answer at the same time through [`Backend::lane`].
+    fn slots(&self) -> usize {
+        1
+    }
+
+    /// A lane for `model`, for a backend that answers several requests at once. `None` (the
+    /// default) means requests go one at a time through [`Backend::chat`].
+    ///
+    /// # Errors
+    /// A description of the failure (for example the model could not be loaded).
+    fn lane(&mut self, _model: &str) -> Result<Option<Lane>, String> {
+        Ok(None)
+    }
+
     /// The names of the models that can be asked for; the first is the default.
     fn models(&self) -> Vec<String>;
     /// Generates an answer, calling `emit` with each new piece of text. `emit` returns `false`
@@ -90,6 +111,21 @@ pub trait Backend: Send {
         _inputs: &[String],
     ) -> Result<(Vec<Vec<f32>>, usize), String> {
         Err("this backend cannot make embeddings".into())
+    }
+}
+
+/// Answers through the lane when there is one, else through the locked backend.
+fn run_chat<B: Backend>(
+    lane: &Option<Lane>,
+    held: &mut Option<std::sync::MutexGuard<'_, B>>,
+    req: &ChatRequest,
+    model: &str,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> Result<Finish, String> {
+    match (lane, held.as_mut()) {
+        (Some(l), _) => l(req, emit),
+        (None, Some(b)) => b.chat(req, model, emit),
+        (None, None) => Err("no backend".into()),
     }
 }
 
@@ -413,7 +449,7 @@ impl<B: Backend> Server<B> {
             keys: std::sync::RwLock::new(keys),
             key_file: None,
             log: None,
-            gate: Arc::new(Gate::new(cfg.queue)),
+            gate: Arc::new(Gate::with_slots(cfg.queue, backend.slots())),
             metrics: Arc::new(Metrics::default()),
             usage: crate::usage::Usage::new(cfg.daily_tokens),
             cfg,
@@ -1059,6 +1095,26 @@ impl<B: Backend> Server<B> {
                 }
             },
         };
+        // A backend with several slots lets go of the lock now, so others can be answered at once.
+        let lane = match backend.lane(&model) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("mouli-serve: could not open the model: {e}");
+                return http::write_response(
+                    w,
+                    500,
+                    json_type,
+                    &err_body("server_error", "the model failed"),
+                    &[],
+                );
+            }
+        };
+        let mut backend = if lane.is_some() {
+            drop(backend);
+            None
+        } else {
+            Some(backend)
+        };
         let id = format!(
             "{}-{}",
             if plain { "cmpl" } else { "chatcmpl" },
@@ -1149,7 +1205,9 @@ impl<B: Backend> Server<B> {
                 gone |= !ok;
                 ok
             };
-            let result = backend.chat(&chat, &model, &mut |piece| filter.push(piece, &mut send));
+            let result = run_chat(&lane, &mut backend, &chat, &model, &mut |piece| {
+                filter.push(piece, &mut send)
+            });
             filter.finish(&mut send);
             self.record(&result, started, key, now);
             if gone {
@@ -1185,7 +1243,9 @@ impl<B: Backend> Server<B> {
             text.push_str(piece);
             true
         };
-        let result = backend.chat(&chat, &model, &mut |piece| filter.push(piece, &mut keep));
+        let result = run_chat(&lane, &mut backend, &chat, &model, &mut |piece| {
+            filter.push(piece, &mut keep)
+        });
         filter.finish(&mut keep);
         self.record(&result, started, key, now);
         let f = match result {

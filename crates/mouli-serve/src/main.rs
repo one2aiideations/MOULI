@@ -254,6 +254,14 @@ fn serve(args: &[String]) -> Result<(), String> {
     if let Some(n) = flag(args, "--context") {
         engine.set_cache_tokens(n.parse().map_err(|_| "--context must be a whole number")?);
     }
+    if let Some(n) = flag(args, "--slots") {
+        let n: usize = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=16).contains(n))
+            .ok_or("--slots must be a number from 1 to 16")?;
+        engine.set_slots(n);
+    }
     let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -473,6 +481,7 @@ serve options:
   --log FILE             request log (never holds message text)
   --cors-origin ORIGIN   let browser pages from ORIGIN (or * for any) call the API
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
+  --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --upstream NAME=URL[#MODEL]   serve NAME by sending its chats to another OpenAI-style server
                          (https://host/v1; repeat for more); --upstream-key-file FILE holds its key

@@ -274,6 +274,19 @@ impl<B: Backend> Router<B> {
 }
 
 impl<B: Backend> Backend for Router<B> {
+    fn slots(&self) -> usize {
+        self.local.slots()
+    }
+
+    /// Local models answer through the local lane. With a `--fallback` every local chat goes
+    /// through `chat` instead, because only that can hand a failed answer to the fallback.
+    fn lane(&mut self, model: &str) -> Result<Option<crate::api::Lane>, String> {
+        if self.fallback.is_some() || self.remotes.iter().any(|r| r.name == model) {
+            return Ok(None);
+        }
+        self.local.lane(model)
+    }
+
     fn models(&self) -> Vec<String> {
         let mut m = self.local.models();
         m.extend(self.remotes.iter().map(|r| r.name.clone()));
