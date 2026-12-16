@@ -2826,6 +2826,7 @@ dependencies = [
  "mouli-llm",
  "mouli-sandbox",
  "mouli-systems",
+ "mouli-web",
  "nix",
  "sha2",
 ]

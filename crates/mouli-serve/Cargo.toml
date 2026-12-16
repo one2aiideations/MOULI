@@ -14,6 +14,7 @@ mouli-crypto = { path = "../mouli-crypto" }
 mouli-interface = { path = "../mouli-interface" }
 mouli-http = { path = "../mouli-http" }
 mouli-sandbox = { path = "../mouli-sandbox" }
+mouli-web = { path = "../mouli-web" }
 sha2 = "0.10"
 nix = { version = "0.29", default-features = false, features = ["signal"] }
 

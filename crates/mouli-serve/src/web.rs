@@ -131,6 +131,13 @@ impl Web {
         Ok(m)
     }
 
+    /// A tool that reads from `http://127.0.0.1` too, for tests with a local server.
+    #[cfg(test)]
+    pub(crate) fn loopback(mut self) -> Self {
+        self.loopback_ok = true;
+        self
+    }
+
     fn allowed(&self, tenant: &str, host: &str) -> bool {
         self.allow
             .get(tenant)
@@ -172,6 +179,14 @@ impl Web {
     }
 
     fn fetch(&mut self, tenant: &str, start: &str) -> Result<String> {
+        let (body, _, html) = self.get(tenant, start)?;
+        let text = if html { html_to_text(&body) } else { body };
+        Ok(clip(&text, MAX_TEXT))
+    }
+
+    /// Everything `fetch` checks, but returns the page as it came: the text, the address it
+    /// finally came from, and whether it is HTML.
+    pub(crate) fn get(&mut self, tenant: &str, start: &str) -> Result<(String, Url, bool)> {
         let started = Instant::now();
         let mut url =
             Url::parse(start).map_err(|_| Error::Invalid("web: not a usable URL".into()))?;
@@ -237,12 +252,7 @@ impl Web {
                 .read_to_end(&mut body)
                 .map_err(|_| Error::Handler("web: the page could not be read".into()))?;
             let text = String::from_utf8_lossy(&body).into_owned();
-            let text = if kind.contains("html") {
-                html_to_text(&text)
-            } else {
-                text
-            };
-            return Ok(clip(&text, MAX_TEXT));
+            return Ok((text, url, kind.contains("html")));
         }
         Err(Error::Limit("web: too many redirects".into()))
     }

@@ -15,6 +15,7 @@ use mouli_llm::plan::Budget;
 use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
 use mouli_serve::auth::{hex, key_line, key_line_for, with_expiry, Identity, KeyStore};
+use mouli_serve::browser::Browser;
 use mouli_serve::engine::Engine;
 use mouli_serve::fit;
 use mouli_serve::tools::Files;
@@ -386,20 +387,22 @@ fn serve(args: &[String]) -> Result<(), String> {
         if let Some(allow) = web.clone() {
             for (_, perms) in cfg.roles.iter_mut().filter(|(r, _)| r != "approver") {
                 perms.push("web.*".into());
+                perms.push("browser.*".into());
             }
             let before = Arc::clone(&cfg.apps);
             cfg.apps = Arc::new(move || {
                 let mut v = before();
                 v.push(Box::new(Web::new(allow.clone())));
+                v.push(Box::new(Browser::new(Web::new(allow.clone()))));
                 v
             });
         }
         cfg.state = flag(args, "--state").map(PathBuf::from);
         server.try_enable_agent(&cfg)?;
         let tools = match (files.is_some(), web.is_some()) {
-            (true, true) => "files, web",
+            (true, true) => "files, web, browser",
             (true, false) => "files",
-            (false, true) => "web",
+            (false, true) => "web, browser",
             _ => "none",
         };
         let kept = cfg.state.as_ref().map_or_else(

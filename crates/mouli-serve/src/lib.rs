@@ -16,6 +16,7 @@ pub mod agent;
 pub mod api;
 pub mod auth;
 pub mod batch;
+pub mod browser;
 pub mod compat;
 pub mod engine;
 pub mod fit;
