@@ -7,6 +7,7 @@ Numbers in brackets are pull requests.
 
 ### Studio suite
 - The spreadsheet formula engine now handles ranges (`SUM(A1:A3)`), `&`, `%`, `^`, text comparison, `IFERROR`, `AND`/`OR`/`NOT`, `LEN`, `UPPER`/`LOWER`, `SQRT`, `PMT`, `CONCAT`/`TEXTJOIN` and reads other sheets (`Budget!A1`, `'My Sheet'!A1:B2`). It is the `mouli-sheet` engine moved in, so that crate can go.
+- The workbook keeps what was typed (`raw`, `set_input`), has named ranges that formulas can use (`SUM(rates)`) and an active sheet, so the OS apps can move over from `mouli-sheet`.
 
 ### Server (`mouli-serve`)
 - OpenAI-style API: chat completions with streaming, stop sequences, function calling, JSON mode,
