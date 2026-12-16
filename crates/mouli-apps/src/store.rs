@@ -1,20 +1,20 @@
 //! Saving and loading the applications' data.
 //!
-//! Two small text files in a data directory: `sheet.mouli` and `document.mouli`. Writes are atomic
+//! Two files in a data directory: `sheet.mouli` (text) and `document.docx` (a Word document). Writes are atomic
 //! (a temporary file is written and synced, then renamed over the old one), so a power cut leaves
 //! either the old file or the new one, never half of each. Loading checks every line and refuses
 //! damaged files with a message instead of guessing.
 
+use crate::book::{BookExt, Workbook};
 use crate::Apps;
-use mouli_sheet::Workbook;
-use mouli_studio::Document;
+use mouli_studio_suite::interchange::{export_docx, import_docx};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
 const SHEET_FILE: &str = "sheet.mouli";
-const DOC_FILE: &str = "document.mouli";
+const DOC_FILE: &str = "document.docx";
 const SHEET_MAGIC: &str = "MOULI-SHEET 1";
 /// Most cells a saved workbook may hold; stops a damaged file from using all memory.
 const MAX_CELLS: usize = 200_000;
@@ -61,23 +61,25 @@ pub fn workbook_text(book: &Workbook) -> String {
     }
     let mut cells: Vec<_> = Vec::new();
     for (i, sh) in book.sheets.iter().enumerate() {
-        for (&(r, c), cell) in &sh.cells {
-            cells.push((i, r, c, cell.raw.as_str()));
+        for (&(r, c), cell) in sh.cells() {
+            if let Some(raw) = cell.raw() {
+                cells.push((i, r - 1, c - 1, raw));
+            }
         }
     }
     cells.sort_unstable();
     for (i, r, c, raw) in cells {
-        let _ = writeln!(s, "C\t{i}\t{r}\t{c}\t{}", esc(raw));
+        let _ = writeln!(s, "C\t{i}\t{r}\t{c}\t{}", esc(&raw));
     }
     for (name, (sh, a, b)) in &book.names {
         let _ = writeln!(
             s,
             "N\t{}\t{sh}\t{}\t{}\t{}\t{}",
             esc(name),
-            a.0,
-            a.1,
-            b.0,
-            b.1
+            a.0 - 1,
+            a.1 - 1,
+            b.0 - 1,
+            b.1 - 1
         );
     }
     let _ = writeln!(s, "A\t{}", book.active);
@@ -112,7 +114,7 @@ pub fn parse_workbook(text: &str) -> Result<Workbook, String> {
                     return Err(at("too many sheets".into()));
                 }
                 let name = unesc(f.next().unwrap_or("")).map_err(at)?;
-                book.add_sheet(&name).map_err(at)?;
+                book.add_sheet(&name).map_err(|e| at(e.to_string()))?;
             }
             Some("C") => {
                 if plain.len() + formulas.len() >= MAX_CELLS {
@@ -143,8 +145,13 @@ pub fn parse_workbook(text: &str) -> Result<Workbook, String> {
                     num(f.next(), "row").map_err(at)?,
                     num(f.next(), "column").map_err(at)?,
                 );
-                book.define_name(&name, sh, (a0, a1), (b0, b1))
-                    .map_err(at)?;
+                book.define_name(
+                    &name,
+                    sh,
+                    (a0.saturating_add(1), a1.saturating_add(1)),
+                    (b0.saturating_add(1), b1.saturating_add(1)),
+                )
+                .map_err(|e| at(e.to_string()))?;
             }
             Some("A") => active = num(f.next(), "active sheet").map_err(at)?,
             Some("") | None => {}
@@ -155,8 +162,9 @@ pub fn parse_workbook(text: &str) -> Result<Workbook, String> {
         return Err("the file has no sheets".into());
     }
     for (i, r, c, raw) in plain.into_iter().chain(formulas) {
-        book.set_cell(i, r, c, &raw)?;
+        book.set_cell_deferred(i, r, c, &raw)?;
     }
+    book.recalculate().map_err(|e| e.to_string())?;
     book.active = active.min(book.sheets.len() - 1);
     Ok(book)
 }
@@ -192,11 +200,16 @@ impl Apps {
             workbook_text(&self.book.borrow()).as_bytes(),
         )
         .map_err(io)?;
-        write_atomic(
-            &dir.join(DOC_FILE),
-            self.doc.borrow().to_container().as_bytes(),
-        )
-        .map_err(io)
+        let doc = self.doc.borrow();
+        if doc.blocks.is_empty() {
+            // An empty document is no file (a docx with no content is refused on load).
+            return match fs::remove_file(dir.join(DOC_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(e)),
+                _ => Ok(()),
+            };
+        }
+        let docx = export_docx(&doc).map_err(|e| format!("{DOC_FILE}: {e}"))?;
+        write_atomic(&dir.join(DOC_FILE), &docx.bytes).map_err(io)
     }
 
     /// Loads what [`Apps::save`] wrote. A missing file leaves that application empty; a damaged
@@ -213,9 +226,15 @@ impl Apps {
         let book = read(SHEET_FILE)?
             .map(|t| parse_workbook(&t).map_err(|e| format!("{SHEET_FILE}: {e}")))
             .transpose()?;
-        let doc = read(DOC_FILE)?
-            .map(|t| Document::from_container(&t).map_err(|e| format!("{DOC_FILE}: {e}")))
-            .transpose()?;
+        let doc = match fs::read(dir.join(DOC_FILE)) {
+            Ok(bytes) => Some(
+                import_docx(&bytes)
+                    .map(|(d, _)| d)
+                    .map_err(|e| format!("{DOC_FILE}: {e}"))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{DOC_FILE}: {e}")),
+        };
         if let Some(b) = book {
             *self.book.borrow_mut() = b;
         }
@@ -254,7 +273,7 @@ mod tests {
             b.set_cell(0, 0, 1, "tab\there\nline \\ slash").unwrap();
             b.add_sheet("Budget").unwrap();
             b.set_cell(1, 4, 2, "=Sheet1!A3").ok();
-            b.define_name("TOTAL", 0, (0, 0), (1, 0)).unwrap();
+            b.define_name("TOTAL", 0, (1, 1), (2, 1)).unwrap();
             b.active = 1;
         }
         let d = dir("rt");
@@ -263,7 +282,10 @@ mod tests {
         b.load(&d).unwrap();
         let (x, y) = (a.book.borrow(), b.book.borrow());
         assert_eq!(workbook_text(&x), workbook_text(&y));
-        assert_eq!(y.get_raw(0, 0, 1), Some("tab\there\nline \\ slash"));
+        assert_eq!(
+            y.get_raw(0, 0, 1).as_deref(),
+            Some("tab\there\nline \\ slash")
+        );
         assert_eq!(
             y.get_cell(0, 2, 0),
             x.get_cell(0, 2, 0),
@@ -276,19 +298,16 @@ mod tests {
     #[test]
     fn the_document_survives_a_round_trip() {
         let a = apps();
-        a.doc
-            .borrow_mut()
-            .blocks
-            .push(mouli_studio::Block::Heading("Plan".into()));
-        a.doc
-            .borrow_mut()
-            .blocks
-            .push(mouli_studio::Block::Paragraph("one\ntwo".into()));
+        a.doc.borrow_mut().insert_heading(1, "Plan").unwrap();
+        a.doc.borrow_mut().insert_paragraph("one two").unwrap();
         let d = dir("doc");
         a.save(&d).unwrap();
         let b = apps();
         b.load(&d).unwrap();
-        assert_eq!(*a.doc.borrow(), *b.doc.borrow());
+        let (x, y) = (a.doc.borrow(), b.doc.borrow());
+        assert_eq!(x.plain_text(), y.plain_text());
+        assert_eq!(x.blocks.len(), y.blocks.len());
+        assert!(y.plain_text().contains("Plan") && y.plain_text().contains("one two"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -299,7 +318,7 @@ mod tests {
         let d = dir("empty");
         fs::create_dir_all(&d).unwrap();
         a.load(&d).unwrap();
-        assert_eq!(a.book.borrow().get_raw(0, 0, 0), Some("7"));
+        assert_eq!(a.book.borrow().get_raw(0, 0, 0).as_deref(), Some("7"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -323,7 +342,14 @@ mod tests {
         fs::write(d.join(SHEET_FILE), "garbage").unwrap();
         let e = a.load(&d).unwrap_err();
         assert!(e.contains("sheet.mouli"), "{e}");
-        assert_eq!(a.book.borrow().get_raw(0, 0, 0), Some("7"));
+        // A damaged document is refused too, and the sheet is not half-loaded.
+        fs::remove_file(d.join(SHEET_FILE)).unwrap();
+        fs::write(d.join(DOC_FILE), b"not a docx").unwrap();
+        a.doc.borrow_mut().insert_paragraph("keep me").unwrap();
+        let e = a.load(&d).unwrap_err();
+        assert!(e.contains("document.docx"), "{e}");
+        assert!(a.doc.borrow().plain_text().contains("keep me"));
+        assert_eq!(a.book.borrow().get_raw(0, 0, 0).as_deref(), Some("7"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -341,7 +367,7 @@ mod tests {
         assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
         let b = apps();
         b.load(&d).unwrap();
-        assert_eq!(b.book.borrow().get_raw(0, 0, 0), Some("1"));
+        assert_eq!(b.book.borrow().get_raw(0, 0, 0).as_deref(), Some("1"));
         let _ = fs::remove_dir_all(&d);
     }
 

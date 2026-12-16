@@ -1,7 +1,7 @@
 //! The Sheet application as capabilities.
 
+use crate::book::{cell_name, parse_cell_name, BookExt, Workbook};
 use mouli_interface::{Application, Call, CapabilitySpec, Error, Output, Result, Risk};
-use mouli_sheet::{cell_name, parse_cell_name, Workbook};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -130,7 +130,7 @@ impl Application for SheetApp {
                         "{}{} ({} cells)",
                         if i == book.active { "* " } else { "  " },
                         s.name,
-                        s.cells.len()
+                        s.nonempty_cells()
                     )
                 })
                 .collect::<Vec<_>>()
@@ -138,7 +138,7 @@ impl Application for SheetApp {
             "sheet.get" => {
                 let (row, col) = cell_arg(call, "cell")?;
                 let i = sheet_index(&book, call)?;
-                let raw = book.get_raw(i, row, col).unwrap_or("").to_string();
+                let raw = book.get_raw(i, row, col).unwrap_or_default();
                 let value = book.get_cell(i, row, col).display();
                 if raw.starts_with('=') {
                     format!("{} = {value}   ({raw})", cell_name(row, col))
@@ -164,7 +164,9 @@ impl Application for SheetApp {
             }
             "sheet.add" => {
                 let name = call.args.get("name").map_or("", String::as_str);
-                let i = book.add_sheet(name).map_err(Error::Handler)?;
+                let i = book
+                    .add_sheet(name)
+                    .map_err(|e| Error::Handler(e.to_string()))?;
                 book.active = i;
                 format!("added sheet {name}")
             }
@@ -194,10 +196,11 @@ impl Application for SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::new_book;
     use std::collections::BTreeMap;
 
     fn app() -> (SheetApp, SharedBook) {
-        let book: SharedBook = Rc::new(RefCell::new(Workbook::new()));
+        let book: SharedBook = Rc::new(RefCell::new(new_book()));
         (SheetApp::new(book.clone()), book)
     }
 
@@ -237,7 +240,7 @@ mod tests {
             got.starts_with("A3 = 52") && got.contains("=A1+A2"),
             "{got}"
         );
-        assert_eq!(book.borrow().get_raw(0, 0, 0), Some("20"));
+        assert_eq!(book.borrow().get_raw(0, 0, 0).as_deref(), Some("20"));
     }
 
     #[test]
@@ -280,7 +283,7 @@ mod tests {
             a.invoke(&call("sheet.set", &[("value", "1")])),
             Err(Error::Invalid(_))
         ));
-        assert!(book.borrow().sheets[0].cells.is_empty());
+        assert!(book.borrow().sheets[0].nonempty_cells() == 0);
     }
 
     #[test]
@@ -295,7 +298,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.text, "cleared 2 cell(s)");
         assert_eq!(
-            book.borrow().get_raw(0, 2, 2),
+            book.borrow().get_raw(0, 2, 2).as_deref(),
             Some("3"),
             "outside the range is untouched"
         );
@@ -319,7 +322,7 @@ mod tests {
             listing.contains("Sheet1 (1 cells)") && listing.contains("* Budget"),
             "{listing}"
         );
-        assert_eq!(book.borrow().get_raw(0, 0, 0), Some("7"));
+        assert_eq!(book.borrow().get_raw(0, 0, 0).as_deref(), Some("7"));
     }
 
     #[test]

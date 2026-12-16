@@ -82,7 +82,7 @@ Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers s
 |---|---|
 | `mouli-interface` | The governed workspace: sessions, intents, policy, approvals, data washing, routing, audit |
 | `mouli-apps` | Sheet, Studio, CRM and Code as governed capabilities |
-| `mouli-sheet`, `mouli-studio` | Spreadsheet core; documents (the other engines are fail-closed stubs) |
+| `mouli-studio-suite` | The creator suite: word, spreadsheet, charts, presentation, PDF, image, database. Its workbook and document are what the Sheet and Studio applications edit. |
 | `mouli-code` | Unified-diff engine, patch policy, atomic apply and exact rollback |
 | `mouli-project` | Project management: tasks, dependencies, critical path, kanban |
 | `mouli-mail`, `mouli-web` | Mail server, browser agent layer |

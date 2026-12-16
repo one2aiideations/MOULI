@@ -196,7 +196,7 @@ impl<B: Backend> Device<B> {
         apps.load(dir)?;
         let saved = (
             mouli_apps::workbook_text(&apps.book.borrow()),
-            apps.doc.borrow().to_container(),
+            mouli_apps::doc_text(&apps.doc.borrow()),
         );
         self.store = Some(AppStore {
             dir: dir.to_path_buf(),
@@ -214,7 +214,7 @@ impl<B: Backend> Device<B> {
         };
         let now = (
             mouli_apps::workbook_text(&apps.book.borrow()),
-            apps.doc.borrow().to_container(),
+            mouli_apps::doc_text(&apps.doc.borrow()),
         );
         if now == store.saved {
             return;
@@ -1046,19 +1046,19 @@ impl<B: Backend> Device<B> {
         {
             let book = apps.book.borrow();
             if let Some(sheet) = book.sheets.get(book.active) {
+                // The suite counts from 1, the screen from 0.
                 let cells = sheet
-                    .cells
-                    .iter()
-                    .filter(|((r, c), _)| *r < MAX_ROWS && *c < MAX_COLS)
+                    .cells()
+                    .filter(|(k, _)| k.0 <= MAX_ROWS && k.1 <= MAX_COLS)
                     .take(20_000)
-                    .map(|(k, cell)| {
-                        (
-                            *k,
+                    .filter_map(|(k, cell)| {
+                        Some((
+                            (k.0 - 1, k.1 - 1),
                             SheetCell {
                                 shown: cell.value.display(),
-                                raw: cell.raw.clone(),
+                                raw: cell.raw()?,
                             },
-                        )
+                        ))
                     })
                     .collect();
                 self.shell.sheet.set_cells(&sheet.name, cells);
@@ -1068,15 +1068,9 @@ impl<B: Backend> Device<B> {
         self.shell.studio.blocks = doc
             .blocks
             .iter()
-            .map(|b| match b {
-                mouli_studio::Block::Heading(t) => StudioBlock {
-                    heading: true,
-                    text: t.clone(),
-                },
-                mouli_studio::Block::Paragraph(t) => StudioBlock {
-                    heading: false,
-                    text: t.clone(),
-                },
+            .map(|b| StudioBlock {
+                heading: matches!(b.kind, mouli_studio_suite::word::BlockKind::Heading { .. }),
+                text: mouli_studio_suite::word::WordDocument::block_text(b),
             })
             .collect();
     }
