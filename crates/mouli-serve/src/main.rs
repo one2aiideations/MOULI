@@ -7,7 +7,7 @@
 //!                                          as that person
 //! mouli-serve serve --models DIR --keys KEYFILE [--bind 127.0.0.1:8080] [--per-minute 60]
 //!                   [--ram-gb N] [--context N] [--stream]
-//!                   [--agent [--files DIR] [--web-allow FILE] [--state DIR]] [--sandbox]
+//!                   [--agent [--files DIR] [--web-allow FILE [--secrets FILE]] [--state DIR]] [--sandbox]
 //!                   [--upstream NAME=URL[#MODEL] ...] [--upstream-key-file FILE] [--fallback NAME]
 //! ```
 
@@ -384,6 +384,30 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             None => None,
         };
+        // Secrets the agent may use by name; only meaningful for the browser, so they need a web list.
+        let vault = match flag(args, "--secrets") {
+            Some(path) => {
+                if web.is_none() {
+                    return Err(
+                        "--secrets needs --web-allow: secrets are used by the browser tools".into(),
+                    );
+                }
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path)
+                    .map_err(|e| format!("reading {path}: {e}"))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "{path} can be read by others; run `chmod 600 {path}` first"
+                    ));
+                }
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
+                mouli_serve::vault::Vault::parse(&text).map_err(|e| format!("{path}: {e}"))?
+            }
+            None => mouli_serve::vault::Vault::default(),
+        };
         if let Some(allow) = web.clone() {
             for (_, perms) in cfg.roles.iter_mut().filter(|(r, _)| r != "approver") {
                 perms.push("web.*".into());
@@ -393,7 +417,9 @@ fn serve(args: &[String]) -> Result<(), String> {
             cfg.apps = Arc::new(move || {
                 let mut v = before();
                 v.push(Box::new(Web::new(allow.clone())));
-                v.push(Box::new(Browser::new(Web::new(allow.clone()))));
+                v.push(Box::new(
+                    Browser::new(Web::new(allow.clone())).with_vault(vault.clone()),
+                ));
                 v
             });
         }
@@ -513,6 +539,7 @@ serve options:
   --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
+  --secrets FILE         (with --web-allow) secrets the agent can use by name: `tenant name host-pattern value`, chmod 600
   --upstream NAME=URL[#MODEL]   serve NAME by sending its chats to another OpenAI-style server
                          (https://host/v1; repeat for more); --upstream-key-file FILE holds its key
   --fallback NAME        when a local chat fails before any text, answer it from upstream NAME

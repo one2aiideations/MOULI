@@ -187,6 +187,17 @@ impl Web {
     /// Everything `fetch` checks, but returns the page as it came: the text, the address it
     /// finally came from, and whether it is HTML.
     pub(crate) fn get(&mut self, tenant: &str, start: &str) -> Result<(String, Url, bool)> {
+        self.get_with(tenant, start, None)
+    }
+
+    /// As [`Web::get`], and with `post` (content type and body) the first request is a POST. A
+    /// redirect after it is followed with GET; one that would send the form again is refused.
+    pub(crate) fn get_with(
+        &mut self,
+        tenant: &str,
+        start: &str,
+        mut post: Option<(String, Vec<u8>)>,
+    ) -> Result<(String, Url, bool)> {
         let started = Instant::now();
         let mut url =
             Url::parse(start).map_err(|_| Error::Invalid("web: not a usable URL".into()))?;
@@ -210,9 +221,12 @@ impl Web {
             if started.elapsed() > DEADLINE {
                 return Err(Error::Limit("web: took too long".into()));
             }
-            let req = Request::get(url.clone())
-                .header("User-Agent", "mouli-serve")
-                .header("Accept", "text/*, application/json");
+            let req = match &post {
+                Some((kind, body)) => Request::post(url.clone(), kind, body.clone()),
+                None => Request::get(url.clone()),
+            }
+            .header("User-Agent", "mouli-serve")
+            .header("Accept", "text/*, application/json");
             let mut resp = self.client()?.request_to(&req, &addrs).map_err(|e| {
                 eprintln!("mouli-serve: web: {e:?}");
                 Error::Handler("web: the request failed".into())
@@ -223,6 +237,14 @@ impl Web {
                 };
                 if hop == MAX_REDIRECTS {
                     return Err(Error::Limit("web: too many redirects".into()));
+                }
+                if post.is_some() {
+                    if matches!(resp.status, 307 | 308) {
+                        return Err(Error::Invalid(
+                            "web: the server asked for the form to be sent again elsewhere".into(),
+                        ));
+                    }
+                    post = None;
                 }
                 url = resolve(&url, &loc)
                     .ok_or_else(|| Error::Invalid("web: the redirect is not usable".into()))?;

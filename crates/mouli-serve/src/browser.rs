@@ -11,6 +11,7 @@
 //! boxes. A form that is sent with GET is built from its fields and fetched like a link. Each
 //! person has one tab and ten pages of history.
 
+use crate::vault::{Secret, Vault};
 use crate::web::{resolve, Web};
 use mouli_http::{Scheme, Url};
 use mouli_interface::capability::{Application, Call, Caller, CapabilitySpec, Output, Risk};
@@ -71,6 +72,8 @@ pub struct Page {
     items: Vec<Item>,
     forms: Vec<Form>,
     values: BTreeMap<usize, String>,
+    /// Fields filled from the vault: the secret's name and the secret. Never shown.
+    secrets: BTreeMap<usize, (String, Secret)>,
 }
 
 /// `scheme://host[:port]` of `u`, leaving out the usual port.
@@ -480,6 +483,7 @@ pub fn read_page(html: &str, url: &Url) -> Page {
         items: r.items,
         forms: r.forms,
         values: BTreeMap::new(),
+        secrets: BTreeMap::new(),
     }
 }
 
@@ -512,10 +516,11 @@ impl Page {
                     ..
                 } => {
                     let shown = self.values.get(id).unwrap_or(value);
-                    let shown = if kind == "password" {
-                        "(not filled by the agent)"
-                    } else {
-                        shown
+                    let from_vault = self.secrets.get(id).map(|(n, _)| format!("(secret {n})"));
+                    let shown = match &from_vault {
+                        Some(s) => s.as_str(),
+                        None if kind == "password" => "(not filled by the agent)",
+                        None => shown,
                     };
                     let of = form.map_or(String::new(), |f| format!(" in form {}", f + 1));
                     let opts = if options.is_empty() {
@@ -561,13 +566,14 @@ impl Page {
         })
     }
 
-    /// The address a GET form sends to, built from its fields.
-    fn submission(&self, form: usize) -> std::result::Result<String, String> {
+    /// What pressing a button of `form` sends, built from its fields.
+    fn submission(&self, form: usize) -> std::result::Result<Submit, String> {
         let f = self.forms.get(form).ok_or("that form does not exist")?;
-        if !f.get {
-            return Err("this form sends its data with POST, which is not supported".into());
-        }
+        let host = Url::parse(&f.action)
+            .map(|u| u.host)
+            .map_err(|_| "the form's address is not usable")?;
         let mut pairs: Vec<(String, String)> = f.hidden.clone();
+        let mut secret_used = false;
         for item in &self.items {
             if let Item::Field {
                 id,
@@ -578,13 +584,16 @@ impl Page {
                 ..
             } = item
             {
-                if *of == form
-                    && !name.is_empty()
-                    && kind != "password"
-                    && kind != "checkbox"
-                    && kind != "radio"
-                    && kind != "file"
-                {
+                if *of != form || name.is_empty() {
+                    continue;
+                }
+                if let Some((_, s)) = self.secrets.get(id) {
+                    if !s.allows(&host) {
+                        return Err(format!("a secret in this form may not be sent to {host}"));
+                    }
+                    secret_used = true;
+                    pairs.push((name.clone(), s.value().to_string()));
+                } else if !matches!(kind.as_str(), "password" | "checkbox" | "radio" | "file") {
                     pairs.push((name.clone(), self.values.get(id).unwrap_or(value).clone()));
                 }
             }
@@ -594,13 +603,29 @@ impl Page {
             .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
             .collect::<Vec<_>>()
             .join("&");
-        let base = f.action.split('?').next().unwrap_or(&f.action);
-        Ok(if query.is_empty() {
-            base.to_string()
+        if f.get {
+            if secret_used {
+                return Err("a secret is never put in an address, and this form uses GET".into());
+            }
+            let base = f.action.split('?').next().unwrap_or(&f.action);
+            Ok(Submit::Get(if query.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{query}")
+            }))
         } else {
-            format!("{base}?{query}")
-        })
+            Ok(Submit::Post(f.action.clone(), query))
+        }
     }
+}
+
+/// What a form sends.
+#[derive(Debug)]
+enum Submit {
+    /// Fetch this address.
+    Get(String),
+    /// Send this body (form-encoded) to this address.
+    Post(String, String),
 }
 
 #[derive(Default)]
@@ -612,6 +637,7 @@ struct Tab {
 /// The `browser.*` tools.
 pub struct Browser {
     web: Web,
+    vault: Vault,
     tabs: BTreeMap<(String, String), Tab>,
 }
 
@@ -621,12 +647,25 @@ impl Browser {
     pub fn new(web: Web) -> Self {
         Self {
             web,
+            vault: Vault::default(),
             tabs: BTreeMap::new(),
         }
     }
 
-    fn load(&mut self, who: &Caller<'_>, url: &str) -> Result<String> {
-        let (body, at, html) = self.web.get(who.tenant, url)?;
+    /// The same, and the agent may use these secrets by name (see [`crate::vault`]).
+    #[must_use]
+    pub fn with_vault(mut self, vault: Vault) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    fn load(
+        &mut self,
+        who: &Caller<'_>,
+        url: &str,
+        post: Option<(String, Vec<u8>)>,
+    ) -> Result<String> {
+        let (body, at, html) = self.web.get_with(who.tenant, url, post)?;
         let page = if html {
             read_page(&body, &at)
         } else {
@@ -641,6 +680,7 @@ impl Browser {
                     .collect(),
                 forms: Vec::new(),
                 values: BTreeMap::new(),
+                secrets: BTreeMap::new(),
             }
         };
         let view = page.view();
@@ -701,11 +741,22 @@ impl Application for Browser {
             .requires(&["id"]),
             CapabilitySpec::new(
                 "browser.fill",
-                "Put text in a field by its number",
+                "Put text in a field by its number (value=...), or a secret from the vault (secret=NAME)",
                 Risk::Write,
             )
-            .requires(&["id", "value"]),
+            .requires(&["id"]),
             CapabilitySpec::new("browser.back", "Go back to the page before", Risk::Read),
+            CapabilitySpec::new(
+                "browser.secrets",
+                "List the names of the secrets you may use, and the hosts each may go to (never the values)",
+                Risk::Read,
+            ),
+            CapabilitySpec::new(
+                "browser.send",
+                "Send a form that uses POST by pressing one of its buttons; needs a second person's approval",
+                Risk::Consequential,
+            )
+            .requires(&["id"]),
         ]
     }
 
@@ -717,7 +768,7 @@ impl Application for Browser {
         let text = match call.capability.as_str() {
             "browser.open" => {
                 let url = call.args.get("url").map_or("", String::as_str);
-                self.load(who, url)?
+                self.load(who, url, None)?
             }
             "browser.read" => self.page(who)?.view(),
             "browser.back" => {
@@ -732,39 +783,122 @@ impl Application for Browser {
                 tab.page = Some(prev);
                 view
             }
+            "browser.secrets" => {
+                let names = self.vault.names(who.tenant);
+                if names.is_empty() {
+                    "(no secrets are set up)".to_string()
+                } else {
+                    names
+                        .iter()
+                        .map(|(n, h)| format!("{n} (only for {})", h.join(", ")))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
             "browser.fill" => {
                 let id = id_arg(call)?;
-                let value = call.args.get("value").cloned().unwrap_or_default();
-                if value.len() > MAX_VALUE {
+                let value = call.args.get("value").cloned();
+                let secret = call.args.get("secret").map(String::as_str);
+                if value.is_some() == secret.is_some() {
+                    return Err(Error::Invalid(
+                        "browser: give either value or secret, not both and not neither".into(),
+                    ));
+                }
+                if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE) {
                     return Err(Error::Limit("browser: that value is too long".into()));
                 }
+                let found = match secret {
+                    Some(name) => Some((
+                        name.to_string(),
+                        self.vault.get(who.tenant, name).cloned().ok_or_else(|| {
+                            Error::Invalid(format!("browser: no secret named {name}"))
+                        })?,
+                    )),
+                    None => None,
+                };
                 let page = self.page(who)?;
-                let Some(Item::Field { kind, options, .. }) = page.find(id) else {
+                let Some(Item::Field {
+                    kind,
+                    options,
+                    form,
+                    ..
+                }) = page.find(id)
+                else {
                     return Err(Error::Invalid(format!("browser: {id} is not a field")));
                 };
-                if matches!(kind.as_str(), "password" | "checkbox" | "radio" | "file") {
+                if matches!(kind.as_str(), "checkbox" | "radio" | "file")
+                    || (kind == "password" && found.is_none())
+                {
                     return Err(Error::Invalid(format!(
-                        "browser: {kind} fields are not filled by the agent"
+                        "browser: {kind} fields are not filled by the agent{}",
+                        if kind == "password" {
+                            "; use secret=NAME"
+                        } else {
+                            ""
+                        }
                     )));
                 }
-                if !options.is_empty() && !options.contains(&value) {
-                    return Err(Error::Invalid(format!(
-                        "browser: choose one of: {}",
-                        options.join(" | ")
-                    )));
+                if let Some((name, s)) = found {
+                    // A secret goes only into a form, and only to a host it is meant for.
+                    let host = form
+                        .and_then(|f| page.forms.get(f))
+                        .and_then(|f| Url::parse(&f.action).ok())
+                        .map(|u| u.host)
+                        .ok_or_else(|| {
+                            Error::Invalid("browser: a secret can only go into a form field".into())
+                        })?;
+                    if !s.allows(&host) {
+                        return Err(Error::Denied(format!(
+                            "browser: the secret {name} may not be sent to {host}"
+                        )));
+                    }
+                    page.values.remove(&id);
+                    page.secrets.insert(id, (name, s));
+                } else if let Some(value) = value {
+                    if !options.is_empty() && !options.contains(&value) {
+                        return Err(Error::Invalid(format!(
+                            "browser: choose one of: {}",
+                            options.join(" | ")
+                        )));
+                    }
+                    page.secrets.remove(&id);
+                    page.values.insert(id, value);
                 }
-                page.values.insert(id, value);
                 format!("filled [{id}]")
             }
-            "browser.click" => {
+            "browser.click" | "browser.send" => {
                 let id = id_arg(call)?;
-                let target = {
+                let sending = call.capability == "browser.send";
+                let (target, post) = {
                     let page = self.page(who)?;
                     match page.find(id) {
-                        Some(Item::Link { href, .. }) => href.clone(),
-                        Some(Item::Button { form: Some(f), .. }) => page
-                            .submission(*f)
-                            .map_err(|e| Error::Invalid(format!("browser: {e}")))?,
+                        Some(Item::Link { href, .. }) if !sending => (href.clone(), None),
+                        Some(Item::Button { form: Some(f), .. }) => {
+                            match page
+                                .submission(*f)
+                                .map_err(|e| Error::Invalid(format!("browser: {e}")))?
+                            {
+                                Submit::Get(url) if !sending => (url, None),
+                                Submit::Post(url, body) if sending => (
+                                    url,
+                                    Some((
+                                        "application/x-www-form-urlencoded".to_string(),
+                                        body.into_bytes(),
+                                    )),
+                                ),
+                                Submit::Get(_) => {
+                                    return Err(Error::Invalid(
+                                        "browser: this form uses GET; use browser.click".into(),
+                                    ))
+                                }
+                                Submit::Post(..) => {
+                                    return Err(Error::Invalid(
+                                        "browser: this form uses POST; use browser.send, which needs approval"
+                                            .into(),
+                                    ))
+                                }
+                            }
+                        }
                         Some(Item::Button { form: None, .. }) => {
                             return Err(Error::Invalid(
                                 "browser: that button is not in a form, and scripts do not run"
@@ -776,13 +910,20 @@ impl Application for Browser {
                                 "browser: {id} is a field; use browser.fill"
                             )))
                         }
+                        Some(Item::Link { .. }) => {
+                            return Err(Error::Invalid(
+                                "browser: a link is followed with browser.click".into(),
+                            ))
+                        }
                         _ => return Err(Error::Invalid(format!("browser: there is no item {id}"))),
                     }
                 };
-                self.load(who, &target)?
+                self.load(who, &target, post)?
             }
             other => return Err(Error::NotFound(format!("capability {other}"))),
         };
+        // Nothing a page says back may carry a secret to the agent.
+        let text = self.vault.scrub(who.tenant, &text);
         Ok(Output {
             text,
             artifacts: Vec::new(),
@@ -909,12 +1050,20 @@ mod tests {
     fn a_get_form_is_built_from_its_fields_and_a_post_form_is_refused() {
         let mut p = read_page(PAGE, &base());
         p.values.insert(2, "rust & go".into());
-        let url = p.submission(0).unwrap();
+        let Ok(Submit::Get(url)) = p.submission(0) else {
+            panic!("form 1 uses GET")
+        };
         assert_eq!(
             url,
             "https://example.com/search?src=home+page&q=rust+%26+go&kind=b"
         );
-        assert!(p.submission(1).unwrap_err().contains("POST"));
+        let Ok(Submit::Post(to, body)) = p.submission(1) else {
+            panic!("form 2 uses POST")
+        };
+        assert_eq!(
+            (to.as_str(), body.as_str()),
+            ("https://example.com/buy", "item=x")
+        );
         assert!(p.submission(7).is_err());
     }
 
@@ -932,6 +1081,13 @@ mod tests {
     }
 
     fn serve(responses: Vec<String>) -> u16 {
+        serve_log(responses).0
+    }
+
+    /// Like `serve`, and also returns every request the server received, as text.
+    fn serve_log(responses: Vec<String>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -939,16 +1095,15 @@ mod tests {
                 let Ok((mut s, _)) = l.accept() else { return };
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).unwrap_or(0);
-                let first = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let body = r.replace("{REQ}", &first);
+                let whole = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = whole.lines().next().unwrap_or("").to_string();
+                let sent = whole.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(whole);
+                let body = r.replace("{REQ}", &first).replace("{BODY}", &sent);
                 let _ = s.write_all(html(&body).as_bytes());
             }
         });
-        port
+        (port, seen)
     }
 
     fn html(body: &str) -> String {
@@ -1047,6 +1202,105 @@ mod tests {
         assert!(
             other.invoke_as(&who, &call).is_err(),
             "another tenant has no list"
+        );
+    }
+
+    const LOGIN: &str = r#"<title>Login</title><form action="/login" method="post">
+        <input name="user"><input type="password" name="pw"><button>Sign in</button></form>
+        <form action="/q" method="get"><input type="password" name="k"><button>Look</button></form>"#;
+
+    fn vault_browser(hosts: &str) -> Browser {
+        let v = Vault::parse(&format!("acme pw {hosts} s3cretvalue")).unwrap();
+        Browser::new(Web::new(Web::parse_allow("acme 127.0.0.1").unwrap()).loopback()).with_vault(v)
+    }
+
+    #[test]
+    fn a_secret_is_sent_by_name_never_shown_and_only_with_approval_to_send() {
+        let (port, seen) = serve_log(vec![
+            LOGIN.to_string(),
+            "<title>In</title><p>welcome, you sent {BODY}</p>".to_string(),
+        ]);
+        let mut b = vault_browser("127.0.0.1");
+        assert!(run(&mut b, "browser.secrets", &[])
+            .unwrap()
+            .contains("pw (only for 127.0.0.1)"));
+        assert!(!run(&mut b, "browser.secrets", &[])
+            .unwrap()
+            .contains("s3cret"));
+        run(
+            &mut b,
+            "browser.open",
+            &[("url", &format!("http://127.0.0.1:{port}/"))],
+        )
+        .unwrap();
+        // The agent may not type a password itself, only name a secret.
+        assert!(run(&mut b, "browser.fill", &[("id", "2"), ("value", "guess")]).is_err());
+        run(&mut b, "browser.fill", &[("id", "1"), ("value", "ann")]).unwrap();
+        run(&mut b, "browser.fill", &[("id", "2"), ("secret", "pw")]).unwrap();
+        let v = run(&mut b, "browser.read", &[]).unwrap();
+        assert!(v.contains("(secret pw)") && !v.contains("s3cret"), "{v}");
+        // A POST form needs browser.send, not click.
+        let e = run(&mut b, "browser.click", &[("id", "3")]).unwrap_err();
+        assert!(e.to_string().contains("browser.send"), "{e}");
+        let v = run(&mut b, "browser.send", &[("id", "3")]).unwrap();
+        // The server got the real value; what comes back to the agent has it removed.
+        assert!(
+            seen.lock().unwrap()[1].contains("user=ann&pw=s3cretvalue"),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert!(
+            v.contains("welcome") && v.contains("[secret pw]") && !v.contains("s3cret"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn a_secret_stays_off_the_wrong_host_the_wrong_form_and_the_address_bar() {
+        let port = serve(vec![LOGIN.to_string()]);
+        // Meant for another host: refused when named, before anything is sent.
+        let mut b = vault_browser("bank.example.com");
+        run(
+            &mut b,
+            "browser.open",
+            &[("url", &format!("http://127.0.0.1:{port}/"))],
+        )
+        .unwrap();
+        let e = run(&mut b, "browser.fill", &[("id", "2"), ("secret", "pw")]).unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        let mut b = vault_browser("127.0.0.1");
+        let port = serve(vec![LOGIN.to_string()]);
+        run(
+            &mut b,
+            "browser.open",
+            &[("url", &format!("http://127.0.0.1:{port}/"))],
+        )
+        .unwrap();
+        // Both or neither of value and secret, and only a name that exists.
+        assert!(run(
+            &mut b,
+            "browser.fill",
+            &[("id", "2"), ("secret", "pw"), ("value", "x")]
+        )
+        .is_err());
+        assert!(run(&mut b, "browser.fill", &[("id", "2")]).is_err());
+        assert!(run(&mut b, "browser.fill", &[("id", "2"), ("secret", "nope")]).is_err());
+        // Into a GET form it would end up in the address: filling works, sending is refused.
+        run(&mut b, "browser.fill", &[("id", "4"), ("secret", "pw")]).unwrap();
+        let e = run(&mut b, "browser.click", &[("id", "5")]).unwrap_err();
+        assert!(e.to_string().contains("never put in an address"), "{e}");
+        // Another tenant has no such secret.
+        let who = Caller {
+            tenant: "beta",
+            user: "bo",
+        };
+        let call = Call {
+            capability: "browser.secrets".into(),
+            args: BTreeMap::new(),
+        };
+        assert_eq!(
+            b.invoke_as(&who, &call).unwrap().text,
+            "(no secrets are set up)"
         );
     }
 }
