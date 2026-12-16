@@ -712,7 +712,7 @@ impl<B: Backend> Server<B> {
                 ],
             );
         }
-        let agent_path = req.path.starts_with("/v1/agent/");
+        let agent_path = req.path.starts_with("/v1/agent/") || req.path == "/mcp";
         let known = agent_path
             || req.path.starts_with("/v1/models/")
             || matches!(
@@ -2187,6 +2187,158 @@ mod tests {
             0,
         );
         assert_eq!(st, 403, "{t}");
+    }
+
+    /// One request to `/mcp`, with the session header when there is one.
+    fn mcp(
+        s: &Server<Echo>,
+        method: &str,
+        key: Option<&str>,
+        sid: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let auth = key
+            .map(|k| format!("Authorization: Bearer {k}\r\n"))
+            .unwrap_or_default();
+        let session = sid
+            .map(|v| format!("Mcp-Session-Id: {v}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "{method} /mcp HTTP/1.1\r\n{auth}{session}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut d = Duplex {
+            input: Cursor::new(raw.into_bytes()),
+            out: Vec::new(),
+        };
+        s.handle(&mut d, 0);
+        let text = String::from_utf8(d.out).unwrap();
+        let status = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    fn mcp_session(s: &Server<Echo>, key: &str) -> String {
+        let (st, t) = mcp(
+            s,
+            "POST",
+            Some(key),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        );
+        assert_eq!(st, 200, "{t}");
+        t.lines()
+            .find_map(|l| l.strip_prefix("Mcp-Session-Id: "))
+            .expect("a session id header")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn an_mcp_client_lists_and_calls_the_governed_tools() {
+        let s = agent_server();
+        let sid = mcp_session(&s, "sk-ann");
+        let (st, t) = mcp(
+            &s,
+            "POST",
+            Some("sk-ann"),
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert_eq!(st, 202, "{t}");
+        let (st, t) = mcp(
+            &s,
+            "POST",
+            Some("sk-ann"),
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        );
+        assert_eq!(st, 200, "{t}");
+        let body = body_of(&t);
+        assert!(
+            body.contains("notes.list") && body.contains("notes.delete"),
+            "{body}"
+        );
+        assert!(body.contains("\"destructiveHint\":true"), "{body}");
+        let (st, t) = mcp(
+            &s,
+            "POST",
+            Some("sk-ann"),
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notes.list","arguments":{}}}"#,
+        );
+        assert_eq!(st, 200, "{t}");
+        assert!(
+            body_of(&t).contains("ran notes.list") && body_of(&t).contains("\"isError\":false"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn an_mcp_call_that_needs_approval_is_held_until_a_different_person_decides() {
+        let s = agent_server();
+        let sid = mcp_session(&s, "sk-ann");
+        let (st, t) = mcp(
+            &s,
+            "POST",
+            Some("sk-ann"),
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notes.delete","arguments":{}}}"#,
+        );
+        assert_eq!(st, 200, "{t}");
+        let v = json::parse(body_of(&t)).unwrap();
+        let text = v
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| match c {
+                Value::Arr(a) => a.first(),
+                _ => None,
+            })
+            .and_then(|c| c.str("text"))
+            .unwrap_or("")
+            .to_string();
+        assert!(text.contains("Held for approval"), "{text}");
+        let aid = text
+            .split("approval id ")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .expect("an approval id")
+            .to_string();
+        // The person who asked cannot approve it; someone else can, and then it runs.
+        let path = format!("/v1/agent/approvals/{aid}/decision");
+        let own = r#"{"approve":true,"role":"approver","approver":"ann"}"#;
+        assert_eq!(call(&s, "POST", &path, Some("sk-ann"), own, 0).0, 403);
+        let by_bob = r#"{"approve":true,"role":"approver","approver":"bob"}"#;
+        let (st, t) = call(&s, "POST", &path, Some("sk-bob"), by_bob, 0);
+        assert_eq!(st, 200, "{t}");
+        assert!(t.contains("ran notes.delete"), "{t}");
+    }
+
+    #[test]
+    fn mcp_needs_a_key_a_session_and_keeps_sessions_apart() {
+        let s = agent_server();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        assert_eq!(mcp(&s, "POST", None, None, init).0, 401);
+        assert_eq!(mcp(&s, "POST", Some("sk-plain"), None, init).0, 403);
+        assert_eq!(mcp(&s, "GET", Some("sk-ann"), None, "").0, 405);
+        let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        assert_eq!(
+            mcp(&s, "POST", Some("sk-ann"), None, ping).0,
+            400,
+            "no session header"
+        );
+        let sid = mcp_session(&s, "sk-ann");
+        assert_eq!(mcp(&s, "POST", Some("sk-ann"), Some(&sid), ping).0, 200);
+        // Another person, and another tenant, cannot use ann's session.
+        assert_eq!(mcp(&s, "POST", Some("sk-bob"), Some(&sid), ping).0, 404);
+        assert_eq!(mcp(&s, "POST", Some("sk-dan"), Some(&sid), ping).0, 404);
+        assert_eq!(mcp(&s, "POST", Some("sk-ann"), Some("a%22b"), ping).0, 404);
+        // Bad JSON is a protocol error inside a 200, as JSON-RPC wants.
+        let (st, t) = mcp(&s, "POST", Some("sk-ann"), Some(&sid), "{oops");
+        assert!(st == 200 && body_of(&t).contains("-32700"), "{t}");
     }
 
     #[test]

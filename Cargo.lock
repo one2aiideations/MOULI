@@ -2716,6 +2716,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouli-mcp"
+version = "0.1.0"
+dependencies = [
+ "mouli-systems",
+]
+
+[[package]]
 name = "mouli-neuro"
 version = "0.1.0"
 
@@ -2778,6 +2785,7 @@ dependencies = [
  "mouli-http",
  "mouli-interface",
  "mouli-llm",
+ "mouli-mcp",
  "mouli-sandbox",
  "mouli-systems",
  "mouli-web",
