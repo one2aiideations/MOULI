@@ -221,6 +221,8 @@ pub struct Server<B: Backend> {
     log: Option<Mutex<std::fs::File>>,
     cfg: Config,
     backend: Arc<Mutex<B>>,
+    /// The model names, read once: listing them must not wait for an answer in progress.
+    model_names: Vec<String>,
     gate: Arc<Gate>,
     metrics: Arc<Metrics>,
     usage: crate::usage::Usage,
@@ -453,6 +455,7 @@ impl<B: Backend> Server<B> {
             metrics: Arc::new(Metrics::default()),
             usage: crate::usage::Usage::new(cfg.daily_tokens),
             cfg,
+            model_names: backend.models(),
             backend: Arc::new(Mutex::new(backend)),
             agent: None,
             fit: None,
@@ -756,7 +759,7 @@ impl<B: Backend> Server<B> {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p.starts_with("/v1/models/") => {
                 let id = &p["/v1/models/".len()..];
-                let names = self.backend.lock().map(|b| b.models()).unwrap_or_default();
+                let names = self.model_names.clone();
                 if names.iter().any(|n| n == id) {
                     let body = json::obj(vec![
                         ("id", json::s(id)),
@@ -769,7 +772,7 @@ impl<B: Backend> Server<B> {
                 }
             }
             ("GET", "/v1/models") => {
-                let names = self.backend.lock().map(|b| b.models()).unwrap_or_default();
+                let names = self.model_names.clone();
                 let data = names
                     .iter()
                     .map(|n| {
@@ -809,7 +812,7 @@ impl<B: Backend> Server<B> {
                 None => reply(w, 404, "not_found", "this server does not report fit", &[]),
             },
             ("GET", "/metrics") => {
-                let models = self.backend.lock().map_or(0, |b| b.models().len());
+                let models = self.model_names.len();
                 let text = self.metrics.render(self.gate.waiting(), models);
                 http::write_response(
                     w,
@@ -2926,6 +2929,18 @@ mod tests {
             Echo,
         );
         assert_eq!(call(&off, "GET", "/", None, "", 0).0, 404);
+    }
+
+    #[test]
+    fn the_model_list_and_metrics_do_not_wait_for_an_answer_in_progress() {
+        let keys = KeyStore::parse("").unwrap();
+        let mut s = Server::new(keys, Config::default(), Echo);
+        s.allow_without_key();
+        // Hold the backend as a long generation would.
+        let _busy = s.backend.lock().unwrap();
+        let (st, t) = call(&s, "GET", "/v1/models", None, "", 0);
+        assert_eq!(st, 200, "{t}");
+        assert_eq!(call(&s, "GET", "/metrics", None, "", 0).0, 200);
     }
 
     #[test]
