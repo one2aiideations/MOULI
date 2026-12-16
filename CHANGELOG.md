@@ -6,6 +6,7 @@ Numbers in brackets are pull requests.
 ## Unreleased
 
 ### Studio suite
+- Project is wired into the OS: `mouli-apps` has a Project application (`project.add`, `project.task.add/list/move/depend`, `project.board`, `project.schedule`, `project.progress`) behind the governed gate. `mouli-project` drops `uuid` and `chrono` and puts axum, reqwest, rusqlite and tokio behind a default `server` feature, so the OS uses a serde-only core. Ids are now 16 hex digits that differ from the first digits.
 - The suite no longer carries its own governance: its approval, audit, capability, identity, undo, graph, agent and model-chat modules are archived (outside the repo) and the OS owns that through `mouli-interface`. The suite's chat panel is managed from the OS: `mouli_apps::suite_chat` decides what Ask (read), Edit (read and write) and Agent (all, consequential calls held for approval) may call, and runs every call through the workspace gate.
 - `mouli-system` (an egui inventory app) is folded into `mouli-utility::inventory`: processes, disks, network counters and a JSON health report, read-only, from `/proc`, with no graphics, chrono or serde dependency. The crate is removed.
 - The Sheet and Studio applications (`mouli-apps`, `mouli-device`) now edit the suite's workbook and document. Documents are saved as `document.docx`; an empty document is no file. `mouli-sheet` and `mouli-studio` are removed, their work lives in the suite.

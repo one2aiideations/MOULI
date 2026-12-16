@@ -14,6 +14,8 @@ mod crm;
 #[cfg(feature = "office")]
 mod player;
 #[cfg(feature = "office")]
+pub mod project;
+#[cfg(feature = "office")]
 mod sheet;
 #[cfg(feature = "office")]
 mod store;
@@ -33,6 +35,8 @@ pub use code::{ChangedFile, CodeApp, CodeState, PatchError, SharedCode, Stage, V
 pub use crm::{Clock, CrmApp, SharedCrm};
 #[cfg(feature = "office")]
 pub use player::{PlayerApp, SharedPlayer};
+#[cfg(feature = "office")]
+pub use project::{ProjectApp, SharedProject};
 #[cfg(feature = "office")]
 pub use sheet::{range_text, SharedBook, SheetApp};
 #[cfg(feature = "office")]
@@ -75,6 +79,17 @@ pub fn register_crm(ws: &mut Workspace, tenant: &str, clock: Clock) -> Result<Sh
     let crm = CrmApp::new_crm();
     ws.register_app(Box::new(CrmApp::new(crm.clone(), tenant, clock)))?;
     Ok(crm)
+}
+
+/// Creates the Project application and registers it with `ws`.
+///
+/// # Errors
+/// The registry's error when a capability name is taken.
+#[cfg(feature = "office")]
+pub fn register_project(ws: &mut Workspace) -> Result<SharedProject> {
+    let store = ProjectApp::new_store();
+    ws.register_app(Box::new(ProjectApp::new(store.clone())))?;
+    Ok(store)
 }
 
 /// Creates the Code application and registers it with `ws`. Choose the project folder with

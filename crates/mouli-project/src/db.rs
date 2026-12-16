@@ -44,7 +44,7 @@ impl Db {
             .execute(
                 "INSERT INTO mouli_state (id, payload, updated_at) VALUES (1, ?1, ?2)
                  ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
-                params![payload, chrono::Utc::now().to_rfc3339()],
+                params![payload, crate::model::timestamp()],
             )
             .map_err(storage)?;
         Ok(())

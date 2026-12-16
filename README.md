@@ -84,7 +84,7 @@ Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers s
 | `mouli-apps` | Sheet, Studio, CRM and Code as governed capabilities |
 | `mouli-studio-suite` | The creator suite: word, spreadsheet, charts, presentation, PDF, image, database. Its workbook and document are what the Sheet and Studio applications edit. |
 | `mouli-code` | Unified-diff engine, patch policy, atomic apply and exact rollback |
-| `mouli-project` | Project management: tasks, dependencies, critical path, kanban |
+| `mouli-project` | Project management: tasks, dependencies, critical path, kanban. The model and schedule need only serde; the server, SQLite and assistant call are the `server` feature. The OS Project application (`mouli-apps`) uses the core. |
 | `mouli-mail`, `mouli-web` | Mail server, browser agent layer |
 | `mouli-business` | Business in one crate, one feature each: `crm` (leads, pipeline with approvals, cases, renewals, consent), `ops` (the ERP engine: sales, procurement, inventory, manufacturing, HR, projects), `biz` (local-first CRM/ERP monolith), `service` (agentic HTTP service). Commands `mouli-ops`, `mouli-biz`, `mouli-business`. |
 | `mouli-data` | Data application |

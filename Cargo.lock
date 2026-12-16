@@ -2542,6 +2542,7 @@ dependencies = [
  "mouli-code",
  "mouli-interface",
  "mouli-player",
+ "mouli-project",
  "mouli-studio-suite",
  "tempfile",
 ]
@@ -2733,7 +2734,6 @@ name = "mouli-project"
 version = "0.1.0"
 dependencies = [
  "axum",
- "chrono",
  "eframe",
  "http-body-util",
  "reqwest",
@@ -2744,7 +2744,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

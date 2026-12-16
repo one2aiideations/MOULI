@@ -8,10 +8,16 @@
 //! * [`api`]: local REST API (axum); every change is saved.
 //! * [`ai`]: OpenAI-compatible assistant call with an explicit remote-consent gate.
 //! * `gui` (feature `gui`): native desktop UI.
+//!
+//! `db`, `api` and `ai` are in the default feature `server`; without it the crate is just the
+//! model and schedule (serde only), which is what the OS applications use.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "server")]
 pub mod ai;
+#[cfg(feature = "server")]
 pub mod api;
+#[cfg(feature = "server")]
 pub mod db;
 pub mod model;
 pub mod schedule;
