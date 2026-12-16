@@ -2806,6 +2806,7 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "miniz_oxide 0.8.9",
+ "mouli-interface",
  "png 0.17.16",
 ]
 

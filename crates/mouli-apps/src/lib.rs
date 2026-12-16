@@ -19,6 +19,8 @@ mod sheet;
 mod store;
 #[cfg(feature = "office")]
 mod studio;
+#[cfg(feature = "office")]
+pub mod suite_chat;
 
 use mouli_interface::{Result, Workspace};
 #[cfg(feature = "office")]
