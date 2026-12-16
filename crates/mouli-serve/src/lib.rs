@@ -33,4 +33,5 @@ pub mod tools;
 pub mod ui;
 pub mod upstream;
 pub mod usage;
+pub mod vault;
 pub mod web;
