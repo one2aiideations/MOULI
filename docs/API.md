@@ -51,7 +51,7 @@ lands in a hash-chained audit log (`--state DIR`).
 | Call | What it does |
 |---|---|
 | `POST /v1/agent/sessions` | Opens a session: `{"events":[{"event":"session","session":"ses-000001"}]}`. |
-| `POST /v1/agent/sessions/{id}/messages` | `{"text":"..."}`: chat, or `/capability key=value ...` to call a tool (`files.write`, `files.read`, `files.list`, `files.delete`, `web.fetch`). Replies are `output`, `approval` (waiting for someone else) or `error` events. |
+| `POST /v1/agent/sessions/{id}/messages` | `{"text":"..."}`: chat, or `/capability key=value ...` to call a tool (`files.write`, `files.read`, `files.list`, `files.delete`, `web.fetch`, `browser.open`, `browser.click`, `browser.fill`). Replies are `output`, `approval` (waiting for someone else) or `error` events. |
 | `GET /v1/agent/sessions/{id}/history` | The conversation so far. |
 | `POST /v1/agent/approvals/{id}/decision` | `{"approve":true}` by a person with the approver role who is not the requester. |
 | `POST /v1/agent/jobs`, `GET /v1/agent/jobs`, `DELETE /v1/agent/jobs/{id}` | Scheduled jobs that run as the person. |

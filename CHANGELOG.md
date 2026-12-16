@@ -17,6 +17,7 @@ Numbers in brackets are pull requests.
 - A built-in chat page at `/` (#105), `--help` and `--version` (#118), `healthcheck` and a Docker
   `HEALTHCHECK` (#117), a polite stop on SIGTERM/SIGINT (#113).
 - `--slots N`: answer several requests at once, decoded together in one pass over the weights (15.6 vs 10.1 tokens/s in all for four at once on a laptop), identical answers; a 16-bit key/value cache (#133) and `POST /v1/embeddings` (#124).
+- `browser.*` tools (open, read, click, fill, back): a web page as numbered data items, not a window. It goes through the `web.fetch` client (host list, public addresses, redirects re-checked), runs no script, and marks every view as data, not instructions.
 - `--sandbox` (new crate `mouli-sandbox`, Landlock): after start the server can write only in `--files` and `--state`.
 - `--upstream` and `--fallback`: other OpenAI-style servers as models, with a circuit breaker (#129);
   `--cors-origin` for web pages (#125).
