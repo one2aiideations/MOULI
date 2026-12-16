@@ -6,6 +6,7 @@ Numbers in brackets are pull requests.
 ## Unreleased
 
 ### Studio suite
+- `mouli-system` (an egui inventory app) is folded into `mouli-utility::inventory`: processes, disks, network counters and a JSON health report, read-only, from `/proc`, with no graphics, chrono or serde dependency. The crate is removed.
 - The Sheet and Studio applications (`mouli-apps`, `mouli-device`) now edit the suite's workbook and document. Documents are saved as `document.docx`; an empty document is no file. `mouli-sheet` and `mouli-studio` are removed, their work lives in the suite.
 - The spreadsheet formula engine now handles ranges (`SUM(A1:A3)`), `&`, `%`, `^`, text comparison, `IFERROR`, `AND`/`OR`/`NOT`, `LEN`, `UPPER`/`LOWER`, `SQRT`, `PMT`, `CONCAT`/`TEXTJOIN` and reads other sheets (`Budget!A1`, `'My Sheet'!A1:B2`). It is the `mouli-sheet` engine moved in, so that crate can go.
 - The workbook keeps what was typed (`raw`, `set_input`), has named ranges that formulas can use (`SUM(rates)`) and an active sheet, so the OS apps can move over from `mouli-sheet`.

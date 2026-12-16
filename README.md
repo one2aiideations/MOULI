@@ -87,7 +87,8 @@ Open `http://127.0.0.1:8080/` for a built-in chat page (paste the key; answers s
 | `mouli-project` | Project management: tasks, dependencies, critical path, kanban |
 | `mouli-mail`, `mouli-web` | Mail server, browser agent layer |
 | `mouli-business` | Business in one crate, one feature each: `crm` (leads, pipeline with approvals, cases, renewals, consent), `ops` (the ERP engine: sales, procurement, inventory, manufacturing, HR, projects), `biz` (local-first CRM/ERP monolith), `service` (agentic HTTP service). Commands `mouli-ops`, `mouli-biz`, `mouli-business`. |
-| `mouli-data`, `mouli-system` | Data and control-centre applications |
+| `mouli-data` | Data application |
+| `mouli-utility` | System functions: network, Wi-Fi, time, hardware, disks, power, and the read-only `inventory` (processes, disks, network, health report) that replaced `mouli-system` |
 
 ## Screens and desktop
 
