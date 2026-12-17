@@ -234,6 +234,35 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/AgentEvents'}
         '404': {$ref: '#/components/responses/Error'}
+  /mcp:
+    post:
+      summary: The agent's tools over MCP (JSON-RPC 2.0), with `--agent`
+      description: >
+        Methods: `initialize` (returns the session id in the `Mcp-Session-Id` header; send it on every
+        later request), `ping`, `tools/list`, `tools/call`. Same key and same gateway as /v1/agent: roles,
+        approval and audit apply. Answers are plain JSON, so GET is 405.
+      parameters:
+        - {name: Mcp-Session-Id, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: {type: string, example: '2.0'}
+                id: {}
+                method: {type: string, example: tools/call}
+                params: {type: object}
+      responses:
+        '200':
+          description: A JSON-RPC response
+          content:
+            application/json:
+              schema: {type: object}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     bearer:

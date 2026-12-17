@@ -39,6 +39,7 @@ Numbers in brackets are pull requests.
 - `--secrets FILE`: secrets the agent uses by name (`browser.fill secret=NAME`) without seeing them: tied to hosts, sent only in POST forms through `browser.send` (needs a second person's approval), removed from what pages echo back. The vault file must be `chmod 600`.
 - `--egress-log FILE`: one line for every outbound web request (time, tenant, method, host, result), refusals included, never the path or body.
 - `DELETE /v1/agent/sessions/{id}` closes a session (sessions used to stay until restart), and a person may have 32 open at once.
+- `POST /mcp`: the governed tools over the Model Context Protocol (new crate `mouli-mcp`, written from the public spec). Any MCP client lists and calls the same tools under the same roles, approvals and audit; the gateway gained `tools` and `call` operations.
 - `--sandbox` (new crate `mouli-sandbox`, Landlock): after start the server can write only in `--files` and `--state`.
 - `--upstream` and `--fallback`: other OpenAI-style servers as models, with a circuit breaker (#129);
   `--cors-origin` for web pages (#125).

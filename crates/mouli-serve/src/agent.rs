@@ -155,7 +155,7 @@ pub const MAX_SESSIONS: usize = 32;
 
 /// The running agent: a thread that owns the gateway, and the record of who owns which session.
 pub struct Agent {
-    guards: crate::guard::Guards,
+    pub(crate) guards: crate::guard::Guards,
     tx: Mutex<Sender<Msg>>,
     owners: Arc<Mutex<Owners>>,
     jobs: Arc<Mutex<Jobs>>,
@@ -168,7 +168,7 @@ fn unix_now() -> u64 {
 }
 
 /// Session and approval ids in a path: plain characters only, so they can never alter a request.
-fn plain_id(s: &str) -> bool {
+pub(crate) fn plain_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
@@ -360,7 +360,11 @@ impl Agent {
         }
     }
 
-    fn submit(&self, line: String, owner: Option<(String, String)>) -> Option<Receiver<String>> {
+    pub(crate) fn submit(
+        &self,
+        line: String,
+        owner: Option<(String, String)>,
+    ) -> Option<Receiver<String>> {
         let (out, rx) = mpsc::channel();
         self.tx
             .lock()
@@ -385,7 +389,7 @@ impl Agent {
         })
     }
 
-    fn owns(&self, sid: &str, who: &Identity) -> bool {
+    pub(crate) fn owns(&self, sid: &str, who: &Identity) -> bool {
         self.owners.lock().is_ok_and(|o| {
             o.get(sid)
                 .is_some_and(|(t, u)| *t == who.tenant && *u == who.user)
@@ -397,6 +401,9 @@ impl Agent {
     /// # Errors
     /// I/O errors from the stream.
     pub fn route<W: Write>(&self, w: &mut W, req: &Request, who: &Identity) -> std::io::Result<()> {
+        if req.path == "/mcp" {
+            return crate::mcp::route(self, w, req, who);
+        }
         let rest = req.path.strip_prefix("/v1/agent/").unwrap_or("");
         let seg: Vec<&str> = rest.split('/').collect();
         let fail = |w: &mut W, kind: &str, msg: &str| {
@@ -781,7 +788,7 @@ fn failure_text(events: &[Value]) -> String {
     text.chars().take(MAX_RESULT).collect()
 }
 
-fn collect(rx: &Receiver<String>) -> Vec<String> {
+pub(crate) fn collect(rx: &Receiver<String>) -> Vec<String> {
     let mut v = Vec::new();
     while let Ok(l) = rx.recv_timeout(EVENT_WAIT) {
         v.push(l);

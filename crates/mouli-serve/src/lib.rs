@@ -4,6 +4,7 @@
 //! - [`auth`]: API keys, stored only as hashes.
 //! - [`api`]: routes, validation, rate limits, streaming; works with any [`api::Backend`].
 //! - [`agent`]: the governed gateway behind HTTP, as the person each key stands for.
+//! - [`mcp`]: the same governed tools over the Model Context Protocol, at `POST /mcp`.
 //! - [`store`]: the agent's saved state (sessions, owners, approvals, audit chain).
 //! - [`tools`]: what the agent can call (a per-tenant file store).
 //! - [`engine`]: the real backend, `mouli-llm` over a folder of GGUF models.
@@ -27,6 +28,7 @@ pub mod health;
 pub mod http;
 pub mod jobs;
 pub mod jsonmode;
+pub mod mcp;
 pub mod metrics;
 pub mod pull;
 pub mod store;

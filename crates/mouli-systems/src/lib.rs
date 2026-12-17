@@ -56,6 +56,8 @@ pub mod gateway {
         //! | `say`     | `tenant`, `session`, `text`                     | `delta`*, `done` / `output` / `approval` |
         //! | `decide`  | `tenant`, `approval`, `approver`, `role`, `approve` | `output` / `refused` / `delta`*, `done` |
         //! | `history` | `tenant`, `session`                             | `history`                               |
+        //! | `tools`   | -                                               | `tools` (name, about, risk, required)   |
+        //! | `call`    | `tenant`, `session`, `capability`, `args`       | `output` / `approval`                   |
         //! | `help`    | -                                               | `help`                                  |
         //!
         //! Failures are a single `error` event with a `kind` (`invalid`, `denied`, `not_found`,
@@ -157,6 +159,60 @@ pub mod gateway {
                         out("help", vec![("capabilities", Value::Arr(items))]);
                         Ok(())
                     }
+                    Some("tools") => {
+                        let items = self
+                            .workspace
+                            .capability_specs()
+                            .into_iter()
+                            .map(|c| {
+                                let risk = match c.risk {
+                                    mouli_interface::Risk::Read => "read",
+                                    mouli_interface::Risk::Write => "write",
+                                    mouli_interface::Risk::Consequential => "consequential",
+                                };
+                                let required = c.required.iter().map(|a| s(a)).collect();
+                                obj(vec![
+                                    ("name", s(&c.name)),
+                                    ("about", s(&c.description)),
+                                    ("risk", s(risk)),
+                                    ("required", Value::Arr(required)),
+                                ])
+                            })
+                            .collect();
+                        out("tools", vec![("capabilities", Value::Arr(items))]);
+                        Ok(())
+                    }
+                    Some("call") => (|| {
+                        let tenant = field("tenant").map_err(Error::Invalid)?;
+                        let sid = field("session").map_err(Error::Invalid)?;
+                        let capability = field("capability").map_err(Error::Invalid)?;
+                        let mut args = std::collections::BTreeMap::new();
+                        match req.get("args") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::Obj(members)) => {
+                                for (k, v) in members {
+                                    let text = match v {
+                                        Value::Str(x) => x.clone(),
+                                        Value::Num(n) => n.to_string(),
+                                        Value::Bool(b) => b.to_string(),
+                                        _ => {
+                                            return Err(Step::Fail(Error::Invalid(format!(
+                                            "argument '{k}' must be text, a number or true/false"
+                                        ))))
+                                        }
+                                    };
+                                    args.insert(k.clone(), text);
+                                }
+                            }
+                            Some(_) => {
+                                return Err(Step::Fail(Error::Invalid(
+                                    "'args' must be an object".into(),
+                                )))
+                            }
+                        }
+                        let reply = self.workspace.call(tenant, sid, capability, args)?;
+                        self.finish(tenant, sid, reply, &mut out)
+                    })(),
                     Some("open") => (|| {
                         let sid = self
                             .workspace
@@ -435,6 +491,60 @@ pub mod gateway {
                     &format!(r#"{{"op":"history","tenant":"t1","session":"{sid}"}}"#),
                 );
                 assert_eq!(after[0].str("event"), Some("error"));
+            }
+
+            #[test]
+            fn tools_lists_risk_and_call_takes_structured_arguments() {
+                let mut g = gw();
+                let ev = run(&mut g, r#"{"op":"tools"}"#);
+                assert_eq!(ev[0].str("event"), Some("tools"));
+                let Some(Value::Arr(items)) = ev[0].get("capabilities") else {
+                    panic!("no capabilities")
+                };
+                let risk = |name: &str| {
+                    items
+                        .iter()
+                        .find(|c| c.str("name") == Some(name))
+                        .and_then(|c| c.str("risk"))
+                };
+                assert_eq!(risk("notes.list"), Some("read"));
+                assert_eq!(risk("notes.delete"), Some("consequential"));
+                let sid = open(&mut g, "t1");
+                // Quotes and spaces in a value reach the capability as they are.
+                let ev = run(
+                    &mut g,
+                    &format!(
+                        r#"{{"op":"call","tenant":"t1","session":"{sid}","capability":"notes.list","args":{{"q":"a \"b\" c","n":3,"on":true}}}}"#
+                    ),
+                );
+                assert_eq!(ev[0].str("event"), Some("output"), "{ev:?}");
+                // The same gate applies: a consequential call is held.
+                let ev = run(
+                    &mut g,
+                    &format!(
+                        r#"{{"op":"call","tenant":"t1","session":"{sid}","capability":"notes.delete"}}"#
+                    ),
+                );
+                assert_eq!(ev[0].str("event"), Some("approval"));
+                // Other tenants, unknown tools and nested arguments are refused.
+                for line in [
+                    format!(
+                        r#"{{"op":"call","tenant":"t2","session":"{sid}","capability":"notes.list"}}"#
+                    ),
+                    format!(
+                        r#"{{"op":"call","tenant":"t1","session":"{sid}","capability":"nope.x"}}"#
+                    ),
+                    format!(
+                        r#"{{"op":"call","tenant":"t1","session":"{sid}","capability":"notes.list","args":{{"a":[1]}}}}"#
+                    ),
+                    format!(
+                        r#"{{"op":"call","tenant":"t1","session":"{sid}","capability":"notes.list","args":"x"}}"#
+                    ),
+                    format!(r#"{{"op":"call","tenant":"t1","session":"{sid}"}}"#),
+                ] {
+                    let ev = run(&mut g, &line);
+                    assert_eq!(ev[0].str("event"), Some("error"), "{line}");
+                }
             }
 
             #[test]

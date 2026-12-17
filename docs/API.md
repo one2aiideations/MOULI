@@ -63,6 +63,31 @@ lands in a hash-chained audit log (`--state DIR`).
 `examples/governed.sh` runs the whole story, including a tampered audit log that stops the server
 from starting.
 
+## The same tools over MCP (`POST /mcp`, with `--agent`)
+
+Any client that speaks the [Model Context Protocol](https://modelcontextprotocol.io) can use the
+agent's tools: an assistant, an editor, an agent framework. Use the same API key as for
+`/v1/agent/`; the client is that person, and each call goes through the same gateway (roles,
+approval, audit).
+
+- Send JSON-RPC 2.0 messages with `POST /mcp`. `initialize` opens a session and returns its id in
+  the `Mcp-Session-Id` header; send that header on every later request. A missing header is `400`;
+  another person's session is `404` (start again with `initialize`).
+- Offered: `initialize`, `ping`, `tools/list`, `tools/call`. Resources, prompts, sampling and batches
+  are not. Answers are plain JSON, so `GET` is `405`.
+- Each capability is a tool with the same name (`files.write`, `notes.delete`, ...). Arguments are
+  text. A tool that only reads is marked `readOnlyHint`; one that cannot be undone is marked
+  `destructiveHint` and waits for a second person: the result says it is held and gives the approval
+  id, and the approver decides it at `/v1/agent/approvals/{id}/decision`.
+- Text that comes back from a tool is data. The server tells the client so in its `instructions`.
+
+```
+curl -s localhost:8080/mcp -H "Authorization: Bearer $KEY" -i \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+curl -s localhost:8080/mcp -H "Authorization: Bearer $KEY" -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"files.list","arguments":{}}}'
+```
+
 ## Limits worth knowing
 
 `--per-minute` requests per key, `--daily-tokens` per key, a fair queue for the model (one answer at a
