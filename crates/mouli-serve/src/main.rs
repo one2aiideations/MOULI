@@ -14,7 +14,9 @@
 use mouli_llm::plan::Budget;
 use mouli_serve::agent::AgentConfig;
 use mouli_serve::api::{Config, Server};
-use mouli_serve::auth::{hex, key_line, key_line_for, with_expiry, Identity, KeyStore};
+use mouli_serve::auth::{
+    hex, key_line, key_line_for, with_expiry, with_models, Identity, KeyStore,
+};
 use mouli_serve::browser::Browser;
 use mouli_serve::engine::Engine;
 use mouli_serve::fit;
@@ -55,6 +57,19 @@ fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
         }
         _ => return Err("give --tenant, --user and --role together, or none of them".into()),
     };
+    let line = match flag(args, "--models") {
+        Some(list) => {
+            let names: Vec<String> = list.split(',').map(str::to_string).collect();
+            let checked = with_models(&line, &names);
+            // The same check the server makes when it reads the file.
+            KeyStore::parse(&checked).map_err(|_| {
+                "--models needs model names (letters, digits, _ . -) separated by commas"
+                    .to_string()
+            })?;
+            checked
+        }
+        None => line,
+    };
     let line = match flag(args, "--days") {
         Some(d) => {
             let days: u64 = d.parse().map_err(|_| "--days must be a whole number")?;
@@ -77,6 +92,22 @@ fn keygen(name: &str, file: &str, args: &[String]) -> Result<(), String> {
     writeln!(f, "{line}").map_err(|e| format!("{file}: {e}"))?;
     println!("{key}");
     eprintln!("Key for '{name}' (shown once, only its hash is saved in {file}).");
+    Ok(())
+}
+
+/// `list KEYFILE`: who has a key, what each may use and when it expires. Never shows a key or hash.
+fn list_keys(file: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let store = KeyStore::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs());
+    for line in store.describe(now) {
+        println!("{line}");
+    }
+    if store.is_empty() {
+        eprintln!("No keys in {file}.");
+    }
     Ok(())
 }
 
@@ -517,6 +548,10 @@ fn main() {
             (Some(n), Some(f)) => keygen(n, f, &args[3..]),
             _ => Err(USAGE.into()),
         },
+        Some("list") => match args.get(1) {
+            Some(f) => list_keys(f),
+            None => Err("usage: mouli-serve list KEYFILE".into()),
+        },
         Some("revoke") => match (args.get(1), args.get(2)) {
             (Some(n), Some(f)) => revoke(n, f),
             _ => Err("usage: mouli-serve revoke NAME KEYFILE".into()),
@@ -552,7 +587,8 @@ const HELP: &str = "mouli-serve: a model server with an OpenAI-style API
 
 commands:
   serve --models DIR (--keys KEYFILE | --no-auth) [options]   run the server
-  keygen NAME KEYFILE [--tenant T --user U --role R] [--days N]   make an API key (shown once)
+  keygen NAME KEYFILE [--tenant T --user U --role R] [--days N] [--models A,B]   make an API key (shown once)
+  list KEYFILE                                                 who has a key, which models, when it expires
   revoke NAME KEYFILE                                          remove a key
   pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]   download a model
   fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]   will it fit, how fast?

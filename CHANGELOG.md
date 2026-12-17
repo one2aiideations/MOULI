@@ -12,6 +12,7 @@ Numbers in brackets are pull requests.
 ### Server (`mouli-serve`)
 - `fit` (the command and `/v1/fit`) counts the extra cache each `--slots` slot keeps, so a model that fits with one slot but not with eight is no longer reported as fitting; a refusal says how many slots it was for.
 - `serve --config FILE` reads the options from a file (`name = value` lines; the command line wins), and `config-check FILE` checks one and names the line of a mistake. A test keeps the file's option list in step with the flags the server reads.
+- Keys can be limited to some models (`keygen --models a,b`): the others are hidden from that key's model list and refused with `403`. `mouli-serve list KEYFILE` shows who has a key, its models and its expiry, never a key or hash.
 - OpenAI-style API: chat completions with streaming, stop sequences, function calling, JSON mode,
   content parts, usage in streams, `GET /v1/models/{id}` (#102, #104), plain `POST /v1/completions` (#111).
 - Governed access: hashed API keys that expire and can be revoked without a restart, a daily token

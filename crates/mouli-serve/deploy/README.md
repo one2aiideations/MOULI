@@ -148,6 +148,12 @@ What the chat endpoint understands beyond plain messages:
 - **A daily allowance.** `--daily-tokens N` limits each key to N tokens (prompt plus generated) per UTC day. A key that has used its allowance gets 429 `quota_exceeded` with `Retry-After` until the day rolls over; a request that starts under the limit may finish over it. `GET /v1/usage` shows a key its own use, and `/metrics` counts the refusals. Counts are in memory: a restart gives everyone a fresh day.
 - **A request log.** `--log FILE` appends one JSON line per request: time, key name, method, path, status, milliseconds. It never contains request or answer text or the key itself. The file is private to the owner (mode 600).
 - **Stuck agents.** In an agent session, a capability call (a message starting with `/`) repeated five times in a row, or a cycle of two or three different calls repeated three times, is refused with 429 until the session asks for something different. A third repeat in a row only warns. Ordinary chat is never counted.
+**Limiting a key to some models.** `mouli-serve keygen NAME KEYFILE --models small,coder` makes a key that can use only those
+models: other models are not in its `/v1/models` list, and a chat, completion or embedding request for one gets `403` (so does a
+request naming no model when the server's first model is not allowed). `mouli-serve list KEYFILE` shows each key's name, who it
+acts as, its models and its expiry; it never shows a key or hash. The agent endpoints use the server's own model choice and are
+not limited by this.
+
 ## Trying it on your own computer (`--no-auth`)
 
 `mouli-serve serve --models ./models --no-auth` needs no key file: everyone who can reach the server is the person `local` (tenant `local`, role `user`). It refuses to start unless the address is this computer's (`127.0.0.1`, the default), because anyone who could reach it could use the model; `--allow-open-network` overrides that for a network you trust. Do not use it on a server other people can reach.
