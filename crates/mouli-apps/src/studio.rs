@@ -1,12 +1,35 @@
 //! The Studio application (documents) as capabilities.
 
 use mouli_interface::{Application, Call, CapabilitySpec, Error, Output, Result, Risk};
-use mouli_studio::{Block, Document};
+use mouli_studio_suite::word::WordDocument;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 /// The document, shared between the adapter and the screen.
-pub type SharedDoc = Rc<RefCell<Document>>;
+pub type SharedDoc = Rc<RefCell<WordDocument>>;
+
+/// The document as text, one line per block led by `#` for a heading; two documents with the
+/// same text are the same to the saver, so it can tell when there is something new to write.
+#[must_use]
+pub fn doc_text(doc: &WordDocument) -> String {
+    use mouli_studio_suite::word::BlockKind;
+    let mut out = String::new();
+    for b in &doc.blocks {
+        if matches!(b.kind, BlockKind::Heading { .. }) {
+            out.push('#');
+        }
+        out.push_str(&WordDocument::block_text(b).replace('\n', "\\n"));
+        out.push('\n');
+    }
+    out
+}
+
+/// A new, empty document.
+#[must_use]
+pub fn new_doc() -> WordDocument {
+    // A short fixed title is always allowed.
+    WordDocument::new("Untitled").unwrap_or_else(|_| unreachable!())
+}
 
 /// Longest text of one block, in bytes.
 const MAX_BLOCK: usize = 4000;
@@ -53,7 +76,7 @@ impl Application for StudioApp {
         let mut doc = self.doc.borrow_mut();
         let text = match call.capability.as_str() {
             "studio.show" => {
-                let t = doc.render_plain();
+                let t = doc.plain_text();
                 if t.trim().is_empty() {
                     "(the document is empty)".to_string()
                 } else {
@@ -75,16 +98,17 @@ impl Application for StudioApp {
                         "the document is full ({MAX_BLOCKS} blocks)"
                     )));
                 }
-                doc.blocks.push(if cap == "studio.heading" {
-                    Block::Heading(text.to_string())
+                if cap == "studio.heading" {
+                    doc.insert_heading(1, text)
                 } else {
-                    Block::Paragraph(text.to_string())
-                });
+                    doc.insert_paragraph(text)
+                }
+                .map_err(|e| Error::Invalid(e.to_string()))?;
                 format!("added block {}", doc.blocks.len())
             }
             "studio.clear" => {
                 let n = doc.blocks.len();
-                doc.blocks.clear();
+                *doc = new_doc();
                 format!("removed {n} block(s)")
             }
             other => return Err(Error::NotFound(format!("capability {other}"))),
@@ -99,7 +123,16 @@ impl Application for StudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouli_studio_suite::word::BlockKind;
     use std::collections::BTreeMap;
+
+    fn texts(d: &SharedDoc) -> Vec<String> {
+        d.borrow()
+            .blocks
+            .iter()
+            .map(WordDocument::block_text)
+            .collect()
+    }
 
     fn call(cap: &str, text: Option<&str>) -> Call {
         Call {
@@ -112,7 +145,7 @@ mod tests {
     }
 
     fn app() -> (StudioApp, SharedDoc) {
-        let d: SharedDoc = Rc::new(RefCell::new(Document::default()));
+        let d: SharedDoc = Rc::new(RefCell::new(new_doc()));
         (StudioApp::new(d.clone()), d)
     }
 
@@ -126,13 +159,11 @@ mod tests {
         a.invoke(&call("studio.heading", Some("  Plan  "))).unwrap();
         a.invoke(&call("studio.paragraph", Some("First step.")))
             .unwrap();
-        assert_eq!(
-            d.borrow().blocks,
-            vec![
-                Block::Heading("Plan".into()),
-                Block::Paragraph("First step.".into())
-            ]
-        );
+        assert_eq!(texts(&d), ["Plan", "First step."]);
+        assert!(matches!(
+            d.borrow().blocks[0].kind,
+            BlockKind::Heading { .. }
+        ));
         let shown = a.invoke(&call("studio.show", None)).unwrap().text;
         assert!(
             shown.contains("Plan") && shown.contains("First step."),
@@ -158,7 +189,9 @@ mod tests {
     #[test]
     fn the_document_has_a_size_limit() {
         let (mut a, d) = app();
-        d.borrow_mut().blocks = vec![Block::Paragraph("x".into()); MAX_BLOCKS];
+        for _ in 0..MAX_BLOCKS {
+            d.borrow_mut().insert_paragraph("x").unwrap();
+        }
         assert!(matches!(
             a.invoke(&call("studio.heading", Some("one more"))),
             Err(Error::Limit(_))

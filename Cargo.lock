@@ -2588,8 +2588,7 @@ dependencies = [
  "mouli-code",
  "mouli-interface",
  "mouli-player",
- "mouli-sheet",
- "mouli-studio",
+ "mouli-studio-suite",
  "tempfile",
 ]
 
@@ -2673,7 +2672,7 @@ dependencies = [
  "mouli-interface",
  "mouli-player",
  "mouli-screen",
- "mouli-studio",
+ "mouli-studio-suite",
  "mouli-systems",
  "serde_json",
  "tempfile",
@@ -2832,10 +2831,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mouli-sheet"
-version = "0.1.0"
-
-[[package]]
 name = "mouli-shell"
 version = "0.1.0"
 dependencies = [
@@ -2848,13 +2843,6 @@ name = "mouli-slice"
 version = "0.1.0"
 dependencies = [
  "mouli-llm",
-]
-
-[[package]]
-name = "mouli-studio"
-version = "0.1.0"
-dependencies = [
- "mouli-sheet",
 ]
 
 [[package]]

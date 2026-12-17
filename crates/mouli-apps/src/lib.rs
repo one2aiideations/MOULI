@@ -6,6 +6,8 @@
 //! their state in a shared handle so the screens can draw it.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "office")]
+pub mod book;
 mod code;
 #[cfg(feature = "office")]
 mod crm;
@@ -34,7 +36,7 @@ pub use sheet::{range_text, SharedBook, SheetApp};
 #[cfg(feature = "office")]
 pub use store::{parse_workbook, workbook_text};
 #[cfg(feature = "office")]
-pub use studio::{SharedDoc, StudioApp};
+pub use studio::{doc_text, new_doc, SharedDoc, StudioApp};
 
 /// The state of the applications, shared with the screens.
 #[cfg(feature = "office")]
@@ -53,8 +55,8 @@ pub struct Apps {
 #[cfg(feature = "office")]
 pub fn register(ws: &mut Workspace) -> Result<Apps> {
     let apps = Apps {
-        book: Rc::new(RefCell::new(mouli_sheet::Workbook::new())),
-        doc: Rc::new(RefCell::new(mouli_studio::Document::default())),
+        book: Rc::new(RefCell::new(crate::book::new_book())),
+        doc: Rc::new(RefCell::new(crate::studio::new_doc())),
     };
     ws.register_app(Box::new(SheetApp::new(apps.book.clone())))?;
     ws.register_app(Box::new(StudioApp::new(apps.doc.clone())))?;

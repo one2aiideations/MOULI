@@ -5478,6 +5478,20 @@ pub mod spreadsheet {
         pub formula: Option<String>,
     }
 
+    impl Cell {
+        /// What was typed to make this cell: its formula, or its value as text; `None` when empty.
+        pub fn raw(&self) -> Option<String> {
+            if let Some(f) = &self.formula {
+                return Some(f.clone());
+            }
+            match &self.value {
+                Value::Empty => None,
+                Value::Number(_) | Value::Bool(_) | Value::Error(_) => Some(self.value.display()),
+                Value::Text(s) => Some(s.clone()),
+            }
+        }
+    }
+
     impl Default for Cell {
         fn default() -> Self {
             Self {
@@ -5550,6 +5564,11 @@ pub mod spreadsheet {
 
         pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
             self.cells.get(&(row, col))
+        }
+
+        /// Every filled cell with its 1-based `(row, col)`, in row then column order.
+        pub fn cells(&self) -> impl Iterator<Item = (&(u32, u32), &Cell)> {
+            self.cells.iter()
         }
         pub fn dimensions(&self) -> (u32, u32) {
             self.cells
@@ -5624,15 +5643,7 @@ pub mod spreadsheet {
 
         /// What was typed into a cell: its formula, or its value as text; `None` when empty.
         pub fn raw(&self, sheet: usize, row: u32, col: u32) -> Option<String> {
-            let cell = self.sheets.get(sheet)?.cell(row, col)?;
-            if let Some(f) = &cell.formula {
-                return Some(f.clone());
-            }
-            match &cell.value {
-                Value::Empty => None,
-                Value::Number(_) | Value::Bool(_) | Value::Error(_) => Some(cell.value.display()),
-                Value::Text(s) => Some(s.clone()),
-            }
+            self.sheets.get(sheet)?.cell(row, col)?.raw()
         }
 
         /// Sets a cell from what a person typed and recalculates: empty clears it, `=...` is a

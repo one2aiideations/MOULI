@@ -9,15 +9,14 @@ description = "MOULI-APPS: adapters that turn the application crates (Sheet, Stu
 [features]
 # The office applications (Sheet, Studio, Player, CRM). They are out of the OS for now: the code is
 # kept and tested with `--all-features`, but the OS image is built without them.
-office = ["dep:mouli-business", "dep:mouli-player", "dep:mouli-sheet", "dep:mouli-studio"]
+office = ["dep:mouli-business", "dep:mouli-player", "dep:mouli-studio-suite"]
 
 [dependencies]
 mouli-code = { path = "../mouli-code" }
 mouli-interface = { path = "../mouli-interface" }
 mouli-business = { path = "../mouli-business", default-features = false, features = ["crm"], optional = true }
 mouli-player = { path = "../mouli-player", optional = true }
-mouli-sheet = { path = "../mouli-sheet", optional = true }
-mouli-studio = { path = "../mouli-studio", optional = true }
+mouli-studio-suite = { path = "../mouli-studio-suite", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

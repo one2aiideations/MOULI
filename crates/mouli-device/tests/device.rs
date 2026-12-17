@@ -1,4 +1,6 @@
 //! End-to-end tests of the device controller: chat, approvals, audit, security and patch review.
+#[cfg(feature = "office")]
+use mouli_apps::book::BookExt;
 use mouli_code::diff::render;
 use mouli_code::make::make_patch;
 use mouli_device::{Backend, Device, Outcome};
@@ -436,7 +438,10 @@ fn editing_a_cell_goes_through_the_gate_and_the_screen_shows_the_result() {
     d.on_key(Key::Down);
     type_keys(&mut d, "=A1+A2");
     d.on_key(Key::Enter);
-    assert_eq!(apps.book.borrow().get_raw(0, 2, 0), Some("=A1+A2"));
+    assert_eq!(
+        apps.book.borrow().get_raw(0, 2, 0).as_deref(),
+        Some("=A1+A2")
+    );
     let cells = &d.shell.sheet.cells;
     assert_eq!(cells[&(0, 0)].shown, "10");
     assert_eq!(cells[&(2, 0)].shown, "42", "the formula was calculated");
@@ -466,7 +471,7 @@ fn a_value_with_quotes_and_spaces_is_stored_exactly_because_the_call_is_structur
     type_keys(&mut d, "he said \"hi\" = x");
     d.on_key(Key::Enter);
     assert_eq!(
-        apps.book.borrow().get_raw(0, 0, 0),
+        apps.book.borrow().get_raw(0, 0, 0).as_deref(),
         Some("he said \"hi\" = x")
     );
 }
@@ -489,7 +494,7 @@ fn clearing_a_range_needs_a_second_person_and_then_updates_the_screen() {
         mouli_interface::Reply::AwaitingApproval { .. }
     ));
     assert_eq!(
-        apps.book.borrow().sheets[0].cells.len(),
+        apps.book.borrow().sheets[0].nonempty_cells(),
         2,
         "nothing is erased while held"
     );
@@ -502,7 +507,7 @@ fn clearing_a_range_needs_a_second_person_and_then_updates_the_screen() {
     d.on_key(Key::F(3));
     d.on_key(Key::Char('a'));
     assert!(
-        apps.book.borrow().sheets[0].cells.is_empty(),
+        apps.book.borrow().sheets[0].nonempty_cells() == 0,
         "approved: erased"
     );
     assert!(d.shell.sheet.cells.is_empty(), "and the screen follows");
@@ -522,7 +527,7 @@ fn a_clear_asked_for_from_the_chat_by_the_owner_waits_for_someone_else() {
     type_line(&mut d, "/sheet.set cell=B2 value=5");
     type_line(&mut d, "/sheet.clear range=A1:C3");
     assert_eq!(
-        apps.book.borrow().get_raw(0, 1, 1),
+        apps.book.borrow().get_raw(0, 1, 1).as_deref(),
         Some("5"),
         "not erased: held"
     );
@@ -540,7 +545,7 @@ fn a_role_without_permission_cannot_edit_and_is_told_why() {
     d.on_key(Key::F(7));
     type_keys(&mut d, "99");
     d.on_key(Key::Enter);
-    assert!(apps.book.borrow().sheets[0].cells.is_empty());
+    assert!(apps.book.borrow().sheets[0].nonempty_cells() == 0);
     assert!(
         d.shell.sheet.message.contains("lacks permission sheet.set"),
         "{}",
@@ -604,7 +609,7 @@ fn the_applications_are_also_callable_from_the_chat_with_the_same_results() {
         .unwrap()
         .1;
     assert!(last.contains("A1 = 7"), "{last}");
-    assert_eq!(apps.book.borrow().get_raw(0, 0, 0), Some("7"));
+    assert_eq!(apps.book.borrow().get_raw(0, 0, 0).as_deref(), Some("7"));
     assert_eq!(
         d.shell.sheet.cells[&(0, 0)].shown,
         "7",
@@ -637,9 +642,12 @@ fn edits_are_saved_as_they_are_made_and_found_again_after_a_restart() {
     }
     // A new device, new workspace, new applications: only the directory carries over.
     let (mut d, apps) = device_with_apps("owner", "owner");
-    assert_eq!(apps.book.borrow().get_raw(0, 0, 0), None);
+    assert_eq!(apps.book.borrow().get_raw(0, 0, 0).as_deref(), None);
     d.keep_apps_in(&dir).unwrap();
-    assert_eq!(apps.book.borrow().get_raw(0, 1, 0), Some("=A1*2"));
+    assert_eq!(
+        apps.book.borrow().get_raw(0, 1, 0).as_deref(),
+        Some("=A1*2")
+    );
     d.on_key(Key::F(7));
     assert_eq!(d.shell.sheet.cells[&(1, 0)].shown, "42");
     let _ = std::fs::remove_dir_all(&dir);
