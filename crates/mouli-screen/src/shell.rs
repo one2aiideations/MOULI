@@ -5,8 +5,8 @@ use crate::key::Key;
 use crate::screen::{Action, Screen, Tab};
 use crate::screens::{
     Approvals, AppsScreen, Audit, BrowserScreen, CalculatorScreen, Chat, EditorScreen, ModelPicker,
-    NotesScreen, PlayerScreen, PreviewScreen, Review, SecurityScreen, SettingsScreen, SheetScreen,
-    StorageScreen, StudioScreen, TimerScreen, TodoScreen, WifiScreen,
+    NotesScreen, PlayerScreen, PreviewScreen, ProjectScreen, Review, SecurityScreen,
+    SettingsScreen, SheetScreen, StorageScreen, StudioScreen, TimerScreen, TodoScreen, WifiScreen,
 };
 
 /// The whole interface.
@@ -52,6 +52,8 @@ pub struct Shell {
     pub notes: NotesScreen,
     /// Things to do.
     pub todo: TodoScreen,
+    /// The Project screen.
+    pub project: ProjectScreen,
     /// What Copy and Cut last took, for Paste. Kept in memory only, never written to disk.
     pub clipboard: String,
     /// Which screen is showing.
@@ -83,6 +85,7 @@ impl Default for Shell {
             timer: TimerScreen::default(),
             notes: NotesScreen::default(),
             todo: TodoScreen::default(),
+            project: ProjectScreen::default(),
             clipboard: String::new(),
             active: Tab::Models,
             status: String::new(),
@@ -119,6 +122,7 @@ impl Shell {
             Tab::Timer => &self.timer,
             Tab::Notes => &self.notes,
             Tab::Todo => &self.todo,
+            Tab::Project => &self.project,
         }
     }
 
@@ -145,6 +149,7 @@ impl Shell {
             Tab::Timer => &mut self.timer,
             Tab::Notes => &mut self.notes,
             Tab::Todo => &mut self.todo,
+            Tab::Project => &mut self.project,
         }
     }
 

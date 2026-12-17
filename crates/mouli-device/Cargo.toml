@@ -8,7 +8,7 @@ description = "MOULI-DEVICE: the controller that connects the on-device screens 
 
 [features]
 # Sheet, Studio and Player screens driven by their applications (out of the OS for now).
-office = ["mouli-apps/office", "dep:mouli-player", "dep:mouli-studio-suite"]
+office = ["mouli-apps/office", "dep:mouli-player", "dep:mouli-studio-suite", "dep:mouli-project"]
 
 [dependencies]
 mouli-screen = { path = "../mouli-screen" }
@@ -19,6 +19,7 @@ mouli-crypto = { path = "../mouli-crypto" }
 mouli-systems = { path = "../mouli-systems", default-features = false, features = ["security"] }
 serde_json = "1"
 mouli-player = { path = "../mouli-player", optional = true }
+mouli-project = { path = "../mouli-project", default-features = false, optional = true }
 mouli-studio-suite = { path = "../mouli-studio-suite", optional = true }
 
 [dev-dependencies]

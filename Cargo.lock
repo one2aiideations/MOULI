@@ -2627,6 +2627,7 @@ dependencies = [
  "mouli-desk",
  "mouli-interface",
  "mouli-player",
+ "mouli-project",
  "mouli-screen",
  "mouli-studio-suite",
  "mouli-systems",

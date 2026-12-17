@@ -828,6 +828,7 @@ impl<B: Backend> Device<B> {
             Some("code") => self.shell.review.message = text.to_string(),
             Some("sheet") => self.shell.sheet.message = text.to_string(),
             Some("studio") => self.shell.studio.message = text.to_string(),
+            Some("project") => self.shell.project.message = text.to_string(),
             Some("player") => self.shell.player.message = text.to_string(),
             _ => self.notice(text),
         }
@@ -1065,6 +1066,39 @@ impl<B: Backend> Device<B> {
                     .collect();
                 self.shell.sheet.set_cells(&sheet.name, cells);
             }
+        }
+        {
+            use mouli_screen::screens::{ProjectRow, TaskRow};
+            let store = apps.project.borrow();
+            let screen = &mut self.shell.project;
+            screen.projects = store
+                .projects
+                .iter()
+                .take(500)
+                .map(|p| ProjectRow {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                })
+                .collect();
+            screen.refreshed();
+            let tasks = screen
+                .project_id()
+                .map(|id| store.project_tasks(id))
+                .unwrap_or_default();
+            // The tasks on the critical path are starred; a plan that cannot be made shows none.
+            let plan = mouli_project::schedule::critical_path(&tasks).unwrap_or_default();
+            screen.tasks = tasks
+                .iter()
+                .take(2000)
+                .enumerate()
+                .map(|(i, t)| TaskRow {
+                    id: t.id.clone(),
+                    title: t.title.clone(),
+                    status: t.status.clone(),
+                    critical: plan.get(i).is_some_and(|r| r.critical),
+                })
+                .collect();
+            screen.refreshed();
         }
         let doc = apps.doc.borrow();
         self.shell.studio.blocks = doc
