@@ -52,6 +52,7 @@ pub fn check(
     budget: &Budget,
     speed: &Speed,
     context: Option<usize>,
+    slots: usize,
 ) -> Outcome {
     let refuse = |reason: String| Refusal {
         name: name.to_string(),
@@ -60,7 +61,22 @@ pub fn check(
     let file = MappedGguf::open(path).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     // Without a given context, plan for what the server would keep: its default cache size.
     let request = Request::for_session(file.gguf(), context.unwrap_or(DEFAULT_CACHE_TOKENS));
-    let p = plan(file.gguf(), budget, &request).map_err(|e| refuse(e.to_string()))?;
+    let one = plan(file.gguf(), budget, &request).map_err(|e| refuse(e.to_string()))?;
+    // Every slot keeps its own cache of the same size, so the others' share is taken from memory
+    // before the model is placed.
+    let slots = slots.max(1) as u64;
+    let extra = one
+        .kv_bytes_per_token
+        .saturating_mul(one.context as u64)
+        .saturating_mul(slots - 1);
+    let p = if extra == 0 {
+        one
+    } else {
+        let mut reduced = budget.clone();
+        reduced.ram = reduced.ram.saturating_sub(extra);
+        plan(file.gguf(), &reduced, &request)
+            .map_err(|e| refuse(format!("with {slots} slots: {e}")))?
+    };
     Ok(Report {
         name: name.to_string(),
         file_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
@@ -70,7 +86,7 @@ pub fn check(
             Verdict::Streamed => "streamed",
         },
         context: p.context,
-        ram_bytes: p.ram_bytes,
+        ram_bytes: p.ram_bytes.saturating_add(extra),
         gpu_bytes: p.gpu_bytes,
         disk_bytes: p.disk_bytes,
         tokens_per_second: p.decode_tokens_per_second(speed),
@@ -86,6 +102,7 @@ pub fn check_all(
     budget: &Budget,
     speed: &Speed,
     context: Option<usize>,
+    slots: usize,
 ) -> Result<Vec<Outcome>, String> {
     if target.is_file() {
         let name = target
@@ -93,12 +110,21 @@ pub fn check_all(
             .and_then(|s| s.to_str())
             .unwrap_or("model")
             .to_string();
-        return Ok(vec![check(target, &name, budget, speed, context)]);
+        return Ok(vec![check(target, &name, budget, speed, context, slots)]);
     }
     let names = list_models(target).map_err(|e| format!("{}: {e}", target.display()))?;
     Ok(names
         .iter()
-        .map(|n| check(&target.join(format!("{n}.gguf")), n, budget, speed, context))
+        .map(|n| {
+            check(
+                &target.join(format!("{n}.gguf")),
+                n,
+                budget,
+                speed,
+                context,
+                slots,
+            )
+        })
         .collect())
 }
 
@@ -247,7 +273,7 @@ mod tests {
         let d = dir("fits");
         tiny(&d, "small");
         let budget = Budget::ram_only(1 << 30);
-        let rows = check_all(&d, &budget, &Speed::default(), None).unwrap();
+        let rows = check_all(&d, &budget, &Speed::default(), None, 1).unwrap();
         assert_eq!(rows.len(), 1);
         let r = rows[0].as_ref().unwrap();
         assert_eq!((r.name.as_str(), r.verdict), ("small", "resident"));
@@ -267,7 +293,7 @@ mod tests {
         let d = dir("nofit");
         tiny(&d, "small");
         std::fs::write(d.join("broken.gguf"), b"not a model").unwrap();
-        let rows = check_all(&d, &Budget::ram_only(1000), &Speed::default(), None).unwrap();
+        let rows = check_all(&d, &Budget::ram_only(1000), &Speed::default(), None, 1).unwrap();
         assert_eq!(rows.len(), 2);
         let broken = rows
             .iter()
@@ -304,6 +330,7 @@ mod tests {
             &Budget::ram_only(1 << 30),
             &Speed::default(),
             Some(512),
+            1,
         )
         .unwrap();
         assert_eq!(rows[0].as_ref().unwrap().context, 512);
@@ -311,9 +338,47 @@ mod tests {
             &d.join("nope"),
             &Budget::ram_only(1 << 30),
             &Speed::default(),
-            None
+            None,
+            1
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_slot_adds_its_own_cache_and_too_many_slots_are_refused() {
+        let d = dir("slots");
+        tiny(&d, "m");
+        let ram = |slots: usize, ctx: usize| {
+            check_all(
+                &d,
+                &Budget::ram_only(1 << 30),
+                &Speed::default(),
+                Some(ctx),
+                slots,
+            )
+            .unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .ram_bytes
+        };
+        // The cache grows with the context, so one slot's cache at 512 tokens is this much:
+        let cache_512 = ram(1, 1024) - ram(1, 512);
+        assert!(cache_512 > 0);
+        assert_eq!(
+            ram(4, 512) - ram(1, 512),
+            3 * cache_512,
+            "three more caches"
+        );
+        assert_eq!(ram(0, 512), ram(1, 512), "zero slots counts as one");
+        // A budget that holds the model with one slot but not with many.
+        let one = ram(1, 512);
+        let tight = Budget::ram_only(one + mouli_llm::plan::DEFAULT_RESERVE + cache_512 / 2);
+        let ok = check_all(&d, &tight, &Speed::default(), Some(512), 1).unwrap();
+        assert!(ok[0].is_ok());
+        let many = check_all(&d, &tight, &Speed::default(), Some(512), 64).unwrap();
+        let why = many[0].as_ref().unwrap_err();
+        assert!(why.reason.contains("64 slots"), "{}", why.reason);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
