@@ -5,6 +5,20 @@ governed agent endpoints. It speaks plain HTTP on a loopback address; put HTTPS 
 
 ## Install
 
+**From a release.** Download `mouli-serve-VERSION-linux-ARCH.tar.gz` and its `.sha256` file, then:
+
+```sh
+sha256sum -c mouli-serve-*.tar.gz.sha256          # must say OK
+tar xzf mouli-serve-*.tar.gz && cd mouli-serve-*/
+sha256sum -c SHA256SUMS                           # every file inside, too
+sudo install -m 0755 mouli-serve /usr/local/bin/
+```
+
+The folder also has this page, the systemd unit, an example `--config` file, a Caddy example, `docs/API.md` and
+`docs/openapi.yaml`. Then follow the user and folder steps below (skip the `cargo build` line).
+
+**From source.**
+
 ```sh
 cargo build --release -p mouli-serve          # target/release/mouli-serve
 sudo install -m 0755 target/release/mouli-serve /usr/local/bin/

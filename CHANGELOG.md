@@ -11,6 +11,7 @@ Numbers in brackets are pull requests.
 
 ### Server (`mouli-serve`)
 - Every response carries `X-Request-Id` (a plain one from the client is kept) and the `--log` line has the same `id`, so a client's error can be found in the log.
+- `deploy/make-release.sh` packs a built binary with its docs, unit file, example config, licence and `SHA256SUMS` into a tarball with its own checksum (the same bytes each time). `SECURITY.md` now says what the server does today (key expiry, revocation and model limits, the sandbox, the egress log, the secrets vault) and what is not done (TLS in the server, fuzzing, GPU).
 - `fit` (the command and `/v1/fit`) counts the extra cache each `--slots` slot keeps, so a model that fits with one slot but not with eight is no longer reported as fitting; a refusal says how many slots it was for.
 - `serve --config FILE` reads the options from a file (`name = value` lines; the command line wins), and `config-check FILE` checks one and names the line of a mistake. A test keeps the file's option list in step with the flags the server reads.
 - Keys can be limited to some models (`keygen --models a,b`): the others are hidden from that key's model list and refused with `403`. `mouli-serve list KEYFILE` shows who has a key, its models and its expiry, never a key or hash.
