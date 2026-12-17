@@ -62,6 +62,27 @@ fn min_of(s: u32, j: u32) -> u32 {
     return (byte_at(s + j + 4u) >> 4u) | ((byte_at(s + j) >> 6u) << 4u);
 }
 
+// Q4_K scales and minimums of the two 32-value runs (2g and 2g+1) of a block, from the three
+// words that hold its 12 packed bytes: (sc0, mn0, sc1, mn1). Bytes 0-3 hold the low six bits of
+// the first four scales, 4-7 of the first four minimums, 8-11 the low and high nibbles of the
+// last four, whose top two bits sit in the top of bytes 0-7.
+fn scales2(s0: u32, s1: u32, s2: u32, g: u32) -> vec4<f32> {
+    if (g < 2u) {
+        let a = g * 16u;
+        return vec4<f32>(
+            f32((s0 >> a) & 63u), f32((s1 >> a) & 63u),
+            f32((s0 >> (a + 8u)) & 63u), f32((s1 >> (a + 8u)) & 63u));
+    }
+    let k = (g - 2u) * 16u;
+    let c0 = (s2 >> k) & 255u;
+    let c1 = (s2 >> (k + 8u)) & 255u;
+    return vec4<f32>(
+        f32((c0 & 15u) | (((s0 >> (k + 6u)) & 3u) << 4u)),
+        f32((c0 >> 4u) | (((s1 >> (k + 6u)) & 3u) << 4u)),
+        f32((c1 & 15u) | (((s0 >> (k + 14u)) & 3u) << 4u)),
+        f32((c1 >> 4u) | (((s1 >> (k + 14u)) & 3u) << 4u)));
+}
+
 fn reduce(lane: u32, mine: f32) -> f32 {
     partial[lane] = mine;
     workgroupBarrier();
@@ -156,11 +177,12 @@ fn q4_k(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             let base = row * p.row_bytes + b * 144u;
             let d = half_at(base);
             let dmin = half_at(base + 2u);
-            let j0 = 2u * g;
-            let sc0 = f32(scale_of(base + 4u, j0));
-            let mn0 = f32(min_of(base + 4u, j0));
-            let sc1 = f32(scale_of(base + 4u, j0 + 1u));
-            let mn1 = f32(min_of(base + 4u, j0 + 1u));
+            let sw = (base + 4u) >> 2u;
+            let sm = scales2(w[sw], w[sw + 1u], w[sw + 2u], g);
+            let sc0 = sm.x;
+            let mn0 = sm.y;
+            let sc1 = sm.z;
+            let mn1 = sm.w;
             let qs = (base + 16u + g * 32u + half * 16u) >> 2u;
             let q0 = w[qs];
             let q1 = w[qs + 1u];
