@@ -27,6 +27,8 @@ pub const VALUES: &[&str] = &[
     "gpu-gb",
     "gpu-gbps",
     "keys",
+    "pipeline",
+    "pipeline-secret-file",
     "log",
     "max-connections",
     "models",

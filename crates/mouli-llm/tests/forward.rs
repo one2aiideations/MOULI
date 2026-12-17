@@ -1195,3 +1195,43 @@ fn embedding_is_a_unit_vector_that_depends_on_the_text() {
     let mut one = Session::new(&model, 16).unwrap();
     assert!(one.embedding(&[3]).is_err());
 }
+
+#[test]
+fn a_network_cut_into_stages_gives_the_same_logits_and_rewinds() {
+    let s = Spec::llama();
+    let model = Model::from_bytes(gguf(&s, &weights(&s, 21))).unwrap();
+    let toks = [3u32, 7, 1, 9, 4];
+    let mut whole = Session::new_cpu(&model, 16).unwrap();
+    let mut expect = Vec::new();
+    for t in toks {
+        expect.push(whole.forward(t).unwrap().to_vec());
+    }
+    // Two stages, each with its own session, as two machines would have.
+    let mut first = Session::new_cpu(&model, 16).unwrap();
+    let mut second = Session::new_cpu(&model, 16).unwrap();
+    let run = |first: &mut Session, second: &mut Session, t: u32, pos: usize| {
+        let mut x = vec![0.0f32; s.n_embd];
+        model.embed(t, &mut x).unwrap();
+        assert!(first.run_stage(0..1, &mut x, pos, false).unwrap().is_none());
+        second
+            .run_stage(1..s.n_layer, &mut x, pos, true)
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    };
+    for (pos, t) in toks.iter().enumerate() {
+        assert_eq!(
+            run(&mut first, &mut second, *t, pos),
+            expect[pos],
+            "position {pos}"
+        );
+    }
+    // Going back to position 2 and giving the same token again overwrites the cache there.
+    assert_eq!(run(&mut first, &mut second, toks[2], 2), expect[2]);
+    assert_eq!(run(&mut first, &mut second, toks[3], 3), expect[3]);
+    // Bad input is refused, not computed.
+    let mut x = vec![0.0f32; s.n_embd];
+    assert!(first.run_stage(0..9, &mut x, 0, false).is_err());
+    assert!(first.run_stage(0..1, &mut x[..3], 0, false).is_err());
+    assert!(first.run_stage(0..1, &mut x, 16, false).is_err());
+}

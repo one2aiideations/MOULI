@@ -231,6 +231,35 @@ four model shapes on the device and on the CPU, and rewind, replay and prefill) 
 reads its own memory several times faster than this machine's whole memory system, which is where this should
 pay off; that has not been measured, and no number is claimed for it.
 
+## One model on several machines (`stage` and `--pipeline`)
+
+A model too big for one machine's memory can be split by layers. Each machine runs some of the layers; the machine that serves the API sends every token through them in order.
+
+On each machine that holds layers (a 16-layer model split in two):
+
+```
+mouli-serve stage --models /srv/models --model llama --layers 0-8  --bind 10.0.0.2:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+mouli-serve stage --models /srv/models --model llama --layers 8-16 --bind 10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+```
+
+`--layers 0-8` means layers 0 to 7. The stages together must cover every layer once. A stage maps the model file, so layers it never runs are never read into its memory, and it keeps the keys and values only for its own layers.
+
+On the machine that serves the API:
+
+```
+mouli-serve serve --models /srv/models --keys /etc/mouli/keys --pipeline 10.0.0.2:8090,10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+```
+
+It still needs the model file (for the vocabulary and the embedding table) but runs none of the layers. Everything else (keys, limits, tools, `--agent`) works as before. The startup log says `llama runs on pipeline`; if a stage cannot be reached, or serves a different model, the log says so and that model runs on this machine's CPU instead.
+
+What to know:
+
+- **It does not make one request faster.** The stages work one after another and each token goes through the network to every stage, so it is slower than one machine that could hold the model. It is for models that do not fit. Several requests at once (`--slots`) keep the stages busier.
+- **Nothing is encrypted.** The hidden states follow from the prompt. Every connection is authenticated with a shared secret (a challenge-response, then each message carries a keyed check that stops tampering and replay), but the content is readable on the wire. Use a private network or a tunnel (WireGuard, SSH). Put the secret in a file of at least 16 characters, readable only by the server's user.
+- **A stage that goes away ends the requests in progress.** The cached conversation lives in the stages; start the stage again and the next request rebuilds it.
+- Not combined with `--gpu`. Gemma 4 models cannot be split yet.
+- Written from the layer arithmetic out and checked on one machine (two stages and a coordinator on loopback gave the same text as a single process); not yet run across real machines.
+
 ## Will it fit? (`fit` and `/v1/fit`)
 
 `mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.

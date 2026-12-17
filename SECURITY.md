@@ -41,6 +41,7 @@ version or commit. We aim to answer within a week.
 - A whole request must arrive within 30 s and at most 128 connections are open at once, but there is no limit per
   client address; do that at the proxy.
 - The server has been run on a development laptop and in a container, not yet in production. The GPU path (`--gpu`) has run only on an integrated Intel GPU, where it is slower than the CPU.
+- Pipeline stages (`--pipeline`) authenticate each connection and every message with a shared secret but do not encrypt: run them on a private network or in a tunnel. The wire code has unit tests and a loopback run, not an outside review.
 
 Treat the first releases as a preview: run them behind a proxy, on a machine you can afford to rebuild, and tell us
 what you find.

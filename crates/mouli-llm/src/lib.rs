@@ -15630,7 +15630,7 @@ mod model {
         }
 
         /// The embedding row of `token`.
-        pub(crate) fn embed(&self, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
+        pub fn embed(&self, token: u32, out: &mut [f32]) -> Result<(), LlmError> {
             self.row(&self.token_embd, token, out)
         }
 
@@ -16576,40 +16576,20 @@ mod session {
             self.forward_inner(token, &mut Some(observe))
         }
 
-        fn forward_inner(
+        /// Runs layers `lo..hi` on the hidden state in `self.x` at position `pos`, appending to
+        /// the cache. The shared body of a whole forward pass and of one stage of a pipeline.
+        fn run_layers(
             &mut self,
-            token: u32,
+            lo: usize,
+            hi: usize,
+            pos: usize,
             obs: &mut Option<Observer<'_>>,
-        ) -> Result<&[f32], LlmError> {
+        ) -> Result<(), LlmError> {
             let m = self.model;
             let c = m.config();
-            if self.pos >= self.limit {
-                return Err(LlmError::ContextFull);
-            }
-            if let Some(d) = self.dev.as_mut() {
-                if obs.is_some() {
-                    return Err(LlmError::BadConfig(
-                        "an observer cannot watch a model that runs on a device",
-                    ));
-                }
-                m.embed(token, &mut self.x)?;
-                d.forward(&self.x, self.pos, &mut self.logits)?;
-                if self.logits.iter().any(|v| !v.is_finite()) {
-                    return Err(LlmError::NonFinite);
-                }
-                self.pos += 1;
-                return Ok(&self.logits);
-            }
-            if c.gemma4.is_some() {
-                self.g4_forward(token, obs)?;
-                return Ok(&self.logits);
-            }
-            let pos = self.pos;
-            m.embed(token, &mut self.x)?;
             let group = c.n_head / c.n_head_kv;
             let scale = 1.0 / (c.head_dim as f32).sqrt();
-
-            for (l, layer) in m.layers.iter().enumerate() {
+            for (l, layer) in m.layers.iter().enumerate().take(hi).skip(lo) {
                 map_op(ops::rmsnorm(
                     &self.x,
                     &layer.attn_norm,
@@ -16701,6 +16681,96 @@ mod session {
                     *x += o;
                 }
             }
+            Ok(())
+        }
+
+        /// Runs layers `layers` of the network on the hidden state `x` (the embedding of the
+        /// token at `pos` for the first stage, or the previous stage's output) and leaves the
+        /// new hidden state in `x`. This session's cache holds only those layers' keys and values
+        /// for positions it has been given; a position it already has is overwritten, which is
+        /// how a pipeline rewinds. With `head`, the output norm and head follow and the logits
+        /// are returned. This is one stage of a model split across machines; `pos` is kept by the
+        /// caller.
+        ///
+        /// # Errors
+        /// `x` is the wrong length, `layers` is not inside the network, `pos` is past this
+        /// session's context, the model is a Gemma 4 one or runs on a device, or a value was not
+        /// finite.
+        pub fn run_stage(
+            &mut self,
+            layers: std::ops::Range<usize>,
+            x: &mut [f32],
+            pos: usize,
+            head: bool,
+        ) -> Result<Option<&[f32]>, LlmError> {
+            let m = self.model;
+            let c = m.config();
+            if self.dev.is_some() || c.gemma4.is_some() {
+                return Err(LlmError::BadConfig(
+                    "this model cannot be split into stages",
+                ));
+            }
+            if x.len() != self.x.len() || layers.start > layers.end || layers.end > m.layers.len() {
+                return Err(LlmError::BadConfig(
+                    "a stage's input or layers do not fit the model",
+                ));
+            }
+            if pos >= self.limit {
+                return Err(LlmError::ContextFull);
+            }
+            self.x.copy_from_slice(x);
+            self.run_layers(layers.start, layers.end, pos, &mut None)?;
+            if self.x.iter().any(|v| !v.is_finite()) {
+                return Err(LlmError::NonFinite);
+            }
+            x.copy_from_slice(&self.x);
+            if !head {
+                return Ok(None);
+            }
+            map_op(ops::rmsnorm(
+                &self.x,
+                &m.output_norm,
+                c.rms_eps,
+                &mut self.xn,
+            ))?;
+            m.matvec(&m.output, &self.xn, &mut self.logits)?;
+            if self.logits.iter().any(|v| !v.is_finite()) {
+                return Err(LlmError::NonFinite);
+            }
+            Ok(Some(&self.logits))
+        }
+
+        fn forward_inner(
+            &mut self,
+            token: u32,
+            obs: &mut Option<Observer<'_>>,
+        ) -> Result<&[f32], LlmError> {
+            let m = self.model;
+            let c = m.config();
+            if self.pos >= self.limit {
+                return Err(LlmError::ContextFull);
+            }
+            if let Some(d) = self.dev.as_mut() {
+                if obs.is_some() {
+                    return Err(LlmError::BadConfig(
+                        "an observer cannot watch a model that runs on a device",
+                    ));
+                }
+                m.embed(token, &mut self.x)?;
+                d.forward(&self.x, self.pos, &mut self.logits)?;
+                if self.logits.iter().any(|v| !v.is_finite()) {
+                    return Err(LlmError::NonFinite);
+                }
+                self.pos += 1;
+                return Ok(&self.logits);
+            }
+            if c.gemma4.is_some() {
+                self.g4_forward(token, obs)?;
+                return Ok(&self.logits);
+            }
+            let pos = self.pos;
+            m.embed(token, &mut self.x)?;
+            self.run_layers(0, m.layers.len(), pos, obs)?;
 
             map_op(ops::rmsnorm(
                 &self.x,
