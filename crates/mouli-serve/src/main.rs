@@ -92,7 +92,7 @@ fn revoke(name: &str, file: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream]`: will it run here?
+/// `fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]`: will it run here?
 fn fit_command(args: &[String]) -> Result<(), String> {
     let target = args
         .first()
@@ -119,7 +119,8 @@ fn fit_command(args: &[String]) -> Result<(), String> {
     if let Some(g) = num("--gpu-gbps")? {
         speed.gpu_gbps = Some(g);
     }
-    let rows = fit::check_all(&PathBuf::from(target), &budget, &speed, context)?;
+    let slots = num("--slots")?.map_or(1, |n| n as usize);
+    let rows = fit::check_all(&PathBuf::from(target), &budget, &speed, context, slots)?;
     print!("{}", fit::table(&rows, &budget, &speed));
     Ok(())
 }
@@ -252,6 +253,9 @@ fn serve(args: &[String]) -> Result<(), String> {
     let fit_dir = PathBuf::from(&models);
     let fit_stream = args.iter().any(|a| a == "--stream");
     let fit_context = flag(args, "--context").and_then(|c| c.parse::<usize>().ok());
+    let fit_slots = flag(args, "--slots")
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(1);
     if let Some(n) = flag(args, "--context") {
         engine.set_cache_tokens(n.parse().map_err(|_| "--context must be a whole number")?);
     }
@@ -330,7 +334,7 @@ fn serve(args: &[String]) -> Result<(), String> {
                 let speed = fit::measured_speed();
                 let mut budget = fit_budget.clone();
                 budget.stream_from_disk = fit_stream;
-                match fit::check_all(&fit_dir, &budget, &speed, fit_context) {
+                match fit::check_all(&fit_dir, &budget, &speed, fit_context, fit_slots) {
                     Ok(rows) => fit::to_json(&rows, &budget, &speed),
                     Err(e) => {
                         format!("{{\"error\":{{\"type\":\"server_error\",\"message\":{e:?}}}}}")
@@ -542,7 +546,7 @@ commands:
   keygen NAME KEYFILE [--tenant T --user U --role R] [--days N]   make an API key (shown once)
   revoke NAME KEYFILE                                          remove a key
   pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]   download a model
-  fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--stream]   will it fit, how fast?
+  fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]   will it fit, how fast?
   healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
 
 serve options:

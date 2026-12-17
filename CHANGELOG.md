@@ -10,6 +10,7 @@ Numbers in brackets are pull requests.
 - The workbook keeps what was typed (`raw`, `set_input`), has named ranges that formulas can use (`SUM(rates)`) and an active sheet, so the OS apps can move over from `mouli-sheet`.
 
 ### Server (`mouli-serve`)
+- `fit` (the command and `/v1/fit`) counts the extra cache each `--slots` slot keeps, so a model that fits with one slot but not with eight is no longer reported as fitting; a refusal says how many slots it was for.
 - OpenAI-style API: chat completions with streaming, stop sequences, function calling, JSON mode,
   content parts, usage in streams, `GET /v1/models/{id}` (#102, #104), plain `POST /v1/completions` (#111).
 - Governed access: hashed API keys that expire and can be revoked without a restart, a daily token
