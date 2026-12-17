@@ -30,6 +30,8 @@ pub struct Profile {
     pub gpus: Vec<GpuProfile>,
     /// Memory read speed in GB/s (0 if not measured).
     pub mem_gbps: f64,
+    /// How fast the GPU reads its own memory in GB/s (0 if not measured: needs the `gpu` feature).
+    pub gpu_gbps: f64,
     /// Rough single-precision GFLOPS from plain Rust loops (0 if not measured).
     pub gflops: f64,
     /// The TCP port a `mouli-serve stage` on this machine listens on (0 if none is announced).
@@ -132,6 +134,7 @@ impl Profile {
             gpus: gpus(),
             mem_gbps: 0.0,
             gflops: 0.0,
+            gpu_gbps: 0.0,
             stage_port: 0,
         }
     }
@@ -140,6 +143,13 @@ impl Profile {
     pub fn bench(&mut self) {
         self.mem_gbps = memory_gbps(self.threads);
         self.gflops = float_gflops(self.threads);
+        #[cfg(feature = "gpu")]
+        if !self.gpus.is_empty() {
+            self.gpu_gbps = mouli_gpu::Gpu::new()
+                .ok()
+                .and_then(|g| g.bandwidth_gbps())
+                .unwrap_or(0.0);
+        }
     }
 
     /// Memory (MB) a stage here can use for weights: a discrete GPU's, or free RAM less a margin.
@@ -154,11 +164,13 @@ impl Profile {
     }
 
     /// The speed a planner should weigh this machine by: measured memory bandwidth (generating a
-    /// token reads every weight once), or one GB/s per thread when it was not measured. A GPU's
-    /// own bandwidth is not measured here.
+    /// token reads every weight once; the GPU's when it has been measured, since the stage then
+    /// runs there), or one GB/s per thread when nothing was measured.
     #[must_use]
     pub fn speed(&self) -> f64 {
-        if self.mem_gbps > 0.0 {
+        if self.gpu_gbps > 0.0 {
+            self.gpu_gbps
+        } else if self.mem_gbps > 0.0 {
             self.mem_gbps
         } else {
             self.threads as f64
@@ -169,12 +181,13 @@ impl Profile {
     #[must_use]
     pub fn encode(&self) -> String {
         let mut s = format!(
-            "id={}\nthreads={}\nram={}\nfree={}\nbw={:.2}\nflops={:.1}\nport={}\n",
+            "id={}\nthreads={}\nram={}\nfree={}\nbw={:.2}\ngbw={:.2}\nflops={:.1}\nport={}\n",
             self.id,
             self.threads,
             self.ram_mb,
             self.ram_free_mb,
             self.mem_gbps,
+            self.gpu_gbps,
             self.gflops,
             self.stage_port
         );
@@ -217,6 +230,7 @@ impl Profile {
             ram_free_mb: get("free")?.parse().ok()?,
             gpus,
             mem_gbps: get("bw")?.parse().ok()?,
+            gpu_gbps: get("gbw")?.parse().ok()?,
             gflops: get("flops")?.parse().ok()?,
             stage_port: get("port")?.parse().ok()?,
         })
@@ -289,6 +303,7 @@ mod tests {
                 vram_mb: 24000,
             }],
             mem_gbps: 38.5,
+            gpu_gbps: 400.0,
             gflops: 210.0,
             stage_port: 8090,
         }
@@ -321,6 +336,12 @@ mod tests {
         assert_eq!(p.usable_mb(), 21600);
         p.gpus.clear();
         assert_eq!(p.usable_mb(), 7200);
+        assert_eq!(
+            p.speed(),
+            400.0,
+            "a measured GPU speed is what a GPU stage runs at"
+        );
+        p.gpu_gbps = 0.0;
         assert_eq!(p.speed(), 38.5);
         p.mem_gbps = 0.0;
         assert_eq!(p.speed(), 8.0);

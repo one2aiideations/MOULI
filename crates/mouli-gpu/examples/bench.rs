@@ -14,6 +14,7 @@ fn main() {
     let mut model = Model::open(path).expect("open model");
     let gpu = Gpu::new().expect("GPU").decoder_only();
     println!("{:?}", gpu.info());
+    println!("memory read speed: {:?} GB/s", gpu.bandwidth_gbps());
     model.set_backend(Arc::new(gpu));
     let t = Instant::now();
     let mut s = Session::new(&model, n + 8).expect("session");

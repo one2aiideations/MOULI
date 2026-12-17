@@ -39,3 +39,4 @@ pub mod upstream;
 pub mod usage;
 pub mod vault;
 pub mod web;
+pub mod weights;
