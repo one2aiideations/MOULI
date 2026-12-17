@@ -185,6 +185,8 @@ fn watch_stop(set: nix::sys::signal::SigSet, stopping: Arc<AtomicBool>, bind: &s
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
+    let expanded = mouli_serve::config::expand(args)?;
+    let args = &expanded[..];
     let stop_signals = block_stop_signals();
     let models = flag(args, "--models").ok_or("--models DIR is required")?;
     let no_auth = args.iter().any(|a| a == "--no-auth");
@@ -528,6 +530,13 @@ fn main() {
                 Err(e) => Err(format!("unhealthy: {e}")),
             }
         }
+        Some("config-check") => match args.get(1) {
+            Some(f) => std::fs::read_to_string(f)
+                .map_err(|e| format!("{f}: {e}"))
+                .and_then(|t| mouli_serve::config::parse(&t).map_err(|e| format!("{f}: {e}")))
+                .map(|o| println!("ok: serve {}", o.join(" "))),
+            None => Err("usage: mouli-serve config-check FILE".into()),
+        },
         Some("serve") => serve(&args[1..]),
         _ => Err(USAGE.into()),
     };
@@ -548,8 +557,10 @@ commands:
   pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]   download a model
   fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]   will it fit, how fast?
   healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
+  config-check FILE                                            check a --config file and show the options it gives
 
 serve options:
+  --config FILE          read options from FILE (`name = value` lines; the command line wins)
   --bind ADDR            listen address (default 127.0.0.1:8080)
   --per-minute N         requests per key per minute (default 60)
   --daily-tokens N       tokens per key per UTC day (0 = no limit)

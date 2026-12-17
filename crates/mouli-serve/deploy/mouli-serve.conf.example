@@ -1,0 +1,25 @@
+# mouli-serve options in one file: `mouli-serve serve --config /etc/mouli/serve.conf`
+# One option per line, the flag's name without the dashes. A switch is just its name (or `name = true`).
+# Options on the command line replace the same option here. Put paths to key files here, never keys.
+# Check this file with: mouli-serve config-check /etc/mouli/serve.conf
+
+models = /var/lib/mouli/models
+keys = /etc/mouli/keys
+bind = 127.0.0.1:8080
+
+# Answer four requests at once; each keeps its own cache of `context` tokens.
+slots = 4
+context = 4096
+
+# Limits per key.
+per-minute = 60
+daily-tokens = 200000
+
+# After start the server may write only in the folders below (Linux).
+sandbox
+state = /var/lib/mouli/state
+log = /var/log/mouli/requests.log
+
+# Other servers as models (repeat the line for more).
+# upstream = big=https://example.org/v1#some-model
+# upstream-key-file = /etc/mouli/upstream-key
