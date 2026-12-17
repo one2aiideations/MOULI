@@ -412,7 +412,7 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let mut r = ReadDeadline::new(trickle(5, 0), ms(30), ms(30));
         let mut b = [0u8; 1];
-        r.read(&mut b).unwrap();
+        assert_eq!(r.read(&mut b).unwrap(), 1);
         r.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
         std::thread::sleep(ms(60));
         assert_eq!(
