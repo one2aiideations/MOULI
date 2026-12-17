@@ -14791,6 +14791,25 @@ pub mod backend {
             Err(BackendError::Unsupported)
         }
 
+        /// Whether [`Decoder::forward_picks`] works here.
+        fn supports_picks(&self) -> bool {
+            false
+        }
+
+        /// Runs `n` consecutive tokens (`xs`, the first at `pos0`) and returns the greedy pick
+        /// after each one: what checking a guess of the next few tokens needs, in one pass.
+        ///
+        /// # Errors
+        /// [`BackendError::Unsupported`] by default; or the device failed.
+        fn forward_picks(
+            &mut self,
+            _xs: &[f32],
+            _pos0: usize,
+            _n: usize,
+        ) -> Result<Vec<u32>, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+
         /// [`Decoder::advance`] for `n` consecutive prompt tokens at once: `xs` holds their
         /// embeddings one after another, the first at `pos0`. A device that pays a cost per call
         /// (a network hop, say) can do better by taking them together; the default goes one at
@@ -16124,6 +16143,12 @@ mod session {
             self.dev.is_some()
         }
 
+        /// Whether [`Session::forward_greedy`] works: on the CPU, or on a device that checks
+        /// several tokens at once.
+        pub fn can_pick(&self) -> bool {
+            self.dev.as_ref().is_none_or(|d| d.supports_picks())
+        }
+
         fn build(
             model: &'m Model,
             max_ctx: usize,
@@ -17415,10 +17440,24 @@ mod session {
         /// [`Session::truncate`] to drop the ones that turn out wrong. Not for Gemma 4 models
         /// (an error), and it needs at least two tokens.
         pub fn forward_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, LlmError> {
-            if tokens.len() < 2 || self.model.config().gemma4.is_some() || self.dev.is_some() {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
                 return Err(LlmError::BadConfig(
-                    "forward_greedy needs two tokens and a non-Gemma 4 model on the CPU",
+                    "forward_greedy needs two tokens and a non-Gemma 4 model",
                 ));
+            }
+            if let Some(d) = self.dev.as_mut() {
+                // A device that can check several tokens at once (a split model can).
+                if tokens.len() > self.limit - self.pos {
+                    return Err(LlmError::ContextFull);
+                }
+                let e = self.model.config().n_embd;
+                let mut xs = vec![0.0f32; tokens.len() * e];
+                for (i, tok) in tokens.iter().enumerate() {
+                    self.model.embed(*tok, &mut xs[i * e..(i + 1) * e])?;
+                }
+                let picks = d.forward_picks(&xs, self.pos, tokens.len())?;
+                self.pos += tokens.len();
+                return Ok(picks);
             }
             let mut picks = Vec::with_capacity(tokens.len());
             self.forward_chunk(tokens, false, Tail::Picks(&mut picks), &mut None)?;
