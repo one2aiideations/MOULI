@@ -28,6 +28,7 @@ pub const VALUES: &[&str] = &[
     "gpu-gbps",
     "keys",
     "log",
+    "max-connections",
     "models",
     "per-minute",
     "queue-per-key",

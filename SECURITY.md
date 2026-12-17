@@ -35,8 +35,11 @@ version or commit. We aim to answer within a week.
 - No TLS in the server itself (use a proxy); the key file and secrets file are protected only by file permissions.
 - `--sandbox` limits where the server can write; it does not limit what it can read or which network addresses it
   can reach.
-- The model-file reader and the HTTP and JSON parsers have unit tests but have not been fuzzed or put through a long
-  soak or load test.
+- The HTTP and JSON parsers were attacked by hand with 26 kinds of bad request (`crates/mouli-serve/tests/abuse.py`)
+  and survived, and a 15-minute soak (4 clients, abuse every 5 minutes) gave 368 of 368 answers with memory flat within 3%. There is no continuous fuzzing, and the model-file reader has unit tests but has not been fuzzed
+  against hostile files.
+- A whole request must arrive within 30 s and at most 128 connections are open at once, but there is no limit per
+  client address; do that at the proxy.
 - The server has been run on a development laptop and in a container, not yet in production. There is no GPU path.
 
 Treat the first releases as a preview: run them behind a proxy, on a machine you can afford to rebuild, and tell us

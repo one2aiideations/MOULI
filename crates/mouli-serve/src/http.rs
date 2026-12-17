@@ -190,6 +190,70 @@ pub fn cors() -> Option<&'static str> {
     CORS.get().map(String::as_str)
 }
 
+/// A stream whose read timeout can be set (what [`ReadDeadline`] needs).
+pub trait ReadTimeout {
+    /// Sets how long one read may block.
+    ///
+    /// # Errors
+    /// When the stream refuses.
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()>;
+}
+
+impl ReadTimeout for std::net::TcpStream {
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()> {
+        std::net::TcpStream::set_read_timeout(self, d)
+    }
+}
+
+/// Puts one overall limit on reading a request. A timeout on each read is not enough: a client
+/// that sends a byte every few seconds keeps every read alive for ever. The limit ends the first
+/// time the server writes, because it answers only after it has read the whole request, so a long
+/// model answer is not cut short.
+pub struct ReadDeadline<S> {
+    inner: S,
+    until: Option<std::time::Instant>,
+    per_read: std::time::Duration,
+}
+
+impl<S> ReadDeadline<S> {
+    /// Wraps `inner`: the request must be read within `total`, and no single read may block longer
+    /// than `per_read`.
+    pub fn new(inner: S, total: std::time::Duration, per_read: std::time::Duration) -> Self {
+        Self {
+            inner,
+            until: Some(std::time::Instant::now() + total),
+            per_read,
+        }
+    }
+}
+
+impl<S: Read + ReadTimeout> Read for ReadDeadline<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(until) = self.until {
+            let now = std::time::Instant::now();
+            if now >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the request took too long to arrive",
+                ));
+            }
+            self.inner
+                .set_read_timeout(Some((until - now).min(self.per_read)))?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for ReadDeadline<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.until = None;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 thread_local! {
     /// The id of the request this thread is answering (one request per connection).
     static REQUEST_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -281,6 +345,82 @@ pub fn write_sse(w: &mut impl Write, data: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives one byte per read, each after a pause: a client that trickles.
+    struct Trickle {
+        left: Vec<u8>,
+        pause: std::time::Duration,
+        timeouts: std::cell::RefCell<Vec<Option<std::time::Duration>>>,
+    }
+    impl Read for Trickle {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(self.pause);
+            if self.left.is_empty() {
+                return Ok(0);
+            }
+            b[0] = self.left.remove(0);
+            Ok(1)
+        }
+    }
+    impl Write for Trickle {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl ReadTimeout for Trickle {
+        fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()> {
+            self.timeouts.borrow_mut().push(d);
+            Ok(())
+        }
+    }
+    fn trickle(n: usize, pause_ms: u64) -> Trickle {
+        Trickle {
+            left: b"x".repeat(n),
+            pause: std::time::Duration::from_millis(pause_ms),
+            timeouts: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn a_request_that_trickles_in_is_cut_off_after_the_total_time() {
+        let ms = std::time::Duration::from_millis;
+        let mut r = ReadDeadline::new(trickle(1000, 10), ms(100), ms(60));
+        let mut b = [0u8; 1];
+        let mut got = 0;
+        let err = loop {
+            match r.read(&mut b) {
+                Ok(n) => got += n,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!((3..=15).contains(&got), "read {got} bytes before the cut");
+        // No single read was allowed longer than the time left, nor longer than per_read.
+        assert!(r
+            .inner
+            .timeouts
+            .borrow()
+            .iter()
+            .all(|t| t.unwrap() <= ms(60)));
+    }
+
+    #[test]
+    fn writing_ends_the_limit_so_a_slow_answer_is_not_cut() {
+        let ms = std::time::Duration::from_millis;
+        let mut r = ReadDeadline::new(trickle(5, 0), ms(30), ms(30));
+        let mut b = [0u8; 1];
+        assert_eq!(r.read(&mut b).unwrap(), 1);
+        r.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+        std::thread::sleep(ms(60));
+        assert_eq!(
+            r.read(&mut b).unwrap(),
+            1,
+            "after the first write the limit is gone"
+        );
+    }
 
     fn read(s: &[u8]) -> Result<Request, ReadError> {
         read_request(&mut &s[..])

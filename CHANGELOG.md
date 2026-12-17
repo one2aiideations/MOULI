@@ -16,6 +16,8 @@ Numbers in brackets are pull requests.
 - The workbook keeps what was typed (`raw`, `set_input`), has named ranges that formulas can use (`SUM(rates)`) and an active sheet, so the OS apps can move over from `mouli-sheet`.
 
 ### Server (`mouli-serve`)
+- `deploy/backup.sh` backs up keys, state and files (it refuses while the server runs, because a copy of the audit log taken mid-write will not start); the deploy README says how to restore, and the restore was tried end to end. `tests/abuse.py` (26 hostile-input cases) and `tests/load.py` are in the repo; the README explains why TLS stays in a proxy.
+- A whole request must arrive within 30 s however slowly it is sent (before, only each read had a timeout, so a client sending a byte every few seconds could hold a connection for ever). The limit ends when the server starts its answer, so a long model reply is not cut. The connection cap is now 128 (was 32, which 32 idle sockets could fill) and can be set with `--max-connections`.
 - Every response carries `X-Request-Id` (a plain one from the client is kept) and the `--log` line has the same `id`, so a client's error can be found in the log.
 - `deploy/make-release.sh` packs a built binary with its docs, unit file, example config, licence and `SHA256SUMS` into a tarball with its own checksum (the same bytes each time). `SECURITY.md` now says what the server does today (key expiry, revocation and model limits, the sandbox, the egress log, the secrets vault) and what is not done (TLS in the server, fuzzing, GPU).
 - `fit` (the command and `/v1/fit`) counts the extra cache each `--slots` slot keeps, so a model that fits with one slot but not with eight is no longer reported as fitting; a refusal says how many slots it was for.
