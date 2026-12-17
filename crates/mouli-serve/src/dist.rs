@@ -580,42 +580,47 @@ impl Pipeline {
             }
         }
     }
+}
 
-    fn open_stage(&self, addr: &str, ctx: usize, fp: &[u8; 32]) -> Result<Opened, BackendError> {
-        let dev = |e: String| BackendError::Device(format!("stage {addr}: {e}"));
-        let sock = addr
-            .to_socket_addrs()
-            .map_err(|e| dev(e.to_string()))?
-            .next()
-            .ok_or_else(|| dev("no address".into()))?;
-        let s = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
-            .map_err(|e| dev(e.to_string()))?;
-        let _ = s.set_nodelay(true);
-        s.set_read_timeout(Some(Duration::from_secs(120)))
-            .and_then(|()| s.set_write_timeout(Some(Duration::from_secs(30))))
-            .map_err(|e| dev(e.to_string()))?;
-        let mut ch = connect_chan(s, &self.secret).map_err(|e| dev(e.to_string()))?;
-        let mut open = vec![M_OPEN];
-        open.extend_from_slice(&(ctx as u32).to_le_bytes());
-        open.extend_from_slice(fp);
-        ch.send(&open).map_err(|e| dev(e.to_string()))?;
-        let r = ch.recv().map_err(|e| dev(e.to_string()))?;
-        match r.first() {
-            Some(&M_OPENED) if r.len() == 1 + 6 * 4 => {
-                let f = |i: usize| u32_at(&r, 1 + 4 * i).unwrap_or(0) as usize;
-                Ok(Opened::Ready {
-                    chan: ch,
-                    layers: f(0)..f(1),
-                    head: f(2) != 0,
-                    n_embd: f(3),
-                    n_vocab: f(4),
-                    n_layer: f(5),
-                })
-            }
-            Some(&M_OTHER_MODEL) => Ok(Opened::OtherModel),
-            Some(&M_ERROR) => Err(dev(String::from_utf8_lossy(&r[1..]).into_owned())),
-            _ => Err(dev("an unexpected answer".into())),
+fn open_stage_with(
+    secret: &[u8],
+    addr: &str,
+    ctx: usize,
+    fp: &[u8; 32],
+) -> Result<Opened, BackendError> {
+    let dev = |e: String| BackendError::Device(format!("stage {addr}: {e}"));
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| dev(e.to_string()))?
+        .next()
+        .ok_or_else(|| dev("no address".into()))?;
+    let s = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
+        .map_err(|e| dev(e.to_string()))?;
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(Duration::from_secs(120)))
+        .and_then(|()| s.set_write_timeout(Some(Duration::from_secs(30))))
+        .map_err(|e| dev(e.to_string()))?;
+    let mut ch = connect_chan(s, secret).map_err(|e| dev(e.to_string()))?;
+    let mut open = vec![M_OPEN];
+    open.extend_from_slice(&(ctx as u32).to_le_bytes());
+    open.extend_from_slice(fp);
+    ch.send(&open).map_err(|e| dev(e.to_string()))?;
+    let r = ch.recv().map_err(|e| dev(e.to_string()))?;
+    match r.first() {
+        Some(&M_OPENED) if r.len() == 1 + 6 * 4 => {
+            let f = |i: usize| u32_at(&r, 1 + 4 * i).unwrap_or(0) as usize;
+            Ok(Opened::Ready {
+                chan: ch,
+                layers: f(0)..f(1),
+                head: f(2) != 0,
+                n_embd: f(3),
+                n_vocab: f(4),
+                n_layer: f(5),
+            })
         }
+        Some(&M_OTHER_MODEL) => Ok(Opened::OtherModel),
+        Some(&M_ERROR) => Err(dev(String::from_utf8_lossy(&r[1..]).into_owned())),
+        _ => Err(dev("an unexpected answer".into())),
     }
 }
 
@@ -681,7 +686,7 @@ impl Pipeline {
             ));
         }
         for addr in &addrs {
-            match self.open_stage(addr, max_ctx, &fp)? {
+            match open_stage_with(&self.secret, addr, max_ctx, &fp)? {
                 // A stage of another model is not part of this one's pipeline.
                 Opened::OtherModel => {}
                 Opened::Ready {
@@ -725,22 +730,65 @@ impl Pipeline {
                 plan.config.n_layer
             )));
         }
+        // What each stage was sent is kept so a stage that goes away can be replaced and brought
+        // up to date; not for a context so long that this would take too much memory.
+        let keep = max_ctx * plan.config.n_embd * 4 <= REPLAY_LIMIT;
         Ok(Some(Box::new(Remote {
             hops: ready
                 .into_iter()
-                .map(|(layers, _, chan, addr)| Hop { chan, addr, layers })
+                .map(|(layers, _, chan, addr)| Hop {
+                    chan,
+                    addr,
+                    layers,
+                    sent: Vec::new(),
+                    keep,
+                })
                 .collect(),
             n_embd: plan.config.n_embd,
             n_vocab: plan.config.n_vocab,
+            again: Again {
+                secret: self.secret.clone(),
+                ctx: max_ctx,
+                fp,
+                source: match &self.stages {
+                    Stages::Fixed(v) => Source::Fixed(v.clone()),
+                    Stages::Found { ports, .. } => Source::Ports(ports.clone()),
+                },
+            },
         })))
     }
 }
+
+/// The most memory kept per stage to replay its input after a replacement.
+const REPLAY_LIMIT: usize = 256 << 20;
+/// How long a lost stage is waited for (or searched for) before the request fails.
+const RECOVERY_TIME: Duration = Duration::from_secs(30);
+/// Prompt tokens replayed to a replacement stage in one step.
+const REPLAY_CHUNK: usize = 64;
 
 /// One stage as a session sees it.
 struct Hop {
     chan: Chan<TcpStream>,
     addr: String,
     layers: Range<usize>,
+    /// The hidden states this stage has been given, position by position, so a replacement can
+    /// be brought up to date. Empty and unused when `keep` is false.
+    sent: Vec<f32>,
+    keep: bool,
+}
+
+/// Where to look for a replacement stage.
+enum Source {
+    Fixed(Vec<String>),
+    Ports(Vec<u16>),
+}
+
+/// What it takes to open a connection to a replacement stage.
+struct Again {
+    secret: Vec<u8>,
+    ctx: usize,
+    fp: [u8; 32],
+    source: Source,
 }
 
 /// A session spread over the stages: one connection to each.
@@ -748,11 +796,100 @@ struct Remote {
     hops: Vec<Hop>,
     n_embd: usize,
     n_vocab: usize,
+    again: Again,
+}
+
+/// What came back from one exchange with a stage.
+enum Exchange {
+    /// The stage answered.
+    Reply(Vec<u8>),
+    /// The connection failed: the stage may be gone.
+    Lost(std::io::Error),
+}
+
+fn exchange(hop: &mut Hop, pos0: usize, n: usize, want: bool, hidden: &[f32]) -> Exchange {
+    let mut m = vec![M_STEP];
+    m.extend_from_slice(&(pos0 as u32).to_le_bytes());
+    m.extend_from_slice(&(n as u32).to_le_bytes());
+    m.push(u8::from(want));
+    put_f32(&mut m, hidden);
+    if let Err(e) = hop.chan.send(&m) {
+        return Exchange::Lost(e);
+    }
+    match hop.chan.recv() {
+        Ok(r) => Exchange::Reply(r),
+        Err(e) => Exchange::Lost(e),
+    }
 }
 
 impl Remote {
+    /// Finds a stage for `hop`'s layers (the same one back again, or another that serves them),
+    /// gives it everything `hop` had been sent, and makes it the hop's connection.
+    fn replace(&self, hop: &mut Hop, n_embd: usize) -> Result<(), String> {
+        let end = Instant::now() + RECOVERY_TIME;
+        loop {
+            let addrs = match &self.again.source {
+                Source::Fixed(v) => v.clone(),
+                Source::Ports(p) => discover(&self.again.secret, p, DISCOVERY_WAIT),
+            };
+            for addr in addrs {
+                let Ok(Opened::Ready {
+                    chan, layers, head, ..
+                }) = open_stage_with(&self.again.secret, &addr, self.again.ctx, &self.again.fp)
+                else {
+                    continue;
+                };
+                let _ = head;
+                if layers != hop.layers {
+                    continue;
+                }
+                let mut fresh = Hop {
+                    chan,
+                    addr: addr.clone(),
+                    layers: layers.clone(),
+                    sent: Vec::new(),
+                    keep: false,
+                };
+                let have = hop.sent.len() / n_embd;
+                let mut at = 0;
+                let mut ok = true;
+                while at < have {
+                    let n = (have - at).min(REPLAY_CHUNK);
+                    let part = &hop.sent[at * n_embd..(at + n) * n_embd];
+                    match exchange(&mut fresh, at, n, false, part) {
+                        Exchange::Reply(r) if matches!(r.first(), Some(&(M_HIDDEN | M_DONE))) => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    at += n;
+                }
+                if ok {
+                    eprintln!(
+                        "mouli-serve: stage {} was replaced by {addr} ({have} positions replayed)",
+                        hop.addr
+                    );
+                    hop.chan = fresh.chan;
+                    hop.addr = addr;
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= end {
+                return Err(format!(
+                    "no stage for layers {}-{} came back within {} s",
+                    hop.layers.start,
+                    hop.layers.end,
+                    RECOVERY_TIME.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
     /// Sends `n` consecutive tokens' hidden states (`xs`, the first at `pos0`) through every
-    /// stage. With `want`, the last token's logits come back.
+    /// stage. With `want`, the last token's logits come back. A stage that stops answering is
+    /// replaced and brought up to date, and the step goes on.
     fn run(
         &mut self,
         xs: &[f32],
@@ -765,49 +902,85 @@ impl Remote {
                 "the hidden states have the wrong size".into(),
             ));
         }
+        let n_embd = self.n_embd;
         let mut hidden = xs.to_vec();
         let last = self.hops.len().saturating_sub(1);
-        for (i, hop) in self.hops.iter_mut().enumerate() {
-            let down = |e: std::io::Error| {
-                BackendError::Device(format!(
-                    "stage {} (layers {}-{}) is not answering: {e}",
-                    hop.addr, hop.layers.start, hop.layers.end
-                ))
+        for i in 0..self.hops.len() {
+            // Going back to an earlier position overwrites the cache there: forget what came after.
+            let mut hops = std::mem::take(&mut self.hops);
+            let hop = &mut hops[i];
+            if hop.keep {
+                if hop.sent.len() >= pos0 * n_embd {
+                    hop.sent.truncate(pos0 * n_embd);
+                } else {
+                    // A gap: this stage cannot be replayed from here on.
+                    hop.keep = false;
+                    hop.sent = Vec::new();
+                }
+            }
+            let mut tries = 0;
+            let reply = loop {
+                match exchange(hop, pos0, n, want && i == last, &hidden) {
+                    Exchange::Reply(r) => break Ok(r),
+                    Exchange::Lost(e) => {
+                        tries += 1;
+                        if !hop.keep || tries > 3 {
+                            break Err(BackendError::Device(format!(
+                                "stage {} (layers {}-{}) is not answering: {e}",
+                                hop.addr, hop.layers.start, hop.layers.end
+                            )));
+                        }
+                        if let Err(why) = self.replace(hop, n_embd) {
+                            break Err(BackendError::Device(format!(
+                                "stage {} (layers {}-{}) is gone: {e}; {why}",
+                                hop.addr, hop.layers.start, hop.layers.end
+                            )));
+                        }
+                    }
+                }
             };
-            let mut m = vec![M_STEP];
-            m.extend_from_slice(&(pos0 as u32).to_le_bytes());
-            m.extend_from_slice(&(n as u32).to_le_bytes());
-            m.push(u8::from(want && i == last));
-            put_f32(&mut m, &hidden);
-            hop.chan.send(&m).map_err(down)?;
-            let r = hop.chan.recv().map_err(down)?;
-            match (r.first(), i == last) {
+            let outcome = reply.and_then(|r| match (r.first(), i == last) {
                 (Some(&M_HIDDEN), false) => {
-                    hidden = get_f32(&r[1..], n * self.n_embd).ok_or_else(|| {
+                    if hop.keep {
+                        hop.sent.extend_from_slice(&hidden);
+                    }
+                    hidden = get_f32(&r[1..], n * n_embd).ok_or_else(|| {
                         BackendError::Device(format!("stage {} sent a bad hidden state", hop.addr))
                     })?;
+                    Ok(None)
                 }
                 (Some(&M_LOGITS), true) if want => {
-                    return get_f32(&r[1..], self.n_vocab).map(Some).ok_or_else(|| {
-                        BackendError::Device(format!("stage {} sent bad logits", hop.addr))
-                    });
+                    if hop.keep {
+                        hop.sent.extend_from_slice(&hidden);
+                    }
+                    get_f32(&r[1..], self.n_vocab)
+                        .map(|l| Some(Some(l)))
+                        .ok_or_else(|| {
+                            BackendError::Device(format!("stage {} sent bad logits", hop.addr))
+                        })
                 }
-                (Some(&M_DONE), true) if !want => return Ok(None),
-                (Some(&M_ERROR), _) => {
-                    return Err(BackendError::Device(format!(
-                        "stage {} (layers {}-{}): {}",
-                        hop.addr,
-                        hop.layers.start,
-                        hop.layers.end,
-                        String::from_utf8_lossy(&r[1..])
-                    )))
+                (Some(&M_DONE), true) if !want => {
+                    if hop.keep {
+                        hop.sent.extend_from_slice(&hidden);
+                    }
+                    Ok(Some(None))
                 }
-                _ => {
-                    return Err(BackendError::Device(format!(
-                        "stage {} gave an unexpected answer",
-                        hop.addr
-                    )))
-                }
+                (Some(&M_ERROR), _) => Err(BackendError::Device(format!(
+                    "stage {} (layers {}-{}): {}",
+                    hop.addr,
+                    hop.layers.start,
+                    hop.layers.end,
+                    String::from_utf8_lossy(&r[1..])
+                ))),
+                _ => Err(BackendError::Device(format!(
+                    "stage {} gave an unexpected answer",
+                    hop.addr
+                ))),
+            });
+            self.hops = hops;
+            match outcome? {
+                None => {}
+                Some(done) => return Ok(done),
             }
         }
         Err(BackendError::Device("the pipeline has no stages".into()))
