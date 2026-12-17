@@ -20,6 +20,7 @@ pub mod batch;
 pub mod browser;
 pub mod compat;
 pub mod config;
+pub mod dist;
 pub mod engine;
 pub mod fit;
 pub mod gate;

@@ -211,40 +211,50 @@ pub struct Call {
     pub arguments: String,
 }
 
+/// The `{...}` span that starts at the first `{` at or after `from`, skipping braces inside
+/// strings. None when there is no `{` or it is never closed.
+fn object_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    let at = from + text[from..].find('{')?;
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, &b) in text.as_bytes()[at..].iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((at, at + i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn arguments_text(a: &Value) -> String {
+    match a {
+        Value::Str(s) => s.clone(),
+        o @ Value::Obj(_) => o.to_json(),
+        _ => "{}".to_string(),
+    }
+}
+
 /// Looks for a call in the model's answer: a JSON object with a known `name` and an object under
 /// `arguments` (or `parameters`), possibly inside a code fence or after a few words.
 pub fn find_call(text: &str, tools: &[ToolDef]) -> Option<Call> {
-    let bytes = text.as_bytes();
     let mut start = 0;
-    while let Some(off) = text[start..].find('{') {
-        let at = start + off;
-        // The matching close brace, skipping strings.
-        let (mut depth, mut in_str, mut esc, mut end) = (0i32, false, false, None);
-        for (i, &b) in bytes[at..].iter().enumerate() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(at + i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = end?;
+    while let Some((at, end)) = object_span(text, start) {
         if let Ok(v) = json::parse(&text[at..end]) {
             let name = v
                 .str("name")
@@ -252,16 +262,36 @@ pub fn find_call(text: &str, tools: &[ToolDef]) -> Option<Call> {
             let args = v.get("arguments").or_else(|| v.get("parameters"));
             if let (Some(n), Some(a)) = (name, args) {
                 if tools.iter().any(|t| t.name == n) {
-                    let arguments = match a {
-                        Value::Str(s) => s.clone(),
-                        o @ Value::Obj(_) => o.to_json(),
-                        _ => "{}".to_string(),
-                    };
                     return Some(Call {
                         name: n.to_string(),
-                        arguments,
+                        arguments: arguments_text(a),
                     });
                 }
+            }
+        }
+        start = at + 1;
+    }
+    None
+}
+
+/// For when the client forced one function and the model wrote the call badly (a small model
+/// may spell the wrapper wrongly but still write the arguments): the first complete JSON object
+/// that is not itself a wrapper naming a function is taken as the arguments.
+pub fn salvage_forced(text: &str, tool: &ToolDef) -> Option<Call> {
+    let mut start = 0;
+    while let Some((at, end)) = object_span(text, start) {
+        if let Ok(v @ Value::Obj(_)) = json::parse(&text[at..end]) {
+            if let Some(a) = v.get("arguments").or_else(|| v.get("parameters")) {
+                return Some(Call {
+                    name: tool.name.clone(),
+                    arguments: arguments_text(a),
+                });
+            }
+            if v.get("name").is_none() && v.get("function").is_none() {
+                return Some(Call {
+                    name: tool.name.clone(),
+                    arguments: v.to_json(),
+                });
             }
         }
         start = at + 1;
@@ -333,6 +363,34 @@ impl StopFilter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_badly_written_forced_call_is_rescued_from_its_arguments() {
+        let tool = ToolDef {
+            name: "get_weather".into(),
+            description: String::new(),
+            parameters: "{}".into(),
+        };
+        // The wrapper is broken but the arguments object is whole.
+        let c = salvage_forced(
+            "{\"name\":\"get_weather\",\"\"}\n\n{\"city\":\"Pune\"}",
+            &tool,
+        )
+        .unwrap();
+        assert_eq!(
+            (c.name.as_str(), c.arguments.as_str()),
+            ("get_weather", "{\"city\":\"Pune\"}")
+        );
+        // A wrapper with arguments under a different spelling of the name still gives the arguments.
+        let c = salvage_forced("{\"name\":\"x\",\"parameters\":{\"a\":1}}", &tool).unwrap();
+        assert_eq!(c.arguments, "{\"a\":1}");
+        // Plain words, or only a wrapper without arguments, give nothing.
+        assert!(salvage_forced("I cannot do that.", &tool).is_none());
+        assert!(salvage_forced("{\"name\":\"get_weather\"}", &tool).is_none());
+        // Braces inside strings do not confuse the scan.
+        let c = salvage_forced("see {\"q\":\"a } b\"}", &tool).unwrap();
+        assert_eq!(c.arguments, "{\"q\":\"a } b\"}");
+    }
+
     use super::*;
 
     fn p(s: &str) -> Value {

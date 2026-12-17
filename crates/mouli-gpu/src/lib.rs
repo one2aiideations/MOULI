@@ -403,6 +403,17 @@ impl Backend for Gpu {
         resident::build(&self.core, plan, source, max_ctx)
     }
 
+    fn stage_decoder(
+        &self,
+        plan: &mouli_llm::backend::DevicePlan,
+        layers: std::ops::Range<usize>,
+        head: bool,
+        source: &dyn mouli_llm::backend::MatSource,
+        max_ctx: usize,
+    ) -> Result<Option<Box<dyn mouli_llm::backend::Decoder>>, BackendError> {
+        resident::build_range(&self.core, plan, source, max_ctx, layers, head)
+    }
+
     fn matvec(&self, w: &Weights<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
         if !self.products {
             return Err(BackendError::Unsupported);

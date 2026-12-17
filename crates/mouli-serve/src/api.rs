@@ -1318,10 +1318,19 @@ impl<B: Backend> Server<B> {
             }
         };
         let call = if extras.calls_possible() {
-            compat::find_call(&text, &extras.tools).filter(|c| match &extras.tool_choice {
-                compat::ToolChoice::Named(n) => &c.name == n,
-                _ => true,
-            })
+            compat::find_call(&text, &extras.tools)
+                .filter(|c| match &extras.tool_choice {
+                    compat::ToolChoice::Named(n) => &c.name == n,
+                    _ => true,
+                })
+                .or_else(|| match &extras.tool_choice {
+                    compat::ToolChoice::Named(n) => extras
+                        .tools
+                        .iter()
+                        .find(|t| &t.name == n)
+                        .and_then(|t| compat::salvage_forced(&text, t)),
+                    _ => None,
+                })
         } else {
             None
         };

@@ -15,6 +15,7 @@ use mouli_llm::backend::{BackendError, Decoder, DevicePlan, MatRef, MatSource, W
 use mouli_llm::gguf::GgmlType;
 use mouli_llm::RopeStyle;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 const DECODE: &str = include_str!("decode.wgsl");
@@ -111,7 +112,25 @@ fn mat_ok(core: &Core, m: &MatRef) -> bool {
 }
 
 pub(crate) fn can_run(core: &Core, plan: &DevicePlan, max_ctx: usize) -> bool {
+    can_run_range(core, plan, max_ctx, 0..plan.layers.len(), true)
+}
+
+/// Like [`can_run`] for layers `layers` only, with the output head when `head` (one stage of a
+/// model split across machines).
+pub(crate) fn can_run_range(
+    core: &Core,
+    plan: &DevicePlan,
+    max_ctx: usize,
+    layers: Range<usize>,
+    head: bool,
+) -> bool {
     let c = &plan.config;
+    let Some(mine) = plan.layers.get(layers) else {
+        return false;
+    };
+    if mine.is_empty() {
+        return false;
+    }
     if c.gemma4.is_some()
         || max_ctx == 0
         || c.n_head == 0
@@ -127,15 +146,22 @@ pub(crate) fn can_run(core: &Core, plan: &DevicePlan, max_ctx: usize) -> bool {
     }
     let cache = (c.n_head_kv * max_ctx * c.head_dim / 2 * 4) as u64;
     let scores = (c.n_head * max_ctx * 4) as u64;
-    let logits = (c.n_vocab * 4) as u64;
+    let logits = if head { (c.n_vocab * 4) as u64 } else { 0 };
     if cache.max(scores).max(logits) > core.max_binding.min(core.info.max_buffer) {
         return false;
     }
-    plan.layers.iter().all(|l| {
+    mine.iter().all(|l| {
         [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
             .into_iter()
             .all(|m| mat_ok(core, m))
-    }) && mat_ok(core, &plan.output)
+    }) && (!head || mat_ok(core, &plan.output))
+}
+
+/// What to copy into the read-back buffer after a step.
+enum Copy {
+    Nothing,
+    Logits,
+    Hidden,
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +181,8 @@ struct Resident {
     max_ctx: usize,
     n_embd: usize,
     n_vocab: usize,
+    /// Whether this decoder ends the network (has the output head).
+    head: bool,
     /// `freq[i]` of the rotation, so the table for a position is made exactly as the CPU makes it.
     freqs: Vec<f32>,
     x: wgpu::Buffer,
@@ -176,7 +204,19 @@ pub(crate) fn build(
     source: &dyn MatSource,
     max_ctx: usize,
 ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
-    if !can_run(core, plan, max_ctx) {
+    build_range(core, plan, source, max_ctx, 0..plan.layers.len(), true)
+}
+
+/// Builds a decoder for layers `layers` of the network, with the output head when `head`.
+pub(crate) fn build_range(
+    core: &Arc<Core>,
+    plan: &DevicePlan,
+    source: &dyn MatSource,
+    max_ctx: usize,
+    layers: Range<usize>,
+    head: bool,
+) -> Result<Option<Box<dyn Decoder>>, BackendError> {
+    if !can_run_range(core, plan, max_ctx, layers.clone(), head) {
         return Ok(None);
     }
     let c = &plan.config;
@@ -210,12 +250,12 @@ pub(crate) fn build(
     let gate = f32s(c.n_ff);
     let up = f32s(c.n_ff);
     let hidden = f32s(c.n_ff);
-    let logits = f32s(c.n_vocab);
+    let logits = f32s(if head { c.n_vocab } else { 1 });
     let scores = f32s(nh * max_ctx);
     let rope_tab = f32s(c.rope_dim);
     let ctl = make(16, STORE);
     let read = make(
-        c.n_vocab * 4,
+        c.n_vocab.max(c.n_embd) * 4,
         wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
     );
     // Slots a step does not use get their own unused buffers: one buffer may not be bound twice
@@ -355,7 +395,7 @@ pub(crate) fn build(
     };
 
     let mut body = Vec::new();
-    for l in &plan.layers {
+    for l in &plan.layers[layers] {
         let (kc, vc) = (
             make(nkv * max_ctx * hd / 2 * 4, STORE),
             make(nkv * max_ctx * hd / 2 * 4, STORE),
@@ -422,11 +462,15 @@ pub(crate) fn build(
         body.push(matrix(&l.w_down, &hidden, &xn)?);
         body.push(add(&x, &xn, c.n_embd));
     }
-    let out_norm = floats(&plan.output_norm);
-    let tail = vec![
-        norm(&x, &out_norm, &xn),
-        matrix(&plan.output, &xn, &logits)?,
-    ];
+    let tail = if head {
+        let out_norm = floats(&plan.output_norm);
+        vec![
+            norm(&x, &out_norm, &xn),
+            matrix(&plan.output, &xn, &logits)?,
+        ]
+    } else {
+        Vec::new()
+    };
     let freqs = (0..c.rope_dim / 2)
         .map(|i| c.rope_base.powf(-((2 * i) as f32) / c.rope_dim as f32))
         .collect();
@@ -435,6 +479,7 @@ pub(crate) fn build(
         max_ctx,
         n_embd: c.n_embd,
         n_vocab: c.n_vocab,
+        head,
         freqs,
         x,
         ctl,
@@ -447,7 +492,7 @@ pub(crate) fn build(
 }
 
 impl Resident {
-    fn encode(&self, ops: &[&[Op]], copy_logits: bool) -> wgpu::CommandBuffer {
+    fn encode(&self, ops: &[&[Op]], copy: Copy) -> wgpu::CommandBuffer {
         let core = &self.core;
         let mut enc = core
             .device
@@ -467,8 +512,20 @@ impl Resident {
                 pass.dispatch_workgroups(op.groups[0], op.groups[1], op.groups[2]);
             }
         }
-        if copy_logits {
-            enc.copy_buffer_to_buffer(&self.logits, 0, &self.read, 0, (self.n_vocab * 4) as u64);
+        match copy {
+            Copy::Nothing => {}
+            Copy::Logits => {
+                enc.copy_buffer_to_buffer(
+                    &self.logits,
+                    0,
+                    &self.read,
+                    0,
+                    (self.n_vocab * 4) as u64,
+                );
+            }
+            Copy::Hidden => {
+                enc.copy_buffer_to_buffer(&self.x, 0, &self.read, 0, (self.n_embd * 4) as u64);
+            }
         }
         enc.finish()
     }
@@ -504,7 +561,7 @@ impl Decoder for Resident {
             return Err(dev("the logits have the wrong length"));
         }
         self.feed(x, pos)?;
-        let cb = self.encode(&[&self.body, &self.tail], true);
+        let cb = self.encode(&[&self.body, &self.tail], Copy::Logits);
         self.core.queue.submit(Some(cb));
         let slice = self.read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -527,11 +584,55 @@ impl Decoder for Resident {
 
     fn advance(&mut self, x: &[f32], pos: usize) -> Result<(), BackendError> {
         self.feed(x, pos)?;
-        let cb = self.encode(&[&self.body], false);
+        let cb = self.encode(&[&self.body], Copy::Nothing);
         self.core.queue.submit(Some(cb));
         // Not waited for: the queue runs in order, and the next call (or the final `forward`)
         // comes after this work. Poll so finished work is released.
         self.core.device.poll(wgpu::Maintain::Poll);
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        x: &mut [f32],
+        pos: usize,
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), BackendError> {
+        let want = logits.is_some();
+        if want && !self.head {
+            return Err(dev("this decoder has no output head"));
+        }
+        self.feed(x, pos)?;
+        let (tail, copy, n) = if want {
+            (&self.tail[..], Copy::Logits, self.n_vocab)
+        } else {
+            (&[][..], Copy::Hidden, self.n_embd)
+        };
+        let cb = self.encode(&[&self.body, tail], copy);
+        self.core.queue.submit(Some(cb));
+        let slice = self.read.slice(..(n * 4) as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.core.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| dev("the device never answered"))?
+            .map_err(dev)?;
+        {
+            let data = slice.get_mapped_range();
+            let out: &mut [f32] = match logits {
+                Some(l) => l,
+                None => x,
+            };
+            if out.len() != n {
+                return Err(dev("the output has the wrong length"));
+            }
+            for (o, c) in out.iter_mut().zip(data.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
+            }
+        }
+        self.read.unmap();
         Ok(())
     }
 }

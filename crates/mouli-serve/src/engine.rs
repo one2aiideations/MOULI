@@ -120,6 +120,8 @@ enum Event {
 /// session borrows its model, so the two must live together); dropping this frees both.
 struct Worker {
     name: String,
+    /// Size and modified time of the file when it was loaded; a change means a new file.
+    stamp: Option<(u64, std::time::SystemTime)>,
     jobs: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -368,8 +370,32 @@ impl Engine {
         self.worker = None;
     }
 
+    /// The models in the folder now, so a file added or removed while the server runs shows up
+    /// without a restart. If the folder cannot be read, the list from the start is used.
+    fn current_names(&self) -> Vec<String> {
+        list_models(&self.dir).unwrap_or_else(|_| self.names.clone())
+    }
+
+    fn check_known(&self, model: &str) -> Result<(), String> {
+        if self.current_names().iter().any(|n| n == model) {
+            Ok(())
+        } else {
+            Err(format!("unknown model {model}"))
+        }
+    }
+
+    fn stamp_of(&self, name: &str) -> Option<(u64, std::time::SystemTime)> {
+        let m = std::fs::metadata(self.dir.join(format!("{name}.gguf"))).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    }
+
     fn load(&mut self, name: &str) -> Result<(), String> {
-        if self.worker.as_ref().is_some_and(|w| w.name == name) {
+        let stamp = self.stamp_of(name);
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.name == name && w.stamp == stamp)
+        {
             return Ok(());
         }
         self.worker = None; // free the old one first
@@ -400,6 +426,7 @@ impl Engine {
             .map_err(|e| format!("starting the model thread: {e}"))?;
         let worker = Worker {
             name: name.to_string(),
+            stamp,
             jobs: Some(jobs),
             thread: Some(thread),
         };
@@ -843,15 +870,11 @@ fn generate(
 
 impl Backend for Engine {
     fn models(&self) -> Vec<String> {
-        self.names.clone()
+        self.current_names()
     }
 
     fn embed(&mut self, model: &str, inputs: &[String]) -> Result<(Vec<Vec<f32>>, usize), String> {
-        self.names
-            .iter()
-            .any(|n| n == model)
-            .then_some(())
-            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.check_known(model)?;
         self.load(model)?;
         let (reply, events) = channel();
         let job = Job {
@@ -892,11 +915,7 @@ impl Backend for Engine {
         model: &str,
         emit: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Finish, String> {
-        self.names
-            .iter()
-            .any(|n| n == model)
-            .then_some(())
-            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.check_known(model)?;
         self.load(model)?;
         let jobs = self
             .worker
@@ -920,11 +939,7 @@ impl Backend for Engine {
         if self.slots <= 1 {
             return Ok(None);
         }
-        self.names
-            .iter()
-            .any(|n| n == model)
-            .then_some(())
-            .ok_or_else(|| format!("unknown model {model}"))?;
+        self.check_known(model)?;
         self.load(model)?;
         let jobs = self
             .worker
@@ -1088,6 +1103,26 @@ mod tests {
         let mut p = vec![b'a', 0xE0, 0xA4]; // an unfinished three-byte character
         assert_eq!(drain_utf8(&mut p), "a");
         assert_eq!(p, vec![0xE0, 0xA4], "kept for the next piece");
+    }
+
+    #[test]
+    fn models_added_or_removed_while_running_show_up_and_a_replaced_file_is_noticed() {
+        let d = std::env::temp_dir().join(format!("mouli-serve-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("one.gguf"), b"x").unwrap();
+        let e = Engine::open(&d).unwrap();
+        assert_eq!(e.models(), vec!["one"]);
+        std::fs::write(d.join("two.gguf"), b"xx").unwrap();
+        assert_eq!(e.models(), vec!["one", "two"]);
+        assert!(e.check_known("two").is_ok());
+        std::fs::remove_file(d.join("one.gguf")).unwrap();
+        assert_eq!(e.models(), vec!["two"]);
+        assert!(e.check_known("one").is_err());
+        let before = e.stamp_of("two");
+        std::fs::write(d.join("two.gguf"), b"xxx").unwrap();
+        assert_ne!(before, e.stamp_of("two"));
+        assert_eq!(e.stamp_of("gone"), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

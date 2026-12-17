@@ -178,6 +178,10 @@ not limited by this.
 
 **Calling it from a web page.** Browsers refuse calls to another origin unless the server allows it. `--cors-origin https://app.example.com` (or `*`) adds `Access-Control-Allow-Origin` to every answer and replies to the browser's `OPTIONS` check under `/v1/`. It does not replace the key: the page still has to send `Authorization: Bearer ...`, and anyone who can read the page's code can read that key, so give such pages their own key with a small allowance (`--daily-tokens`).
 
+## Changing models without a restart
+
+The models folder is read again on every request. Add a model by copying it in under a name that does not end in `.gguf` and renaming it into place once it is complete (a half-copied file would be read as a broken model). Remove a model by deleting its file. Replace one by renaming a new file over the old one; the next request for it loads the new file. With `--sandbox` the folder is read-only to the server, so do these as the user that owns the folder; the server needs no signal and no restart.
+
 ## Getting a model (`pull`)
 
 ```
@@ -226,6 +230,41 @@ Llama-3.2-1B Q4_K_M takes about 210 ms per token there against about 80 ms on it
 four model shapes on the device and on the CPU, and rewind, replay and prefill) but not bit for bit. A discrete GPU
 reads its own memory several times faster than this machine's whole memory system, which is where this should
 pay off; that has not been measured, and no number is claimed for it.
+
+## One model on several machines (`stage` and `--pipeline`)
+
+A model too big for one machine's memory can be split by layers. Each machine runs some of the layers; the machine that serves the API sends every token through them in order.
+
+On each machine that holds layers (a 16-layer model split in two):
+
+```
+mouli-serve stage --models /srv/models --model llama --layers 0-8  --bind 10.0.0.2:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+mouli-serve stage --models /srv/models --model llama --layers 8-16 --bind 10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+```
+
+`--layers 0-8` means layers 0 to 7. The stages together must cover every layer once. A stage maps the model file, so layers it never runs are never read into its memory, and it keeps the keys and values only for its own layers.
+
+On the machine that serves the API:
+
+```
+mouli-serve serve --models /srv/models --keys /etc/mouli/keys --pipeline 10.0.0.2:8090,10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret
+```
+
+It still needs the model file (for the vocabulary and the embedding table) but runs none of the layers. Everything else (keys, limits, tools, `--agent`) works as before. The startup log says `llama runs on pipeline`; if a stage cannot be reached, or serves a different model, the log says so and that model runs on this machine's CPU instead.
+
+### Finding stages by themselves
+
+Instead of listing addresses, start the stages with the same secret and let the API server find them: `serve --pipeline auto --pipeline-secret-file FILE`. Each stage listens for probes on UDP port 8091 (`--discover-port N` changes it, `--no-discover` turns it off). The API server broadcasts a probe when it opens a model and every stage on the same network that knows the secret answers with its address, model and layers. The probe is signed with the secret and a stage answers only a valid one, with an answer no bigger than the probe, so a stranger gets nothing and a probe cannot be used to flood someone else. The list is looked up again when it is more than ten seconds old, so a stage that is started or stopped is noticed by the next new conversation. `auto:8091,8092` probes several ports. Stages of different models can share the network: each model uses the stages that serve it. Broadcasts stay on the local network and are often blocked in cloud networks; there, list the addresses. `pipeline-check auto --pipeline-secret-file FILE` shows what is found.
+
+Check it before and after you start: `mouli-serve pipeline-check 10.0.0.2:8090,10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret` asks each stage who it is, and says which layers are missing or served twice, which stage is down, and whether they serve the same model. It exits 0 only when the pipeline is complete. `serve` prints the same report when it starts.
+
+What to know:
+
+- **It does not make one request faster.** The stages work one after another and each token goes through the network to every stage, so it is slower than one machine that could hold the model. It is for models that do not fit. Several requests at once (`--slots`) keep the stages busier. A prompt goes in chunks of up to 64 tokens, so a long prompt costs a few round trips per stage, not one per token.
+- **The traffic is encrypted and authenticated.** After a challenge-response on the shared secret, every message is sealed with ChaCha20-Poly1305, so the prompt-derived hidden states are not readable on the wire and a message cannot be altered, replayed or reordered. There is no forward secrecy: someone who has the secret and a recording can read it. Put the secret in a file of at least 16 characters readable only by the server's user, and change it when people or machines change. Still prefer a private network; a stage accepts connections from anyone who can reach its port and knows the secret.
+- **A stage that goes away is replaced.** The API server keeps what each stage was sent (for contexts up to 256 MB of hidden states per stage). If a stage stops answering, it waits up to 30 seconds for the same stage to return or for another to serve the same layers (found by address list or by `auto`), replays what the old one had seen, and the reply goes on; the log says `stage ... was replaced`. If none returns, the request fails with a message naming the stage and its layers. A stage restarted between requests is handled the same way.
+- **A stage can use a GPU.** `mouli-serve stage ... --gpu` (a build with `--features gpu`, see "Running on a GPU") runs that stage's layers on the device when it can run them (Llama and Qwen families in Q4_K, Q6_K or Q8_0), and says so in its log; otherwise it runs them on the CPU. Stages can differ: one machine with a GPU and one without work together. Only the layers a stage runs are put on its device, so a model larger than one card's memory can be spread over several. `serve --gpu` does not combine with `--pipeline`: the machine that serves the API runs no layers. Gemma 4 models cannot be split yet.
+- Written from the layer arithmetic out and checked on one machine (two stages and a coordinator on loopback gave the same text as a single process, including a 319-token prompt, a stage taken away and brought back, and one stage on the integrated GPU with the other on the CPU, found by `auto`); not yet run across real machines.
 
 ## Will it fit? (`fit` and `/v1/fit`)
 
