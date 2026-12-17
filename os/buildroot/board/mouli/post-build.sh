@@ -41,6 +41,21 @@ for pair in "MOULI_SERVE_BIN:mouli-serve" "MOULI_CORE_BIN:mouli-core" "MOULI_MES
         echo "MOULI post-build: installed /usr/bin/$name"
     fi
 done
+if [ -n "${MOULI_SERVE_GPU_BIN:-}" ] && [ -x "$MOULI_SERVE_GPU_BIN" ]; then
+    # A program built on the CI machine runs only if the image's glibc is at least as new as the
+    # newest glibc symbol it uses. Stop here, with the numbers, if it is not.
+    need=$(objdump -T "$MOULI_SERVE_GPU_BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+    have=$(ls "${TARGET_DIR}"/lib/libc-*.so "${TARGET_DIR}"/usr/lib/libc-*.so 2>/dev/null | head -1 | sed 's/.*libc-//; s/\.so//')
+    if [ -z "$have" ]; then
+        have=$(strings "${TARGET_DIR}/lib/libc.so.6" 2>/dev/null | sed -n 's/.*release version \([0-9.]*\).*/\1/p' | head -1)
+    fi
+    if [ -n "$need" ] && [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | tail -1)" != "$have" ]; then
+        echo "MOULI post-build: mouli-serve-gpu needs glibc $need but the image has $have; build it on an older system" >&2
+        exit 1
+    fi
+    install -D -m 0755 "$MOULI_SERVE_GPU_BIN" "${TARGET_DIR}/usr/bin/mouli-serve-gpu"
+    echo "MOULI post-build: installed /usr/bin/mouli-serve-gpu (needs glibc ${need:-?}, image has ${have:-?})"
+fi
 "$(dirname "$0")/../../../tools/write-version.sh" "${TARGET_DIR}" "${MOULI_RELEASE_VERSION:-}"
 mkdir -p "${TARGET_DIR}/mouli/models" "${TARGET_DIR}/var/log"
 if [ -n "${MOULI_MODEL:-}" ] && [ -f "${MOULI_MODEL}" ]; then
