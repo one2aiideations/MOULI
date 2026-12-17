@@ -40,7 +40,7 @@ pub use project::{ProjectApp, SharedProject};
 #[cfg(feature = "office")]
 pub use sheet::{range_text, SharedBook, SheetApp};
 #[cfg(feature = "office")]
-pub use store::{parse_workbook, workbook_text};
+pub use store::{parse_project, parse_workbook, project_text, workbook_text};
 #[cfg(feature = "office")]
 pub use studio::{doc_text, new_doc, SharedDoc, StudioApp};
 
@@ -52,6 +52,8 @@ pub struct Apps {
     pub book: SharedBook,
     /// The document the Studio application edits.
     pub doc: SharedDoc,
+    /// The projects the Project application edits.
+    pub project: SharedProject,
 }
 
 /// Creates the applications and registers them with `ws`.
@@ -63,9 +65,11 @@ pub fn register(ws: &mut Workspace) -> Result<Apps> {
     let apps = Apps {
         book: Rc::new(RefCell::new(crate::book::new_book())),
         doc: Rc::new(RefCell::new(crate::studio::new_doc())),
+        project: ProjectApp::new_store(),
     };
     ws.register_app(Box::new(SheetApp::new(apps.book.clone())))?;
     ws.register_app(Box::new(StudioApp::new(apps.doc.clone())))?;
+    ws.register_app(Box::new(ProjectApp::new(apps.project.clone())))?;
     Ok(apps)
 }
 
@@ -79,17 +83,6 @@ pub fn register_crm(ws: &mut Workspace, tenant: &str, clock: Clock) -> Result<Sh
     let crm = CrmApp::new_crm();
     ws.register_app(Box::new(CrmApp::new(crm.clone(), tenant, clock)))?;
     Ok(crm)
-}
-
-/// Creates the Project application and registers it with `ws`.
-///
-/// # Errors
-/// The registry's error when a capability name is taken.
-#[cfg(feature = "office")]
-pub fn register_project(ws: &mut Workspace) -> Result<SharedProject> {
-    let store = ProjectApp::new_store();
-    ws.register_app(Box::new(ProjectApp::new(store.clone())))?;
-    Ok(store)
 }
 
 /// Creates the Code application and registers it with `ws`. Choose the project folder with

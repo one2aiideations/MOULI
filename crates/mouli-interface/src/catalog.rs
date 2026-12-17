@@ -244,7 +244,8 @@ const BUILTIN: &[Entry] = &[
         ],
         Status::Untested,
     )
-    .needs(&[Need::DataDisk]),
+    .needs(&[Need::DataDisk])
+    .owns(&["project"]),
     app(
         "forge",
         "Forge",

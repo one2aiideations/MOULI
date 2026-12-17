@@ -2544,6 +2544,7 @@ dependencies = [
  "mouli-player",
  "mouli-project",
  "mouli-studio-suite",
+ "serde_json",
  "tempfile",
 ]
 

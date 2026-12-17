@@ -91,7 +91,7 @@ pub struct Device<B: Backend> {
 /// Where the applications are saved, and what was last written there.
 struct AppStore {
     dir: std::path::PathBuf,
-    saved: (String, String),
+    saved: (String, String, String),
 }
 
 impl<B: Backend> Device<B> {
@@ -197,6 +197,7 @@ impl<B: Backend> Device<B> {
         let saved = (
             mouli_apps::workbook_text(&apps.book.borrow()),
             mouli_apps::doc_text(&apps.doc.borrow()),
+            mouli_apps::project_text(&apps.project.borrow()).unwrap_or_default(),
         );
         self.store = Some(AppStore {
             dir: dir.to_path_buf(),
@@ -215,6 +216,7 @@ impl<B: Backend> Device<B> {
         let now = (
             mouli_apps::workbook_text(&apps.book.borrow()),
             mouli_apps::doc_text(&apps.doc.borrow()),
+            mouli_apps::project_text(&apps.project.borrow()).unwrap_or_default(),
         );
         if now == store.saved {
             return;

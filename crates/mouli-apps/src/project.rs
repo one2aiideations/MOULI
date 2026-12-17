@@ -274,13 +274,13 @@ pub fn columns() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::register_project;
+    use crate::register;
     use mouli_interface::{Permissions, Policy, Reply, Workspace};
     use std::collections::BTreeMap;
 
     fn setup() -> (Workspace, SharedProject, String) {
         let mut ws = Workspace::new(Policy::default(), Default::default()).unwrap();
-        let store = register_project(&mut ws).unwrap();
+        let store = register(&mut ws).unwrap().project;
         ws.add_role(Permissions::new("pm", &["project.*"]));
         ws.add_role(Permissions::new(
             "viewer",

@@ -7,6 +7,7 @@
 
 use crate::book::{BookExt, Workbook};
 use crate::Apps;
+use mouli_project::model::Store;
 use mouli_studio_suite::interchange::{export_docx, import_docx};
 use std::fmt::Write as _;
 use std::fs;
@@ -15,6 +16,9 @@ use std::path::Path;
 
 const SHEET_FILE: &str = "sheet.mouli";
 const DOC_FILE: &str = "document.docx";
+const PROJECT_FILE: &str = "project.json";
+/// Largest project file read back; a bigger one is refused, not loaded.
+const MAX_PROJECT_BYTES: u64 = 32 * 1024 * 1024;
 const SHEET_MAGIC: &str = "MOULI-SHEET 1";
 /// Most cells a saved workbook may hold; stops a damaged file from using all memory.
 const MAX_CELLS: usize = 200_000;
@@ -169,6 +173,41 @@ pub fn parse_workbook(text: &str) -> Result<Workbook, String> {
     Ok(book)
 }
 
+/// The projects as text (JSON).
+///
+/// # Errors
+/// The serialiser's message.
+pub fn project_text(store: &Store) -> Result<String, String> {
+    serde_json::to_string(store).map_err(|e| e.to_string())
+}
+
+/// Reads what [`project_text`] wrote. Dependencies must point at tasks of the same project and
+/// not loop; otherwise the file is refused and nothing is changed.
+///
+/// # Errors
+/// A message when the text is not a project file or breaks those rules.
+pub fn parse_project(text: &str) -> Result<Store, String> {
+    let store: Store = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let project_of: std::collections::HashMap<&str, &str> = store
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.project_id.as_str()))
+        .collect();
+    for t in &store.tasks {
+        for d in &t.dependencies {
+            if project_of.get(d.as_str()) != Some(&t.project_id.as_str()) {
+                return Err(format!(
+                    "task {} depends on {d}, which is not in its project",
+                    t.id
+                ));
+            }
+        }
+    }
+    // Also refuses a loop of dependencies.
+    mouli_project::schedule::critical_path(&store.tasks).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
 /// Writes `bytes` to `path` so that a crash leaves the old content or the new, never a mix.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
@@ -188,7 +227,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Apps {
-    /// Saves the workbook and the document into `dir` (created if missing).
+    /// Saves the workbook, the document and the projects into `dir` (created if missing).
     ///
     /// # Errors
     /// The file system's message.
@@ -198,6 +237,11 @@ impl Apps {
         write_atomic(
             &dir.join(SHEET_FILE),
             workbook_text(&self.book.borrow()).as_bytes(),
+        )
+        .map_err(io)?;
+        write_atomic(
+            &dir.join(PROJECT_FILE),
+            project_text(&self.project.borrow())?.as_bytes(),
         )
         .map_err(io)?;
         let doc = self.doc.borrow();
@@ -235,6 +279,19 @@ impl Apps {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("{DOC_FILE}: {e}")),
         };
+        let project = match fs::metadata(dir.join(PROJECT_FILE)) {
+            Ok(m) if m.len() > MAX_PROJECT_BYTES => {
+                return Err(format!("{PROJECT_FILE}: file is too large"))
+            }
+            Ok(_) => read(PROJECT_FILE)?
+                .map(|t| parse_project(&t).map_err(|e| format!("{PROJECT_FILE}: {e}")))
+                .transpose()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{PROJECT_FILE}: {e}")),
+        };
+        if let Some(p) = project {
+            *self.project.borrow_mut() = p;
+        }
         if let Some(b) = book {
             *self.book.borrow_mut() = b;
         }
@@ -293,6 +350,59 @@ mod tests {
         );
         assert_eq!(y.active, 1);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn projects_survive_a_round_trip_and_damaged_project_files_are_refused() {
+        let a = apps();
+        let (p, t1, t2) = {
+            let mut s = a.project.borrow_mut();
+            let p = s.add_project("Launch").unwrap();
+            let t1 = s.add_task(&p, "Design \"v2\"").unwrap();
+            let t2 = s.add_task(&p, "Build").unwrap();
+            s.add_dependency(&t2, &t1).unwrap();
+            s.update_task_status(&t1, "Done").unwrap();
+            (p, t1, t2)
+        };
+        let d = dir("project");
+        a.save(&d).unwrap();
+        let b = apps();
+        b.load(&d).unwrap();
+        assert_eq!(*a.project.borrow(), *b.project.borrow());
+        assert_eq!(b.project.borrow().tasks.len(), 2);
+        // A dependency into another project, a loop, and junk are all refused.
+        let good = project_text(&a.project.borrow()).unwrap();
+        let mut other = a.project.borrow().clone();
+        let p2 = other.add_project("Other").unwrap();
+        let t3 = other.add_task(&p2, "Z").unwrap();
+        other
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == t2)
+            .unwrap()
+            .dependencies = vec![t3];
+        assert!(parse_project(&project_text(&other).unwrap())
+            .unwrap_err()
+            .contains("not in its project"));
+        let mut looped = a.project.borrow().clone();
+        looped
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == t1)
+            .unwrap()
+            .dependencies = vec![t2];
+        assert!(parse_project(&project_text(&looped).unwrap()).is_err());
+        assert!(parse_project("garbage").is_err());
+        assert!(parse_project(&good).is_ok());
+        fs::write(d.join(PROJECT_FILE), "garbage").unwrap();
+        let c = apps();
+        let e = c.load(&d).unwrap_err();
+        assert!(e.contains("project.json"), "{e}");
+        assert!(
+            c.project.borrow().projects.is_empty(),
+            "nothing half-loaded"
+        );
+        let _ = (p, fs::remove_dir_all(&d));
     }
 
     #[test]
