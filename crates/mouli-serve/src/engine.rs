@@ -302,6 +302,8 @@ pub struct Engine {
     memory: Option<Budget>,
     stream: bool,
     slots: usize,
+    /// Where the matrix work goes instead of the CPU, when asked for (`--gpu`).
+    device: Option<Arc<dyn mouli_llm::backend::Backend>>,
     worker: Option<Worker>,
 }
 
@@ -322,6 +324,7 @@ impl Engine {
             memory: None,
             stream: false,
             slots: 1,
+            device: None,
             worker: None,
         })
     }
@@ -351,6 +354,13 @@ impl Engine {
         self.worker = None;
     }
 
+    /// Runs models on `device` (a GPU) when it can run them whole; one it cannot run whole stays
+    /// on the CPU. The loaded model is reloaded on the next request.
+    pub fn set_device(&mut self, device: Arc<dyn mouli_llm::backend::Backend>) {
+        self.device = Some(device);
+        self.worker = None;
+    }
+
     /// Lets a model that does not fit in RAM run by reading layers from its file as needed
     /// (slow, but it runs). Off by default. The loaded model is reloaded on the next request.
     pub fn allow_streaming(&mut self, on: bool) {
@@ -367,6 +377,7 @@ impl Engine {
         let (jobs, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let (label, cache_tokens, slots) = (name.to_string(), self.cache_tokens, self.slots);
+        let device = self.device.clone();
         let memory = self
             .memory
             .clone()
@@ -377,7 +388,15 @@ impl Engine {
             });
         let thread = std::thread::Builder::new()
             .name(format!("mouli-model-{name}"))
-            .spawn(move || run_worker(&path, &label, cache_tokens, memory, slots, &rx, &ready_tx))
+            .spawn(move || {
+                let config = WorkerConfig {
+                    cache_tokens,
+                    memory,
+                    slots,
+                    device,
+                };
+                run_worker(&path, &label, config, &rx, &ready_tx);
+            })
             .map_err(|e| format!("starting the model thread: {e}"))?;
         let worker = Worker {
             name: name.to_string(),
@@ -394,15 +413,27 @@ impl Engine {
 
 /// The worker thread: loads the model, reports whether that worked, then serves jobs until the
 /// channel closes.
-fn run_worker(
-    path: &Path,
-    name: &str,
+/// What a model's worker thread is told when it starts.
+struct WorkerConfig {
     cache_tokens: usize,
     memory: Option<Budget>,
     slots: usize,
+    device: Option<Arc<dyn mouli_llm::backend::Backend>>,
+}
+
+fn run_worker(
+    path: &Path,
+    name: &str,
+    config: WorkerConfig,
     jobs: &Receiver<Job>,
     ready: &Sender<Result<(), String>>,
 ) {
+    let WorkerConfig {
+        cache_tokens,
+        memory,
+        slots,
+        device,
+    } = config;
     let mut cache_tokens = cache_tokens;
     let loaded = (|| {
         let mut stream_budget = None;
@@ -427,11 +458,25 @@ fn run_worker(
                 stops.push(one);
             }
         }
-        let model = match stream_budget {
+        let mut model = match stream_budget {
             Some(bytes) => Model::open_streamed(path, bytes),
             None => Model::open(path),
         }
         .map_err(|e| format!("{name}: model: {e:?}"))?;
+        if let Some(d) = &device {
+            model.set_backend(Arc::clone(d));
+            // Upload the weights now rather than on the first request, and say where it runs.
+            match model.open_decoder(1) {
+                Ok(Some(_)) => eprintln!("mouli-serve: {name} runs on {}", d.name()),
+                Ok(None) => eprintln!(
+                    "mouli-serve: {name} runs on the CPU (the device cannot run this model whole)"
+                ),
+                Err(e) => {
+                    eprintln!("mouli-serve: {name}: the device failed ({e:?}); using the CPU");
+                    model.set_backend(Arc::new(mouli_llm::backend::Cpu));
+                }
+            }
+        }
         Ok::<_, String>((model, tok, template, stops))
     })();
     let (model, tok, template, stops) = match loaded {
@@ -493,7 +538,7 @@ fn embed_all(
             return Err("the text is too short to embed".into());
         }
         tokens += ids.len();
-        let mut s = Session::new(model, ids.len()).map_err(|e| format!("{e:?}"))?;
+        let mut s = Session::new_cpu(model, ids.len()).map_err(|e| format!("{e:?}"))?;
         out.push(s.embedding(&ids).map_err(|e| format!("{e:?}"))?);
     }
     Ok((out, tokens))
@@ -714,7 +759,8 @@ fn generate(
     // a guess of a few tokens is checked in one pass, and the right ones cost no extra pass.
     let speculate = job.temperature <= 0.0
         && json.is_none()
-        && std::env::var_os("MOULI_NO_SPECULATE").is_none();
+        && std::env::var_os("MOULI_NO_SPECULATE").is_none()
+        && !run.peek(Session::on_device)?;
     let mut text: Vec<u32> = if speculate { ids.to_vec() } else { Vec::new() };
     let mut ready: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     let mut carried: Option<u32> = None;

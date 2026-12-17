@@ -26,3 +26,5 @@ log = /var/log/mouli/requests.log
 
 # Open connections at once (default 128); more get 503. A request must arrive within 30 seconds.
 # max-connections = 128
+# Run models on the GPU when it can run them whole (needs a build with the gpu feature).
+# gpu

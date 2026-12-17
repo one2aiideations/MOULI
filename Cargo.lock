@@ -2782,6 +2782,7 @@ version = "0.1.0"
 dependencies = [
  "mouli-agentic",
  "mouli-crypto",
+ "mouli-gpu",
  "mouli-http",
  "mouli-interface",
  "mouli-llm",

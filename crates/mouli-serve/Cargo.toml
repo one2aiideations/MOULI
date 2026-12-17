@@ -19,5 +19,12 @@ mouli-mcp = { path = "../mouli-mcp" }
 sha2 = "0.10"
 nix = { version = "0.29", default-features = false, features = ["signal"] }
 
+mouli-gpu = { path = "../mouli-gpu", optional = true }
+
+[features]
+# `--gpu`: run the whole model on a Vulkan, Metal or DirectX device. Off by default: the static
+# image has no way to load a graphics driver.
+gpu = ["dep:mouli-gpu"]
+
 [lints]
 workspace = true

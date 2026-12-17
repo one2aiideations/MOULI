@@ -10,11 +10,28 @@ struct Params {
 }
 
 @group(0) @binding(0) var<storage, read> w: array<u32>;
-@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> x4: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
 @group(0) @binding(3) var<uniform> p: Params;
 
-var<workgroup> partial: array<f32, 64>;
+// A workgroup of 256 threads answers ROWS rows: 64 threads for each, so there are a quarter as many
+// workgroups to start and the cost of adding up is shared.
+const ROWS: u32 = 4u;
+var<workgroup> partial: array<f32, 256>;
+
+fn xv(i: u32) -> f32 {
+    return x4[i >> 2u][i & 3u];
+}
+
+// Four bytes starting at byte `off`, which need not be a multiple of four.
+fn u32_at(off: u32) -> u32 {
+    let sh = (off & 3u) * 8u;
+    let lo = w[off >> 2u];
+    if (sh == 0u) {
+        return lo;
+    }
+    return (lo >> sh) | (w[(off >> 2u) + 1u] << (32u - sh));
+}
 
 fn byte_at(off: u32) -> u32 {
     return (w[off >> 2u] >> ((off & 3u) * 8u)) & 255u;
@@ -48,112 +65,184 @@ fn min_of(s: u32, j: u32) -> u32 {
 fn reduce(lane: u32, mine: f32) -> f32 {
     partial[lane] = mine;
     workgroupBarrier();
+    let l = lane & 63u;
     for (var s = 32u; s > 0u; s = s >> 1u) {
-        if (lane < s) {
+        if (l < s) {
             partial[lane] = partial[lane] + partial[lane + s];
         }
         workgroupBarrier();
     }
-    return partial[0];
+    return partial[lane - l];
 }
 
-fn row_of(wid: vec3<u32>) -> u32 {
-    return wid.x + wid.z * 65535u;
+fn row_of(wid: vec3<u32>, lane: u32) -> u32 {
+    return (wid.x + wid.z * 65535u) * ROWS + (lane >> 6u);
 }
 
+var<workgroup> partial4: array<vec4<f32>, 64>;
+
+// Adds up four sums at once across the 64 threads (one per row of the group of four).
+fn reduce4(lane: u32, mine: vec4<f32>) -> vec4<f32> {
+    partial4[lane] = mine;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if (lane < s) {
+            partial4[lane] = partial4[lane] + partial4[lane + s];
+        }
+        workgroupBarrier();
+    }
+    return partial4[0];
+}
+
+fn store4(first: u32, tok: u32, v: vec4<f32>) {
+    for (var r = 0u; r < ROWS; r = r + 1u) {
+        if (first + r < p.rows) {
+            out[tok * p.rows + first + r] = v[r];
+        }
+    }
+}
+
+fn first_row(wid: vec3<u32>) -> u32 {
+    return (wid.x + wid.z * 65535u) * ROWS;
+}
+
+fn nib_lo(q: u32) -> vec4<f32> {
+    return vec4<f32>(f32(q & 15u), f32((q >> 8u) & 15u), f32((q >> 16u) & 15u), f32((q >> 24u) & 15u));
+}
+
+fn nib_hi(q: u32) -> vec4<f32> {
+    return vec4<f32>(f32((q >> 4u) & 15u), f32((q >> 12u) & 15u), f32((q >> 20u) & 15u), f32((q >> 28u) & 15u));
+}
+
+// Four 6-bit values: the low four bits of each byte of `wl` and the low two bits of each of `wh`.
+fn six(wl: u32, wh: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(i32((wl & 15u) | ((wh & 3u) << 4u)) - 32),
+        f32(i32(((wl >> 8u) & 15u) | (((wh >> 8u) & 3u) << 4u)) - 32),
+        f32(i32(((wl >> 16u) & 15u) | (((wh >> 16u) & 3u) << 4u)) - 32),
+        f32(i32(((wl >> 24u) & 15u) | (((wh >> 24u) & 3u) << 4u)) - 32));
+}
+
+// A workgroup of 64 threads answers four rows. A thread takes one slice of a block (16 low and 16
+// high nibbles of one 64-value group) and reads that slice of the input once for all four rows.
 @compute @workgroup_size(64)
 fn q4_k(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = row_of(wid);
+    let first = first_row(wid);
     let tok = wid.y;
     let nb = p.cols / 256u;
-    var acc = 0.0;
-    if (row < p.rows) {
-        for (var u = lane; u < nb * 8u; u = u + 64u) {
-            let b = u / 8u;
-            let j = u % 8u;
+    var acc = vec4<f32>(0.0);
+    for (var u = lane; u < nb * 8u; u = u + 64u) {
+        let b = u / 8u;
+        let r = u % 8u;
+        let g = r / 2u;
+        let half = r % 2u;
+        let xb = (tok * p.cols + b * 256u + g * 64u + half * 16u) >> 2u;
+        let xl0 = x4[xb];
+        let xl1 = x4[xb + 1u];
+        let xl2 = x4[xb + 2u];
+        let xl3 = x4[xb + 3u];
+        let xh0 = x4[xb + 8u];
+        let xh1 = x4[xb + 9u];
+        let xh2 = x4[xb + 10u];
+        let xh3 = x4[xb + 11u];
+        let ones = vec4<f32>(1.0);
+        let sxl = dot(xl0 + xl1 + xl2 + xl3, ones);
+        let sxh = dot(xh0 + xh1 + xh2 + xh3, ones);
+        for (var rr = 0u; rr < ROWS; rr = rr + 1u) {
+            let row = first + rr;
+            if (row >= p.rows) {
+                break;
+            }
             let base = row * p.row_bytes + b * 144u;
             let d = half_at(base);
             let dmin = half_at(base + 2u);
-            let sc = f32(scale_of(base + 4u, j));
-            let mn = f32(min_of(base + 4u, j));
-            let qs = base + 16u + (j / 2u) * 32u;
-            let hi = (j & 1u) == 1u;
-            let xb = tok * p.cols + b * 256u + j * 32u;
-            var sq = 0.0;
-            var sx = 0.0;
-            for (var l = 0u; l < 32u; l = l + 1u) {
-                let q = byte_at(qs + l);
-                let nib = select(q & 15u, q >> 4u, hi);
-                let xv = x[xb + l];
-                sq = sq + f32(nib) * xv;
-                sx = sx + xv;
-            }
-            acc = acc + d * sc * sq - dmin * mn * sx;
+            let j0 = 2u * g;
+            let sc0 = f32(scale_of(base + 4u, j0));
+            let mn0 = f32(min_of(base + 4u, j0));
+            let sc1 = f32(scale_of(base + 4u, j0 + 1u));
+            let mn1 = f32(min_of(base + 4u, j0 + 1u));
+            let qs = (base + 16u + g * 32u + half * 16u) >> 2u;
+            let q0 = w[qs];
+            let q1 = w[qs + 1u];
+            let q2 = w[qs + 2u];
+            let q3 = w[qs + 3u];
+            let sq0 = dot(nib_lo(q0), xl0) + dot(nib_lo(q1), xl1) + dot(nib_lo(q2), xl2) + dot(nib_lo(q3), xl3);
+            let sq1 = dot(nib_hi(q0), xh0) + dot(nib_hi(q1), xh1) + dot(nib_hi(q2), xh2) + dot(nib_hi(q3), xh3);
+            acc[rr] = acc[rr] + d * (sc0 * sq0 + sc1 * sq1) - dmin * (mn0 * sxl + mn1 * sxh);
         }
     }
-    let total = reduce(lane, acc);
-    if (lane == 0u && row < p.rows) {
-        out[tok * p.rows + row] = total;
+    let total = reduce4(lane, acc);
+    if (lane == 0u) {
+        store4(first, tok, total);
     }
 }
 
+// Same layout for Q6_K: a thread takes 16 values of one block and reads their input once for the
+// four rows.
 @compute @workgroup_size(64)
 fn q6_k(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = row_of(wid);
+    let first = first_row(wid);
     let tok = wid.y;
     let nb = p.cols / 256u;
-    var acc = 0.0;
-    if (row < p.rows) {
-        for (var u = lane; u < nb * 16u; u = u + 64u) {
-            let b = u / 16u;
-            let g = u % 16u;
+    var acc = vec4<f32>(0.0);
+    for (var u = lane; u < nb * 16u; u = u + 64u) {
+        let b = u / 16u;
+        let g = u % 16u;
+        let hf = g / 8u;
+        let gg = g % 8u;
+        let k = gg / 2u;
+        let part = (gg % 2u) * 16u;
+        let qh_shift = 2u * k;
+        let ql_shift = 4u * (k >> 1u);
+        let xb = (tok * p.cols + b * 256u + hf * 128u + 32u * k + part) >> 2u;
+        let x0 = x4[xb];
+        let x1 = x4[xb + 1u];
+        let x2 = x4[xb + 2u];
+        let x3 = x4[xb + 3u];
+        for (var rr = 0u; rr < ROWS; rr = rr + 1u) {
+            let row = first + rr;
+            if (row >= p.rows) {
+                break;
+            }
             let base = row * p.row_bytes + b * 210u;
             let d = half_at(base + 208u);
             let sc = f32(signed_byte_at(base + 192u + g));
-            let hf = g / 8u;
-            let gg = g % 8u;
-            let k = gg / 2u;
-            let part = (gg % 2u) * 16u;
-            let qh_shift = 2u * k;
-            let ql_shift = 4u * (k >> 1u);
             let ql_at = base + hf * 64u + (k & 1u) * 32u + part;
             let qh_at = base + 128u + hf * 32u + part;
-            let xb = tok * p.cols + b * 256u + hf * 128u + 32u * k + part;
-            var s = 0.0;
-            for (var l = 0u; l < 16u; l = l + 1u) {
-                let lo = (byte_at(ql_at + l) >> ql_shift) & 15u;
-                let hi = (byte_at(qh_at + l) >> qh_shift) & 3u;
-                s = s + f32(i32(lo | (hi << 4u)) - 32) * x[xb + l];
-            }
-            acc = acc + d * sc * s;
+            let s = dot(six(u32_at(ql_at) >> ql_shift, u32_at(qh_at) >> qh_shift), x0)
+                + dot(six(u32_at(ql_at + 4u) >> ql_shift, u32_at(qh_at + 4u) >> qh_shift), x1)
+                + dot(six(u32_at(ql_at + 8u) >> ql_shift, u32_at(qh_at + 8u) >> qh_shift), x2)
+                + dot(six(u32_at(ql_at + 12u) >> ql_shift, u32_at(qh_at + 12u) >> qh_shift), x3);
+            acc[rr] = acc[rr] + d * sc * s;
         }
     }
-    let total = reduce(lane, acc);
-    if (lane == 0u && row < p.rows) {
-        out[tok * p.rows + row] = total;
+    let total = reduce4(lane, acc);
+    if (lane == 0u) {
+        store4(first, tok, total);
     }
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn q8_0(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let row = row_of(wid);
+    let row = row_of(wid, lane);
+    let l = lane & 63u;
     let tok = wid.y;
     let nb = p.cols / 32u;
     var acc = 0.0;
     if (row < p.rows) {
-        for (var b = lane; b < nb; b = b + 64u) {
+        for (var b = l; b < nb; b = b + 64u) {
             let base = row * p.row_bytes + b * 34u;
             let d = half_at(base);
             let xb = tok * p.cols + b * 32u;
             var s = 0.0;
             for (var l = 0u; l < 32u; l = l + 1u) {
-                s = s + f32(signed_byte_at(base + 2u + l)) * x[xb + l];
+                s = s + f32(signed_byte_at(base + 2u + l)) * xv(xb + l);
             }
             acc = acc + d * s;
         }
     }
     let total = reduce(lane, acc);
-    if (lane == 0u && row < p.rows) {
+    if (l == 0u && row < p.rows) {
         out[tok * p.rows + row] = total;
     }
 }
