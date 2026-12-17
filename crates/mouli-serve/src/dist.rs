@@ -52,7 +52,7 @@ const M_HIDDEN: u8 = 4;
 const M_LOGITS: u8 = 5;
 const M_DONE: u8 = 6;
 const M_OTHER_MODEL: u8 = 254;
-const M_ERROR: u8 = 255;
+pub(crate) const M_ERROR: u8 = 255;
 
 /// Reads a shared secret from a file: its text without surrounding white space.
 ///
@@ -70,11 +70,11 @@ pub fn read_secret(path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Compares two tags without stopping at the first difference.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn random(n: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn random(n: usize) -> std::io::Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut v)?;
     Ok(v)
@@ -87,13 +87,13 @@ pub fn fingerprint(config: &mouli_llm::Config) -> [u8; 32] {
     Sha256::digest(format!("{config:?}").as_bytes()).into()
 }
 
-fn bad(msg: impl Into<String>) -> std::io::Error {
+pub(crate) fn bad(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
 }
 
 /// A connection after the handshake: frames in both directions, each tagged.
-struct Chan<S> {
-    s: S,
+pub(crate) struct Chan<S> {
+    pub(crate) s: S,
     key: [u8; 32],
     /// 0 when this side is the coordinator, 1 for a stage.
     side: u8,
@@ -109,7 +109,7 @@ fn nonce(dir: u8, seq: u64) -> [u8; 12] {
 }
 
 impl<S: Read + Write> Chan<S> {
-    fn send(&mut self, payload: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn send(&mut self, payload: &[u8]) -> std::io::Result<()> {
         if payload.len() > MAX_FRAME {
             return Err(bad("frame too large"));
         }
@@ -123,7 +123,7 @@ impl<S: Read + Write> Chan<S> {
         self.s.flush()
     }
 
-    fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+    pub(crate) fn recv(&mut self) -> std::io::Result<Vec<u8>> {
         let mut len = [0u8; 4];
         self.s.read_exact(&mut len)?;
         let n = u32::from_le_bytes(len) as usize;
@@ -140,7 +140,7 @@ impl<S: Read + Write> Chan<S> {
 }
 
 /// The coordinator's side of the handshake.
-fn connect_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
+pub(crate) fn connect_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
     let nc = random(NONCE)?;
     let mut hello = MAGIC.to_vec();
     hello.extend_from_slice(&nc);
@@ -164,7 +164,7 @@ fn connect_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Cha
 }
 
 /// A stage's side of the handshake.
-fn accept_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
+pub(crate) fn accept_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
     let mut hello = [0u8; MAGIC.len() + NONCE];
     s.read_exact(&mut hello)?;
     if &hello[..MAGIC.len()] != MAGIC {

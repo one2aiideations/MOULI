@@ -233,6 +233,17 @@ pay off; that has not been measured, and no number is claimed for it.
 
 On a discrete GPU the server also reads each input vector as 8-bit blocks and adds up with the integer dot product, as llama.cpp does on CUDA; on an integrated GPU it uses plain floats (an Intel UHD 620 has no such instruction and was the same speed either way). `MOULI_GPU_INT8=1` or `0` forces it on or off (with `docker run`, `-e MOULI_GPU_INT8=1`). The answers differ from the float path by the rounding of the input, as the CPU's 8-bit path does; the speed on a discrete card is not measured yet.
 
+## Stages with no model file (`seed` and `--fetch-from`)
+
+A machine that holds the model shares it: `mouli-serve seed --models DIR --pipeline-secret-file FILE --bind 0.0.0.0:8093`. A stage then needs nothing on disk:
+
+```
+mouli-serve stage --model NAME --layers 0-16 --stage-cache /var/lib/mouli-serve/stage \
+  --fetch-from SEED1:8093,SEED2:8093 --pipeline-secret-file FILE --bind 0.0.0.0:8090
+```
+
+It downloads the model's header and only the tensors of its own layers (the last stage also gets the output tensors), in 1 MiB chunks checked against a SHA-256 list, from every seed at once. Chunks that are already there and correct are reused, so a stopped download resumes and a stage given more layers later fetches only the difference. The stage prints a root hash; `--weights-sha256 ROOT` on other stages makes them refuse any file that does not hash to it. The cache file has the model's full size but is sparse: do not point `serve` at it. A stage refuses layers that cannot fit in the machine's memory and says how much they need.
+
 ## One model on several machines (`stage` and `--pipeline`)
 
 A model too big for one machine's memory can be split by layers. Each machine runs some of the layers; the machine that serves the API sends every token through them in order.

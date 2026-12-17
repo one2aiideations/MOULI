@@ -276,11 +276,94 @@ fn pipeline_check(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Refuses layers that cannot fit: the weights of these layers and the key/value cache of a full
+/// context must fit in this machine's memory (`MemTotal`), and a warning says when they do not fit
+/// in what is free now.
+fn stage_memory_check(
+    model: &mouli_llm::Model,
+    layers: std::ops::Range<usize>,
+    max_ctx: usize,
+) -> Result<(), String> {
+    let g = model.gguf();
+    let c = model.config();
+    let weights: u64 = mouli_serve::weights::wanted(g, &layers, c.n_layer)
+        .iter()
+        .map(|r| r.end - r.start)
+        .sum();
+    // Keys and values, 4 bytes each, for every layer, position and kv head.
+    let cache = (layers.len() * 2 * c.n_head_kv * c.head_dim * max_ctx.min(c.n_ctx) * 4) as u64;
+    let need = weights + cache;
+    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kb = |k: &str| -> Option<u64> {
+        mem.lines()
+            .find_map(|l| {
+                l.strip_prefix(k)?
+                    .trim_start_matches(':')
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|v| v * 1024)
+    };
+    let mb = |b: u64| b >> 20;
+    if let Some(total) = kb("MemTotal") {
+        if need > total {
+            return Err(format!(
+                "layers {}-{} need about {} MB ({} MB of weights, {} MB of key/value cache at a context of {}) and this machine has {} MB in all: give this stage fewer layers or a smaller --context",
+                layers.start, layers.end, mb(need), mb(weights), mb(cache), max_ctx.min(c.n_ctx), mb(total)
+            ));
+        }
+    }
+    if let Some(free) = kb("MemAvailable") {
+        if need > free {
+            eprintln!(
+                "mouli-serve stage: warning: these layers need about {} MB and {} MB is free now; it may swap or be slow",
+                mb(need), mb(free)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `seed`: share model files with stages that have none (see `mouli_serve::weights`).
+fn seed_command(args: &[String]) -> Result<(), String> {
+    let expanded = mouli_serve::config::expand(args)?;
+    let args = &expanded[..];
+    let dir = flag(args, "--models").ok_or("--models DIR is required")?;
+    let secret = mouli_serve::dist::read_secret(
+        &flag(args, "--pipeline-secret-file").ok_or("--pipeline-secret-file FILE is required")?,
+    )?;
+    let bind = flag(args, "--bind").unwrap_or_else(|| "127.0.0.1:8093".into());
+    let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
+    eprintln!("mouli-serve seed: sharing {dir}/*.gguf on {bind} (encrypted and authenticated; each model is hashed the first time it is asked for)");
+    mouli_serve::weights::serve_seed(
+        &listener,
+        &mouli_serve::weights::SeedConfig {
+            dir: PathBuf::from(dir),
+            secret,
+            max_connections: 16,
+        },
+        &AtomicBool::new(false),
+    )
+}
+
 /// `stage`: run some layers of a model for a pipeline (see `mouli_serve::dist`).
 fn stage_command(args: &[String]) -> Result<(), String> {
     let expanded = mouli_serve::config::expand(args)?;
     let args = &expanded[..];
-    let dir = flag(args, "--models").ok_or("--models DIR is required")?;
+    let fetch_from = flag(args, "--fetch-from");
+    let dir = match (&fetch_from, flag(args, "--models")) {
+        (_, Some(d)) => d,
+        (Some(_), None) => {
+            flag(args, "--stage-cache").ok_or("--stage-cache DIR is required with --fetch-from")?
+        }
+        (None, None) => {
+            return Err(
+                "--models DIR is required (or --fetch-from ADDR with --stage-cache DIR)".into(),
+            )
+        }
+    };
     let name = flag(args, "--model").ok_or("--model NAME is required")?;
     let layers =
         flag(args, "--layers").ok_or("--layers FIRST-LAST is required (LAST is not run)")?;
@@ -327,9 +410,36 @@ fn stage_command(args: &[String]) -> Result<(), String> {
     {
         return Err("--model must be a plain file name without .gguf".into());
     }
-    let path = PathBuf::from(&dir).join(format!("{name}.gguf"));
+    let mut path = PathBuf::from(&dir).join(format!("{name}.gguf"));
+    if let Some(from) = &fetch_from {
+        // Nothing on disk is needed: fetch the header and this stage's layers from peers.
+        let cache = PathBuf::from(flag(args, "--stage-cache").unwrap_or_else(|| dir.clone()));
+        let peers: Vec<String> = from.split(',').map(|p| p.trim().to_string()).collect();
+        let pin = match flag(args, "--weights-sha256") {
+            Some(h) => {
+                Some(mouli_serve::weights::unhex(&h).ok_or("--weights-sha256 is 64 hex digits")?)
+            }
+            None => None,
+        };
+        let got = mouli_serve::weights::fetch(&mouli_serve::weights::Fetch {
+            peers: &peers,
+            secret: &cfg.secret,
+            name: &name,
+            layers: a..b,
+            cache_dir: &cache,
+            pin,
+        })?;
+        eprintln!(
+            "mouli-serve stage: weights ready ({} chunks fetched, {} already there; pin with --weights-sha256 {})",
+            got.downloaded,
+            got.reused,
+            mouli_serve::weights::hex(&got.root)
+        );
+        path = got.path;
+    }
     let mut model =
         mouli_llm::Model::open(&path).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    stage_memory_check(&model, a..b, cfg.max_ctx)?;
     if let Some(d) = &cfg.device {
         model.set_backend(Arc::clone(d));
         let head = b == model.config().n_layer;
@@ -739,6 +849,7 @@ fn main() {
             None => Err("usage: mouli-serve config-check FILE".into()),
         },
         Some("stage") => stage_command(&args[1..]),
+        Some("seed") => seed_command(&args[1..]),
         Some("pipeline-check") => pipeline_check(&args[1..]),
         Some("serve") => serve(&args[1..]),
         _ => Err(USAGE.into()),
@@ -763,6 +874,7 @@ commands:
   healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
   config-check FILE                                            check a --config file and show the options it gives
   pipeline-check ADDR,ADDR --pipeline-secret-file FILE         ask each stage who it is; exit 0 if the pipeline is complete
+  seed --models DIR --pipeline-secret-file FILE [--bind ADDR]   share model files with stages that have none (use `stage --fetch-from ADDR,ADDR --stage-cache DIR`)
   stage --models DIR --model NAME --layers A-B --pipeline-secret-file FILE [--bind ADDR] [--context N]
                                                                run layers A..B of a model for a pipeline
 
