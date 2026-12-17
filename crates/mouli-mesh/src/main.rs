@@ -81,9 +81,9 @@ fn listen(
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             continue;
         };
-        if let Some(p) = open(key, &buf[..n]) {
+        if let Some((p, ts)) = open(key, &buf[..n]) {
             let line = describe(&p);
-            if reg.update(p, from.ip(), Instant::now()) {
+            if reg.update_at(p, ts, from.ip(), Instant::now()) {
                 if !quiet {
                     println!("{} {line}", from.ip());
                 }

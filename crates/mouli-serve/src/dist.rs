@@ -18,8 +18,8 @@
 //! change it when staff or machines change. A prompt is sent a chunk at a time, not a token at a
 //! time, so a long prompt costs a few round trips per stage.
 
-use mouli_crypto::aead;
 use mouli_crypto::hmac::hmac_sha256;
+use mouli_crypto::{aead, x25519};
 use mouli_llm::backend::{Backend, BackendError, Cpu, Decoder, DevicePlan, MatSource, Weights};
 use mouli_llm::{Model, Session};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
-const MAGIC: &[u8; 10] = b"MOULIPIPE1";
+const MAGIC: &[u8; 10] = b"MOULIPIPE2";
 /// The largest frame accepted, before any memory is set aside for it.
 const MAX_FRAME: usize = 16 << 20;
 /// Bytes the cipher adds to a frame.
@@ -139,24 +139,39 @@ impl<S: Read + Write> Chan<S> {
     }
 }
 
-/// The coordinator's side of the handshake.
+/// A fresh key pair for one connection (the private half is never reused or stored).
+fn ephemeral() -> std::io::Result<([u8; 32], [u8; 32])> {
+    let mut sk = [0u8; 32];
+    sk.copy_from_slice(&random(32)?);
+    Ok((sk, x25519::public_key(&sk)))
+}
+
+/// The coordinator's side of the handshake. The shared secret proves who each side is; a fresh
+/// Diffie-Hellman exchange makes the session key, so a recording of the traffic stays unreadable
+/// even if the secret leaks later.
 pub(crate) fn connect_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
     let nc = random(NONCE)?;
+    let (sk, cpub) = ephemeral()?;
     let mut hello = MAGIC.to_vec();
     hello.extend_from_slice(&nc);
+    hello.extend_from_slice(&cpub);
     s.write_all(&hello)?;
-    let mut reply = [0u8; NONCE + 32];
+    let mut reply = [0u8; NONCE + 32 + 32];
     s.read_exact(&mut reply)?;
-    let (ns, proof) = reply.split_at(NONCE);
-    let want = hmac_sha256(secret, &[b"srv", &nc[..], ns].concat());
+    let (ns, rest) = reply.split_at(NONCE);
+    let (spub, proof) = rest.split_at(32);
+    let t = [&nc[..], ns, &cpub[..], spub].concat();
+    let want = hmac_sha256(secret, &[b"srv", &t[..]].concat());
     if !same(proof, &want) {
         return Err(bad("the stage does not know the shared secret"));
     }
-    s.write_all(&hmac_sha256(secret, &[b"cli", ns, &nc[..]].concat()))?;
+    let spub: [u8; 32] = spub.try_into().map_err(|_| bad("bad key"))?;
+    let dh = x25519::shared_secret(&sk, &spub).ok_or_else(|| bad("a bad key exchange"))?;
+    s.write_all(&hmac_sha256(secret, &[b"cli", &t[..]].concat()))?;
     s.flush()?;
     Ok(Chan {
         s,
-        key: hmac_sha256(secret, &[b"key", &nc[..], ns].concat()),
+        key: hmac_sha256(secret, &[b"key", &t[..], &dh[..]].concat()),
         side: 0,
         sent: 0,
         got: 0,
@@ -165,28 +180,34 @@ pub(crate) fn connect_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io:
 
 /// A stage's side of the handshake.
 pub(crate) fn accept_chan<S: Read + Write>(mut s: S, secret: &[u8]) -> std::io::Result<Chan<S>> {
-    let mut hello = [0u8; MAGIC.len() + NONCE];
-    s.read_exact(&mut hello)?;
+    let mut hello = [0u8; MAGIC.len() + NONCE + 32];
+    // The magic first, so a stranger who sends something shorter is refused at once.
+    s.read_exact(&mut hello[..MAGIC.len()])?;
     if &hello[..MAGIC.len()] != MAGIC {
         return Err(bad("not a pipeline connection"));
     }
-    let nc = &hello[MAGIC.len()..];
+    s.read_exact(&mut hello[MAGIC.len()..])?;
+    let nc = &hello[MAGIC.len()..MAGIC.len() + NONCE];
+    let cpub: [u8; 32] = hello[MAGIC.len() + NONCE..]
+        .try_into()
+        .map_err(|_| bad("bad key"))?;
     let ns = random(NONCE)?;
+    let (sk, spub) = ephemeral()?;
+    let t = [nc, &ns[..], &cpub[..], &spub[..]].concat();
     let mut reply = ns.clone();
-    reply.extend_from_slice(&hmac_sha256(secret, &[b"srv", nc, &ns[..]].concat()));
+    reply.extend_from_slice(&spub);
+    reply.extend_from_slice(&hmac_sha256(secret, &[b"srv", &t[..]].concat()));
     s.write_all(&reply)?;
     s.flush()?;
     let mut proof = [0u8; 32];
     s.read_exact(&mut proof)?;
-    if !same(
-        &proof,
-        &hmac_sha256(secret, &[b"cli", &ns[..], nc].concat()),
-    ) {
+    if !same(&proof, &hmac_sha256(secret, &[b"cli", &t[..]].concat())) {
         return Err(bad("the coordinator does not know the shared secret"));
     }
+    let dh = x25519::shared_secret(&sk, &cpub).ok_or_else(|| bad("a bad key exchange"))?;
     Ok(Chan {
         s,
-        key: hmac_sha256(secret, &[b"key", nc, &ns[..]].concat()),
+        key: hmac_sha256(secret, &[b"key", &t[..], &dh[..]].concat()),
         side: 1,
         sent: 0,
         got: 0,
@@ -1316,6 +1337,64 @@ mod tests {
         let mut s = TcpStream::connect(&addr).unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         assert!(server.join().unwrap());
+    }
+
+    /// A cheap deterministic generator for the fuzz tests.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn random_and_bent_handshakes_never_panic_or_succeed() {
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut good = MAGIC.to_vec();
+        good.extend_from_slice(&[7u8; NONCE + 32]);
+        for round in 0..3000 {
+            let mut bytes = if round % 3 == 0 {
+                (0..(xorshift(&mut st) % 120) as usize)
+                    .map(|_| xorshift(&mut st) as u8)
+                    .collect()
+            } else {
+                good.clone()
+            };
+            if round % 3 == 2 && !bytes.is_empty() {
+                let at = (xorshift(&mut st) as usize) % bytes.len();
+                bytes[at] ^= 1 << (xorshift(&mut st) % 8);
+            }
+            // The proof the stage waits for is missing or wrong, so every attempt must end in an error.
+            let r = accept_chan(Duplex(std::io::Cursor::new(bytes), Vec::new()), SECRET);
+            assert!(r.is_err(), "round {round} was let in");
+        }
+    }
+
+    #[test]
+    fn random_frames_after_a_good_handshake_are_errors_not_panics() {
+        let mut st = 0x1234_5678_9abc_def1u64;
+        for round in 0..3000 {
+            let n = (xorshift(&mut st) % 200) as usize;
+            let bytes: Vec<u8> = (0..n).map(|_| xorshift(&mut st) as u8).collect();
+            let mut ch = Chan {
+                s: Duplex(std::io::Cursor::new(bytes), Vec::new()),
+                key: [3u8; 32],
+                side: 1,
+                sent: 0,
+                got: 0,
+            };
+            assert!(
+                ch.recv().is_err(),
+                "round {round}: random bytes passed the check"
+            );
+        }
+        // And the message parsers take any bytes.
+        for _ in 0..3000 {
+            let n = (xorshift(&mut st) % 64) as usize;
+            let b: Vec<u8> = (0..n).map(|_| xorshift(&mut st) as u8).collect();
+            let _ = get_f32(&b, (xorshift(&mut st) % 20) as usize);
+            let _ = u32_at(&b, (xorshift(&mut st) % 80) as usize);
+        }
     }
 
     #[test]

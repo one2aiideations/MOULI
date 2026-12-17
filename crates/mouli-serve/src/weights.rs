@@ -807,6 +807,52 @@ mod tests {
     }
 
     #[test]
+    fn random_bytes_never_make_a_manifest_or_crash_the_seed() {
+        let mut st = 0xdead_beef_cafe_f00du64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for _ in 0..5000 {
+            let n = (next() % 120) as usize;
+            let mut b: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            if !b.is_empty() {
+                b[0] = M_MANIFEST_REPLY;
+            }
+            let _ = Manifest::decode(&b);
+        }
+        // A seed that is sent nonsense inside a good connection answers with errors and stays up.
+        let base = scratch("fuzz");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("tiny.gguf"), tiny()).unwrap();
+        let (addr, stop) = seed(&base);
+        let mut ch = dial(&addr, b"a shared secret 0123").unwrap();
+        for i in 0..300u32 {
+            let n = (next() % 40) as usize;
+            let mut m: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            if i % 2 == 0 && !m.is_empty() {
+                m[0] = if i % 4 == 0 { M_CHUNK } else { M_MANIFEST };
+            }
+            ch.send(&m).unwrap();
+            let r = ch.recv().unwrap();
+            assert_eq!(
+                r.first(),
+                Some(&M_ERROR),
+                "message {i} was answered with data"
+            );
+        }
+        assert!(
+            ask_manifest(&mut ch, "tiny").is_ok(),
+            "still serving after the noise"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr.as_str());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_manifest_that_lies_about_its_size_is_refused() {
         let m = Manifest {
             size: 3 << 20,

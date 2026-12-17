@@ -16,19 +16,40 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// The datagram announcing `profile`: magic, text, then HMAC-SHA-256 of both under `secret`.
+/// How far a datagram's clock may be from ours before it is refused (replays older than this are
+/// refused; within it, a replay can only repeat what was already announced).
+pub const MAX_SKEW: u64 = 30;
+
+/// Seconds since 1970.
+#[must_use]
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The datagram announcing `profile` now.
 #[must_use]
 pub fn seal(secret: &[u8], profile: &Profile) -> Vec<u8> {
+    seal_at(secret, profile, unix_now())
+}
+
+/// The datagram announcing `profile` at time `ts`: magic, text with the time, then HMAC-SHA-256 of
+/// both under `secret`.
+#[must_use]
+pub fn seal_at(secret: &[u8], profile: &Profile, ts: u64) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
+    out.extend_from_slice(format!("ts={ts}\n").as_bytes());
     out.extend_from_slice(profile.encode().as_bytes());
     let mac = hmac_sha256(secret, &out);
     out.extend_from_slice(&mac);
     out
 }
 
-/// The profile in a datagram, if it is well formed and signed with `secret`.
+/// The profile and time in a datagram, if it is well formed, signed with `secret` and within
+/// [`MAX_SKEW`] seconds of `now`.
 #[must_use]
-pub fn open(secret: &[u8], packet: &[u8]) -> Option<Profile> {
+pub fn open_at(secret: &[u8], packet: &[u8], now: u64) -> Option<(Profile, u64)> {
     if packet.len() > MAX_PACKET || packet.len() < MAGIC.len() + 32 || !packet.starts_with(MAGIC) {
         return None;
     }
@@ -36,16 +57,40 @@ pub fn open(secret: &[u8], packet: &[u8]) -> Option<Profile> {
     if !same(&hmac_sha256(secret, body), mac) {
         return None;
     }
-    Profile::decode(std::str::from_utf8(&body[MAGIC.len()..]).ok()?)
+    let text = std::str::from_utf8(&body[MAGIC.len()..]).ok()?;
+    let (first, rest) = text.split_once('\n')?;
+    let ts: u64 = first.strip_prefix("ts=")?.parse().ok()?;
+    if ts.abs_diff(now) > MAX_SKEW {
+        return None;
+    }
+    Some((Profile::decode(rest)?, ts))
+}
+
+/// [`open_at`] with the clock of this machine.
+#[must_use]
+pub fn open(secret: &[u8], packet: &[u8]) -> Option<(Profile, u64)> {
+    open_at(secret, packet, unix_now())
 }
 
 /// Machines heard from, newest announcement per id.
 #[derive(Default)]
 pub struct Registry {
     seen: BTreeMap<String, (Profile, IpAddr, Instant)>,
+    /// The newest announcement time accepted from each machine.
+    newest: BTreeMap<String, u64>,
 }
 
 impl Registry {
+    /// Like [`Registry::update`], for an announcement made at `ts`: one older than the newest from
+    /// that machine is a replay and is ignored (`false`).
+    pub fn update_at(&mut self, p: Profile, ts: u64, from: IpAddr, now: Instant) -> bool {
+        if self.newest.get(&p.id).is_some_and(|&n| ts < n) {
+            return false;
+        }
+        self.newest.insert(p.id.clone(), ts);
+        self.update(p, from, now)
+    }
+
     /// Records an announcement from `from`. Returns whether this machine is new or changed
     /// (so a caller can print only changes).
     pub fn update(&mut self, p: Profile, from: IpAddr, now: Instant) -> bool {
@@ -90,13 +135,36 @@ mod tests {
     #[test]
     fn only_the_same_secret_opens_an_announcement() {
         let packet = seal(b"shared secret 123456", &profile("aa"));
-        assert_eq!(open(b"shared secret 123456", &packet).unwrap().id, "aa");
+        assert_eq!(open(b"shared secret 123456", &packet).unwrap().0.id, "aa");
         assert!(open(b"another secret 12345", &packet).is_none());
         let mut bent = packet.clone();
         bent[14] ^= 1;
         assert!(open(b"shared secret 123456", &bent).is_none());
         assert!(open(b"shared secret 123456", &packet[..packet.len() - 1]).is_none());
         assert!(open(b"shared secret 123456", b"MOULIMESH1").is_none());
+    }
+
+    #[test]
+    fn an_old_announcement_is_refused_and_a_replay_does_not_roll_back() {
+        let k = b"shared secret 123456";
+        let old = seal_at(k, &profile("aa"), 1000);
+        assert!(open_at(k, &old, 1000 + MAX_SKEW).is_some());
+        assert!(open_at(k, &old, 1000 + MAX_SKEW + 1).is_none(), "too old");
+        assert!(
+            open_at(k, &old, 1000 - MAX_SKEW - 1).is_none(),
+            "from the future"
+        );
+        let mut r = Registry::default();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let now = Instant::now();
+        let mut newer = profile("aa");
+        newer.ram_free_mb = 100;
+        assert!(r.update_at(newer, 1010, ip, now));
+        // The older announcement, replayed, changes nothing.
+        let mut stale = profile("aa");
+        stale.ram_mb = 99999;
+        assert!(!r.update_at(stale, 1000, ip, now));
+        assert_eq!(r.live(now, Duration::from_secs(1))[0].0.ram_free_mb, 100);
     }
 
     #[test]
