@@ -10,6 +10,7 @@ Numbers in brackets are pull requests.
 - The workbook keeps what was typed (`raw`, `set_input`), has named ranges that formulas can use (`SUM(rates)`) and an active sheet, so the OS apps can move over from `mouli-sheet`.
 
 ### Server (`mouli-serve`)
+- Every response carries `X-Request-Id` (a plain one from the client is kept) and the `--log` line has the same `id`, so a client's error can be found in the log.
 - `fit` (the command and `/v1/fit`) counts the extra cache each `--slots` slot keeps, so a model that fits with one slot but not with eight is no longer reported as fitting; a refusal says how many slots it was for.
 - `serve --config FILE` reads the options from a file (`name = value` lines; the command line wins), and `config-check FILE` checks one and names the line of a mistake. A test keeps the file's option list in step with the flags the server reads.
 - Keys can be limited to some models (`keygen --models a,b`): the others are hidden from that key's model list and refused with `403`. `mouli-serve list KEYFILE` shows who has a key, its models and its expiry, never a key or hash.

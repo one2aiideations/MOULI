@@ -575,9 +575,20 @@ impl<B: Backend> Server<B> {
 
     /// Reads one request from `stream`, answers it and returns. `now` is the time in seconds.
     pub fn handle<S: Read + Write>(&self, stream: &mut S, now: u64) {
+        // Every answer carries an id, so a client's error can be found in the log. A request's
+        // own `X-Request-Id` is kept when it is plain; otherwise the server makes one.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let made = format!(
+            "req-{now:x}-{:x}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        http::set_request_id(Some(made));
         let req = match http::read_request(stream) {
             Ok(r) => r,
-            Err(ReadError::Closed) => return,
+            Err(ReadError::Closed) => {
+                http::set_request_id(None);
+                return;
+            }
             Err(ReadError::Bad(status, why)) => {
                 let _ = http::write_response(
                     stream,
@@ -586,9 +597,16 @@ impl<B: Backend> Server<B> {
                     &err_body("invalid_request", why),
                     &[],
                 );
+                http::set_request_id(None);
                 return;
             }
         };
+        if let Some(given) = req
+            .header("x-request-id")
+            .filter(|g| http::plain_request_id(g))
+        {
+            http::set_request_id(Some(given.to_string()));
+        }
         let started = std::time::Instant::now();
         let mut seen = Sniff {
             inner: stream,
@@ -597,6 +615,7 @@ impl<B: Backend> Server<B> {
         };
         let _ = self.route(&mut seen, &req, now);
         self.log_request(&req, seen.status, now, started);
+        http::set_request_id(None);
     }
 
     /// Writes one line to the request log, if there is one: when, which key (by name), what was
@@ -615,6 +634,10 @@ impl<B: Backend> Server<B> {
         });
         let line = json::obj(vec![
             ("ts", Value::Num(now as f64)),
+            (
+                "id",
+                http::request_id().as_deref().map_or(Value::Null, json::s),
+            ),
             ("key", who.as_deref().map_or(Value::Null, json::s)),
             ("method", json::s(&req.method)),
             ("path", json::s(&req.path)),
@@ -2751,6 +2774,60 @@ mod tests {
         assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 999).0, 200);
         assert_eq!(call(&s, "GET", "/v1/models", Some("sk-b"), "", 1000).0, 401);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends a raw request with one extra header line and returns the whole answer.
+    fn call_with_header(s: &Server<Echo>, path: &str, header: &str) -> String {
+        let raw = format!("GET {path} HTTP/1.1\r\n{header}\r\nContent-Length: 0\r\n\r\n");
+        let mut d = Duplex {
+            input: Cursor::new(raw.into_bytes()),
+            out: Vec::new(),
+        };
+        s.handle(&mut d, 5);
+        String::from_utf8(d.out).unwrap()
+    }
+
+    fn id_of(answer: &str) -> String {
+        answer
+            .lines()
+            .find_map(|l| l.strip_prefix("X-Request-Id: "))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn every_answer_carries_a_request_id_and_the_log_has_the_same_one() {
+        let mut s = server(60);
+        let path = std::env::temp_dir().join(format!("mouli-reqid-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        s.set_log(&path).unwrap();
+        // Made by the server: present on a success and on an error, and different each time.
+        let (_, a) = call(&s, "GET", "/health", None, "", 7);
+        let (st, b) = call(&s, "GET", "/v1/models", None, "", 7);
+        assert_eq!(st, 401);
+        let (ia, ib) = (id_of(&a), id_of(&b));
+        assert!(
+            ia.starts_with("req-") && ib.starts_with("req-") && ia != ib,
+            "{ia} {ib}"
+        );
+        // A plain id from the client is kept; one that is not is replaced.
+        let kept = call_with_header(&s, "/health", "X-Request-Id: client-123.abc_9");
+        assert_eq!(id_of(&kept), "client-123.abc_9");
+        for bad in [
+            "X-Request-Id: has space",
+            &format!("X-Request-Id: {}", "x".repeat(65)),
+            "X-Request-Id: a<b>",
+        ] {
+            let got = id_of(&call_with_header(&s, "/health", bad));
+            assert!(got.starts_with("req-"), "{bad} -> {got}");
+        }
+        // The log line names the same id the client was given.
+        let log = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = log.lines().map(|l| json::parse(l).unwrap()).collect();
+        assert_eq!(rows[0].str("id"), Some(ia.as_str()));
+        assert_eq!(rows[1].str("id"), Some(ib.as_str()));
+        assert_eq!(rows[2].str("id"), Some("client-123.abc_9"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

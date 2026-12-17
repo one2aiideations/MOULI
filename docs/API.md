@@ -8,6 +8,7 @@ requests or the daily allowance used (`Retry-After` says when), 503 the model is
 run against Llama-3.2-1B; see `examples/` for scripts.
 
 A machine-readable description of every call is in [`openapi.yaml`](openapi.yaml) (OpenAPI 3.0), for client generators and API tools; a test keeps it, this page and the server's routes in step.
+Every answer carries an `X-Request-Id` header (the request's own `X-Request-Id` is kept when it is 1 to 64 letters, digits, `-`, `_` or `.`; otherwise the server makes one), and the `--log` line for the request has the same `id`, so an error a client reports can be found in the log.
 
 ## Models
 
