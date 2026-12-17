@@ -2,7 +2,7 @@
 
 Everything is JSON over HTTP/1.1. Send `Authorization: Bearer KEY` (not needed with `--no-auth`). Errors
 look like `{"error":{"message":"...","type":"..."}}` with the usual status codes: 400 invalid request,
-401 no or wrong key, 403 not allowed, 404 unknown model or endpoint, 405 wrong method, 429 too many
+401 no or wrong key, 403 not allowed (a key limited to other models, or the agent endpoints without an identity), 404 unknown model or endpoint, 405 wrong method, 429 too many
 requests or the daily allowance used (`Retry-After` says when), 503 the model is busy (`Retry-After`),
 500 the model failed (details are in the server log, never in the answer). The examples below were
 run against Llama-3.2-1B; see `examples/` for scripts.

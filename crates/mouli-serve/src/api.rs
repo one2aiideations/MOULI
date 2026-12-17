@@ -518,6 +518,7 @@ impl<B: Backend> Server<B> {
                 role: "user".into(),
             }),
             expires: None,
+            models: None,
         });
     }
 
@@ -760,7 +761,7 @@ impl<B: Backend> Server<B> {
             ("GET", p) if p.starts_with("/v1/models/") => {
                 let id = &p["/v1/models/".len()..];
                 let names = self.model_names.clone();
-                if names.iter().any(|n| n == id) {
+                if names.iter().any(|n| n == id) && entry.may_use(id) {
                     let body = json::obj(vec![
                         ("id", json::s(id)),
                         ("object", json::s("model")),
@@ -775,6 +776,7 @@ impl<B: Backend> Server<B> {
                 let names = self.model_names.clone();
                 let data = names
                     .iter()
+                    .filter(|n| entry.may_use(n))
                     .map(|n| {
                         json::obj(vec![
                             ("id", json::s(n)),
@@ -825,11 +827,39 @@ impl<B: Backend> Server<B> {
             (_, "/v1/usage") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/v1/fit") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             (_, "/metrics") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
+            ("POST", "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings")
+                if !self.model_allowed(&entry, &req.body) =>
+            {
+                reply(w, 403, "forbidden", "this key may not use that model", &[])
+            }
             ("POST", "/v1/chat/completions") => self.chat(w, req, now, key, false),
             ("POST", "/v1/completions") => self.chat(w, req, now, key, true),
             ("POST", "/v1/embeddings") => self.embeddings(w, req, now, key),
             (_, "/v1/models") => reply(w, 405, "invalid_request", "use GET", &[("Allow", "GET")]),
             _ => reply(w, 405, "invalid_request", "use POST", &[("Allow", "POST")]),
+        }
+    }
+
+    /// Whether the key may use the model a request asks for (the server's first model when the
+    /// request names none). A body that cannot be read is let through: the handler refuses it
+    /// with the proper message.
+    fn model_allowed(&self, entry: &crate::auth::Entry, body: &[u8]) -> bool {
+        if entry.models.is_none() {
+            return true;
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            return true;
+        };
+        let Ok(v) = json::parse(text) else {
+            return true;
+        };
+        match v.get("model") {
+            None | Some(Value::Null) => self
+                .model_names
+                .first()
+                .is_none_or(|first| entry.may_use(first)),
+            Some(Value::Str(s)) => entry.may_use(s),
+            Some(_) => true,
         }
     }
 
@@ -1359,7 +1389,7 @@ impl<B: Backend> Server<B> {
 mod tests {
     use super::*;
     use crate::agent::AgentConfig;
-    use crate::auth::key_line;
+    use crate::auth::{key_line, with_models};
     use std::io::Cursor;
 
     /// A backend for the tests: answers with the last user message reversed, a word at a time.
@@ -1467,6 +1497,110 @@ mod tests {
     }
 
     const CHAT: &str = r#"{"messages":[{"role":"user","content":"one two three"}]}"#;
+
+    #[test]
+    fn a_key_limited_to_some_models_cannot_use_or_see_the_others() {
+        let keys = KeyStore::parse(&format!(
+            "{}\n{}\n",
+            with_models(&key_line("carol", "sk-c"), &["other".to_string()]),
+            key_line("alice", "sk-a"),
+        ))
+        .unwrap();
+        let s = Server::new(keys, Config::default(), Echo);
+        let chat = |model: &str| {
+            format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi there"}}]}}"#)
+        };
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/v1/chat/completions",
+                Some("sk-c"),
+                &chat("other"),
+                0
+            )
+            .0,
+            200
+        );
+        let (st, text) = call(
+            &s,
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-c"),
+            &chat("tiny"),
+            0,
+        );
+        assert_eq!(st, 403, "{text}");
+        assert!(text.contains("may not use that model"));
+        // No model named: the server's first model (tiny) is used, which carol may not use.
+        assert_eq!(
+            call(&s, "POST", "/v1/chat/completions", Some("sk-c"), CHAT, 0).0,
+            403
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/v1/completions",
+                Some("sk-c"),
+                r#"{"model":"tiny","prompt":"x"}"#,
+                0
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/v1/embeddings",
+                Some("sk-c"),
+                r#"{"model":"tiny","input":"x"}"#,
+                0
+            )
+            .0,
+            403
+        );
+        // The list and the single-model lookup hide what she may not use.
+        let (_, list) = call(&s, "GET", "/v1/models", Some("sk-c"), "", 0);
+        assert!(
+            list.contains("\"other\"") && !list.contains("\"tiny\""),
+            "{list}"
+        );
+        assert_eq!(
+            call(&s, "GET", "/v1/models/tiny", Some("sk-c"), "", 0).0,
+            404
+        );
+        assert_eq!(
+            call(&s, "GET", "/v1/models/other", Some("sk-c"), "", 0).0,
+            200
+        );
+        // A key with no limit is unchanged; a broken body still gets the handler's own error.
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/v1/chat/completions",
+                Some("sk-a"),
+                &chat("tiny"),
+                0
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/v1/chat/completions",
+                Some("sk-c"),
+                "{not json",
+                0
+            )
+            .0,
+            400
+        );
+    }
 
     #[test]
     fn health_needs_no_key_and_everything_else_does() {
