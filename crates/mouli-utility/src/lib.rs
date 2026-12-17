@@ -6,7 +6,7 @@
 //! | Time | [`civil_time`] (dates without a time-zone database), [`sntp`] (network time), [`clocksync`] |
 //! | Hardware | [`hw`] (probe and run plan), [`hwprobe`], [`hwreport`], [`procparse`] (`/proc` parsers) |
 //! | Disks | [`fslabel`] (filesystem labels), [`partition_table`] (reading and checking partition tables) |
-//! | Machine | [`system`] (power off, restart) |
+//! | Machine | [`system`] (power off, restart), [`inventory`] (read-only processes, disks, network, health report) |
 //! | Terminal | [`prompt`] (questions, and hidden input for keys) |
 //!
 //! Everything reads from paths and runs programs through traits or parameters that tests can
@@ -8435,5 +8435,510 @@ pub mod system {
     #[must_use]
     pub fn is_pid1() -> bool {
         std::process::id() == 1
+    }
+}
+
+pub mod inventory {
+    //! A read-only inventory of the machine: processes, disks, network counters and a health
+    //! report, from `/proc` and the file system, with no graphics or extra crates.
+    //!
+    //! This is the logic of the old `mouli-system` control-centre app, kept where the Settings
+    //! screens and the server can use it. It only reads: nothing here changes the machine.
+    //! Everything reads through a [`Source`], so tests use a fake `/proc`.
+
+    use crate::procparse::{parse_loadavg, parse_meminfo, parse_mounts, parse_uptime};
+    use std::fmt::Write as _;
+
+    /// Most processes listed in a report.
+    pub const MAX_PROCESSES: usize = 5000;
+
+    /// One running process.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Process {
+        /// Process id.
+        pub pid: u32,
+        /// Name (of the process or the interface).
+        pub name: String,
+        /// `R` running, `S` sleeping, `D` waiting on disk, `Z` zombie, `T` stopped, ...
+        pub state: char,
+        /// User plus system time used so far, in clock ticks.
+        pub cpu_ticks: u64,
+        /// Memory in use, in bytes.
+        pub memory_bytes: u64,
+    }
+
+    /// Bytes through one network interface since boot.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NetCounters {
+        /// Name (of the process or the interface).
+        pub name: String,
+        /// Bytes received since boot.
+        pub received_bytes: u64,
+        /// Bytes sent since boot.
+        pub transmitted_bytes: u64,
+    }
+
+    /// One mounted disk.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Disk {
+        /// Device path, such as `/dev/sda1`.
+        pub device: String,
+        /// File system type.
+        pub fs_type: String,
+        /// Where it is mounted.
+        pub mount_point: String,
+        /// Size in bytes.
+        pub total_bytes: u64,
+        /// Bytes free for ordinary use.
+        pub available_bytes: u64,
+    }
+
+    /// Where the inventory reads from.
+    pub trait Source {
+        /// The text of a file, or `None` when it cannot be read.
+        fn read(&self, path: &str) -> Option<String>;
+        /// The ids of the running processes.
+        fn pids(&self) -> Vec<u32>;
+        /// Total and available bytes of the file system mounted at `mount`.
+        fn space(&self, mount: &str) -> Option<(u64, u64)>;
+        /// Bytes in a memory page.
+        fn page_size(&self) -> u64 {
+            4096
+        }
+    }
+
+    /// The running machine.
+    pub struct Live;
+
+    impl Source for Live {
+        fn read(&self, path: &str) -> Option<String> {
+            std::fs::read_to_string(path).ok()
+        }
+
+        fn pids(&self) -> Vec<u32> {
+            let Ok(dir) = std::fs::read_dir("/proc") else {
+                return Vec::new();
+            };
+            dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        }
+
+        #[cfg(target_os = "linux")]
+        // The counts are u32 on 32-bit systems.
+        #[allow(clippy::useless_conversion)]
+        fn space(&self, mount: &str) -> Option<(u64, u64)> {
+            let s = nix::sys::statvfs::statvfs(mount).ok()?;
+            let unit = u64::from(s.fragment_size());
+            Some((
+                u64::from(s.blocks()).saturating_mul(unit),
+                u64::from(s.blocks_available()).saturating_mul(unit),
+            ))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn space(&self, _mount: &str) -> Option<(u64, u64)> {
+            None
+        }
+
+        fn page_size(&self) -> u64 {
+            // The first mapping of this process says what the kernel's page size is.
+            self.read("/proc/self/smaps")
+                .and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.strip_prefix("KernelPageSize:"))
+                        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+                })
+                .map_or(4096, |kb| kb.saturating_mul(1024).max(1024))
+        }
+    }
+
+    /// Reads one `/proc/<pid>/stat` line. The name sits in brackets and may hold spaces and
+    /// brackets of its own, so it is taken between the first `(` and the last `)`.
+    #[must_use]
+    pub fn parse_proc_stat(text: &str, page_size: u64) -> Option<Process> {
+        let open = text.find('(')?;
+        let close = text.rfind(')')?;
+        if close < open {
+            return None;
+        }
+        let pid = text[..open].trim().parse().ok()?;
+        let name = text[open + 1..close].to_owned();
+        // After the name: state, then fields counted from 4 (ppid). utime is field 14, stime 15,
+        // rss (in pages) 24.
+        let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+        let state = rest.first()?.chars().next()?;
+        let at = |n: usize| -> Option<u64> { rest.get(n - 3)?.parse().ok() };
+        let cpu_ticks = at(14)?.saturating_add(at(15)?);
+        let pages = rest.get(24 - 3)?.parse::<i64>().ok()?.max(0) as u64;
+        Some(Process {
+            pid,
+            name,
+            state,
+            cpu_ticks,
+            memory_bytes: pages.saturating_mul(page_size),
+        })
+    }
+
+    /// Reads `/proc/net/dev`.
+    #[must_use]
+    pub fn parse_net_dev(text: &str) -> Vec<NetCounters> {
+        text.lines()
+            .filter_map(|l| {
+                let (name, rest) = l.split_once(':')?;
+                let f: Vec<&str> = rest.split_whitespace().collect();
+                Some(NetCounters {
+                    name: name.trim().to_owned(),
+                    received_bytes: f.first()?.parse().ok()?,
+                    transmitted_bytes: f.get(8)?.parse().ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Everything the Settings screens and the report show.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Report {
+        /// Machine name.
+        pub hostname: String,
+        /// Operating system name.
+        pub os_name: String,
+        /// Kernel release.
+        pub kernel: String,
+        /// Seconds since boot.
+        pub uptime_seconds: u64,
+        /// Logical processors.
+        pub cpu_count: usize,
+        /// Load averages over 1, 5 and 15 minutes.
+        pub load: Option<(f64, f64, f64)>,
+        /// Installed memory in bytes.
+        pub memory_total_bytes: u64,
+        /// Memory in use (total less available), in bytes.
+        pub memory_used_bytes: u64,
+        /// Largest memory users first.
+        pub processes: Vec<Process>,
+        /// Mounted disks.
+        pub disks: Vec<Disk>,
+        /// Interface counters.
+        pub networks: Vec<NetCounters>,
+    }
+
+    /// Reads the machine through `src`. Anything that cannot be read is left empty or zero.
+    #[must_use]
+    pub fn collect(src: &dyn Source) -> Report {
+        let text = |p: &str| src.read(p).unwrap_or_default();
+        let osr = crate::procparse::parse_os_release(&text("/etc/os-release"));
+        let mem = parse_meminfo(&text("/proc/meminfo"));
+        let kb = |k: &str| mem.get(k).copied().unwrap_or(0).saturating_mul(1024);
+        let total = kb("MemTotal");
+        let page = src.page_size();
+        let mut processes: Vec<Process> = src
+            .pids()
+            .into_iter()
+            .filter_map(|pid| parse_proc_stat(&src.read(&format!("/proc/{pid}/stat"))?, page))
+            .collect();
+        processes.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid)));
+        processes.truncate(MAX_PROCESSES);
+        let mut seen = std::collections::BTreeSet::new();
+        let disks = parse_mounts(&text("/proc/mounts"))
+            .into_iter()
+            .filter(|m| m.device.starts_with('/') && seen.insert(m.device.clone()))
+            .map(|m| {
+                let (total_bytes, available_bytes) = src.space(&m.mount_point).unwrap_or((0, 0));
+                Disk {
+                    device: m.device,
+                    fs_type: m.fs_type,
+                    mount_point: m.mount_point,
+                    total_bytes,
+                    available_bytes,
+                }
+            })
+            .collect();
+        Report {
+            hostname: text("/proc/sys/kernel/hostname").trim().to_owned(),
+            os_name: osr
+                .get("PRETTY_NAME")
+                .or_else(|| osr.get("NAME"))
+                .cloned()
+                .unwrap_or_else(|| "Unknown OS".into()),
+            kernel: text("/proc/sys/kernel/osrelease").trim().to_owned(),
+            uptime_seconds: parse_uptime(&text("/proc/uptime")).map_or(0, |u| u as u64),
+            cpu_count: text("/proc/cpuinfo")
+                .lines()
+                .filter(|l| l.starts_with("processor"))
+                .count(),
+            load: parse_loadavg(&text("/proc/loadavg")),
+            memory_total_bytes: total,
+            memory_used_bytes: total.saturating_sub(kb("MemAvailable")),
+            processes,
+            disks,
+            networks: parse_net_dev(&text("/proc/net/dev")),
+        }
+    }
+
+    fn quote(out: &mut String, s: &str) {
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    impl Report {
+        /// The report as JSON, for saving or sending. `generated_at` is the unix time the caller
+        /// read the clock at, since this crate does not keep time zones.
+        #[must_use]
+        pub fn to_json(&self, generated_at: u64) -> String {
+            let mut o = String::new();
+            let _ = write!(o, "{{\"generated_at\":{generated_at},\"hostname\":");
+            quote(&mut o, &self.hostname);
+            o.push_str(",\"os_name\":");
+            quote(&mut o, &self.os_name);
+            o.push_str(",\"kernel\":");
+            quote(&mut o, &self.kernel);
+            let _ = write!(
+                o,
+                ",\"uptime_seconds\":{},\"cpu_count\":{},\"memory_total_bytes\":{},\"memory_used_bytes\":{}",
+                self.uptime_seconds, self.cpu_count, self.memory_total_bytes, self.memory_used_bytes
+            );
+            if let Some((a, b, c)) = self.load {
+                let _ = write!(o, ",\"load\":[{a},{b},{c}]");
+            }
+            o.push_str(",\"processes\":[");
+            for (i, p) in self.processes.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                let _ = write!(o, "{{\"pid\":{},\"name\":", p.pid);
+                quote(&mut o, &p.name);
+                let _ = write!(
+                    o,
+                    ",\"state\":\"{}\",\"cpu_ticks\":{},\"memory_bytes\":{}}}",
+                    p.state, p.cpu_ticks, p.memory_bytes
+                );
+            }
+            o.push_str("],\"disks\":[");
+            for (i, d) in self.disks.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str("{\"device\":");
+                quote(&mut o, &d.device);
+                o.push_str(",\"fs_type\":");
+                quote(&mut o, &d.fs_type);
+                o.push_str(",\"mount_point\":");
+                quote(&mut o, &d.mount_point);
+                let _ = write!(
+                    o,
+                    ",\"total_bytes\":{},\"available_bytes\":{}}}",
+                    d.total_bytes, d.available_bytes
+                );
+            }
+            o.push_str("],\"networks\":[");
+            for (i, n) in self.networks.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str("{\"name\":");
+                quote(&mut o, &n.name);
+                let _ = write!(
+                    o,
+                    ",\"received_bytes\":{},\"transmitted_bytes\":{}}}",
+                    n.received_bytes, n.transmitted_bytes
+                );
+            }
+            o.push_str("]}");
+            o
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        struct Fake(BTreeMap<String, String>);
+
+        impl Source for Fake {
+            fn read(&self, path: &str) -> Option<String> {
+                self.0.get(path).cloned()
+            }
+            fn pids(&self) -> Vec<u32> {
+                vec![1, 20, 300]
+            }
+            fn space(&self, mount: &str) -> Option<(u64, u64)> {
+                (mount == "/").then_some((1000, 400))
+            }
+        }
+
+        fn stat(pid: u32, name: &str, state: char, ticks: (u64, u64), rss: i64) -> String {
+            // fields 4..: ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime
+            // stime cutime cstime priority nice threads itreal starttime vsize rss
+            format!(
+                "{pid} ({name}) {state} 0 0 0 0 0 0 0 0 0 0 {} {} 0 0 20 0 1 0 5 999 {rss} 18446744073709551615",
+                ticks.0, ticks.1
+            )
+        }
+
+        fn fake() -> Fake {
+            let mut m = BTreeMap::new();
+            let mut put = |k: &str, v: String| {
+                m.insert(k.to_owned(), v);
+            };
+            put("/proc/1/stat", stat(1, "init", 'S', (5, 6), 10));
+            put("/proc/20/stat", stat(20, "big (one) x", 'R', (100, 1), 500));
+            put("/proc/300/stat", "garbage".into());
+            put(
+                "/proc/meminfo",
+                "MemTotal: 1000 kB\nMemAvailable: 250 kB\n".into(),
+            );
+            put("/proc/uptime", "123.9 4.0\n".into());
+            put("/proc/loadavg", "0.5 0.25 0.1 1/100 42\n".into());
+            put("/proc/sys/kernel/hostname", "box\n".into());
+            put("/proc/sys/kernel/osrelease", "6.1.0\n".into());
+            put(
+                "/etc/os-release",
+                "PRETTY_NAME=\"MOULI \\\"OS\\\"\"\nNAME=Mouli\n".into(),
+            );
+            put(
+                "/proc/cpuinfo",
+                "processor : 0\nmodel : x\nprocessor : 1\n".into(),
+            );
+            put(
+                "/proc/mounts",
+                "/dev/sda1 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sda1 /again ext4 rw 0 0\n"
+                    .into(),
+            );
+            put(
+                "/proc/net/dev",
+                "Inter-|   Receive\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n  eth0: 1000 2 0 0 0 0 0 0 2000 3 0 0 0 0 0 0\n    lo: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n"
+                    .into(),
+            );
+            Fake(m)
+        }
+
+        #[test]
+        fn a_process_name_with_spaces_and_brackets_is_read_whole() {
+            let p = parse_proc_stat(&stat(20, "big (one) x", 'R', (100, 1), 500), 4096).unwrap();
+            assert_eq!(p.name, "big (one) x");
+            assert_eq!((p.pid, p.state, p.cpu_ticks), (20, 'R', 101));
+            assert_eq!(p.memory_bytes, 500 * 4096);
+            assert!(parse_proc_stat("garbage", 4096).is_none());
+            assert!(parse_proc_stat("1 (x) S 0 0", 4096).is_none(), "too short");
+            assert!(parse_proc_stat("1 )x(", 4096).is_none());
+        }
+
+        #[test]
+        fn network_counters_skip_the_header_lines() {
+            let n = parse_net_dev(&fake().read("/proc/net/dev").unwrap());
+            assert_eq!(n.len(), 2);
+            assert_eq!(
+                n[0],
+                NetCounters {
+                    name: "eth0".into(),
+                    received_bytes: 1000,
+                    transmitted_bytes: 2000
+                }
+            );
+        }
+
+        #[test]
+        fn the_report_collects_sorts_and_skips_what_it_cannot_read() {
+            let r = collect(&fake());
+            assert_eq!((r.hostname.as_str(), r.kernel.as_str()), ("box", "6.1.0"));
+            assert_eq!(r.os_name, "MOULI \"OS\"");
+            assert_eq!((r.uptime_seconds, r.cpu_count), (123, 2));
+            assert_eq!(r.load, Some((0.5, 0.25, 0.1)));
+            assert_eq!(
+                (r.memory_total_bytes, r.memory_used_bytes),
+                (1000 * 1024, 750 * 1024)
+            );
+            let pids: Vec<u32> = r.processes.iter().map(|p| p.pid).collect();
+            assert_eq!(
+                pids,
+                [20, 1],
+                "largest memory first; the unreadable one is skipped"
+            );
+            assert_eq!(r.disks.len(), 1, "no tmpfs, no second mount of one device");
+            assert_eq!(r.disks[0].mount_point, "/");
+            assert_eq!(
+                (r.disks[0].total_bytes, r.disks[0].available_bytes),
+                (1000, 400)
+            );
+            assert_eq!(r.networks.len(), 2);
+        }
+
+        #[test]
+        fn an_empty_machine_gives_an_empty_report_not_a_panic() {
+            struct Nothing;
+            impl Source for Nothing {
+                fn read(&self, _: &str) -> Option<String> {
+                    None
+                }
+                fn pids(&self) -> Vec<u32> {
+                    vec![]
+                }
+                fn space(&self, _: &str) -> Option<(u64, u64)> {
+                    None
+                }
+            }
+            let r = collect(&Nothing);
+            assert_eq!(r.os_name, "Unknown OS");
+            assert!(r.processes.is_empty() && r.disks.is_empty() && r.load.is_none());
+            assert!(r.to_json(0).starts_with("{\"generated_at\":0,"));
+        }
+
+        #[test]
+        fn the_json_is_escaped_and_complete() {
+            let mut r = collect(&fake());
+            r.hostname = "a\"b\\c\nd\u{1}".into();
+            let j = r.to_json(1700000000);
+            assert!(j.contains(r#""hostname":"a\"b\\c\nd\u0001""#), "{j}");
+            assert!(j.contains(r#""name":"big (one) x""#));
+            assert!(j.contains(r#""received_bytes":1000,"transmitted_bytes":2000"#));
+            assert!(j.contains(r#""load":[0.5,0.25,0.1]"#));
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            for c in j.chars() {
+                if in_str {
+                    match (esc, c) {
+                        (true, _) => esc = false,
+                        (false, '\\') => esc = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                } else {
+                    match c {
+                        '"' => in_str = true,
+                        '{' | '[' => depth += 1,
+                        '}' | ']' => depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(depth, 0, "balanced");
+            assert!(!in_str);
+        }
+
+        #[test]
+        fn the_live_machine_has_a_hostname_a_kernel_and_this_process() {
+            if !std::path::Path::new("/proc/self/stat").exists() {
+                return;
+            }
+            let r = collect(&Live);
+            assert!(!r.kernel.is_empty());
+            assert!(r.processes.iter().any(|p| p.pid == std::process::id()));
+            assert!(r.memory_total_bytes > 0);
+        }
     }
 }
