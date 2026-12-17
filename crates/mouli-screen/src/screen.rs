@@ -186,11 +186,13 @@ pub enum Tab {
     Notes,
     /// Things to do.
     Todo,
+    /// Projects and their tasks.
+    Project,
 }
 
 impl Tab {
     /// All tabs in display order.
-    pub const ALL: [Tab; 20] = [
+    pub const ALL: [Tab; 21] = [
         Tab::Chat,
         Tab::Models,
         Tab::Approvals,
@@ -211,6 +213,7 @@ impl Tab {
         Tab::Timer,
         Tab::Notes,
         Tab::Todo,
+        Tab::Project,
     ];
 
     /// The name shown in the tab bar.
@@ -236,6 +239,7 @@ impl Tab {
             Tab::Timer => "Timer",
             Tab::Notes => "Notes",
             Tab::Todo => "To-do",
+            Tab::Project => "Project",
         }
     }
 
@@ -250,6 +254,7 @@ impl Tab {
             Tab::Timer => Key::F(15),
             Tab::Notes => Key::F(16),
             Tab::Todo => Key::F(17),
+            Tab::Project => Key::F(18),
             t => Key::F(t as u8 + 1),
         }
     }
@@ -265,6 +270,7 @@ impl Tab {
             Tab::Timer => "F15".into(),
             Tab::Notes => "F16".into(),
             Tab::Todo => "F17".into(),
+            Tab::Project => "F18".into(),
             t => format!("F{}", t as u8 + 1),
         }
     }
@@ -360,7 +366,9 @@ mod tests {
         assert_eq!(Tab::Chat.key(), Key::F(1));
         assert_eq!(Tab::Review.key(), Key::F(6));
         assert_eq!(Tab::Studio.key(), Key::F(8));
-        assert_eq!(Tab::ALL.len(), 20);
+        assert_eq!(Tab::ALL.len(), 21);
+        assert_eq!(Tab::Project.key(), Key::F(18));
+        assert_eq!(Tab::Project.key_name(), "F18");
         assert_eq!(Tab::Apps.key(), Key::F(13));
         assert_eq!(Tab::Wifi.key(), Key::Ctrl('e'));
         assert_eq!(Tab::Settings.key(), Key::Ctrl('o'));
@@ -394,7 +402,8 @@ mod tests {
                 "Calculator",
                 "Timer",
                 "Notes",
-                "To-do"
+                "To-do",
+                "Project"
             ]
         );
     }

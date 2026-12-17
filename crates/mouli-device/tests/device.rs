@@ -576,6 +576,45 @@ fn a_bad_formula_is_shown_as_an_error_value_and_a_bad_cell_name_cannot_happen_fr
 
 #[test]
 #[cfg(feature = "office")]
+fn projects_and_tasks_are_added_and_moved_from_the_screen_through_the_gate() {
+    let (mut d, apps) = device_with_apps("owner", "owner");
+    d.on_key(Key::F(18));
+    type_keys(&mut d, "+ Launch");
+    d.on_key(Key::Enter);
+    assert_eq!(apps.project.borrow().projects.len(), 1);
+    assert_eq!(d.shell.project.projects[0].name, "Launch");
+    type_keys(&mut d, "Write copy");
+    d.on_key(Key::Enter);
+    type_keys(&mut d, "Ship it");
+    d.on_key(Key::Enter);
+    assert_eq!(d.shell.project.tasks.len(), 2);
+    assert!(d.shell.project.tasks.iter().all(|t| t.status == "Backlog"));
+    // The first listed task moves one column right.
+    d.on_key(Key::Right);
+    let moved: Vec<_> = apps
+        .project
+        .borrow()
+        .tasks
+        .iter()
+        .map(|t| t.status.clone())
+        .collect();
+    assert_eq!(moved.iter().filter(|s| *s == "Todo").count(), 1, "{moved:?}");
+    assert!(d
+        .shell
+        .audit
+        .rows
+        .iter()
+        .any(|r| r.action == "project.task.move"));
+    // A role that may not write is told, and nothing changes.
+    let (mut v, vapps) = device_with_apps("vic", "viewer");
+    v.on_key(Key::F(18));
+    type_keys(&mut v, "+ Nope");
+    v.on_key(Key::Enter);
+    assert!(vapps.project.borrow().projects.is_empty());
+}
+
+#[test]
+#[cfg(feature = "office")]
 fn studio_blocks_are_added_from_the_screen_and_shown() {
     let (mut d, apps) = device_with_apps("owner", "owner");
     d.on_key(Key::F(8));

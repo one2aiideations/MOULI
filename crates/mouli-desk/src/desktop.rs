@@ -95,7 +95,7 @@ pub const CLIPBOARD_MAX: usize = 256 * 1024;
 
 /// Applications taken out of this version of the desktop (their code is kept for later versions):
 /// no icon, no menu entry and no function key.
-pub const MOVED_OUT: [Tab; 3] = [Tab::Sheet, Tab::Studio, Tab::Player];
+pub const MOVED_OUT: [Tab; 4] = [Tab::Sheet, Tab::Studio, Tab::Player, Tab::Project];
 
 impl Desktop {
     /// A desktop for a screen of `width` by `height` pixels (at least 640 by 480).
