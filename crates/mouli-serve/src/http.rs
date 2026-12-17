@@ -190,6 +190,32 @@ pub fn cors() -> Option<&'static str> {
     CORS.get().map(String::as_str)
 }
 
+thread_local! {
+    /// The id of the request this thread is answering (one request per connection).
+    static REQUEST_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets (or clears) the id the next responses on this thread carry as `X-Request-Id`.
+pub fn set_request_id(id: Option<String>) {
+    REQUEST_ID.with(|r| *r.borrow_mut() = id);
+}
+
+/// The id set for this thread.
+#[must_use]
+pub fn request_id() -> Option<String> {
+    REQUEST_ID.with(|r| r.borrow().clone())
+}
+
+/// Whether a client-supplied request id is safe to echo: 1 to 64 letters, digits, `-`, `_`, `.`.
+#[must_use]
+pub fn plain_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 fn head(
     w: &mut impl Write,
     status: u16,
@@ -201,6 +227,9 @@ fn head(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         reason(status)
     )?;
+    if let Some(id) = request_id() {
+        write!(w, "X-Request-Id: {id}\r\n")?;
+    }
     if let Some(o) = cors() {
         write!(w, "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")?;
     }
