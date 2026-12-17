@@ -29,6 +29,14 @@ use std::task::{Context, Poll, Wake, Waker};
 mod resident;
 
 const SHADER: &str = include_str!("shader.wgsl");
+const QUANT: &str = include_str!("quant.wgsl");
+const INT8: &str = include_str!("int8.wgsl");
+
+/// Pipelines that read the input as 8-bit blocks and add up with the integer dot product.
+pub(crate) struct Int8 {
+    pub(crate) quant: wgpu::ComputePipeline,
+    pub(crate) mats: HashMap<GgmlType, wgpu::ComputePipeline>,
+}
 
 /// Why no GPU could be used.
 #[derive(Debug)]
@@ -69,10 +77,12 @@ struct Core {
     queue: wgpu::Queue,
     pipelines: HashMap<GgmlType, wgpu::ComputePipeline>,
     layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
     resident: Mutex<HashMap<usize, (usize, Arc<wgpu::Buffer>)>>,
     info: GpuInfo,
     max_binding: u64,
     kernels: resident::Kernels,
+    int8: std::sync::OnceLock<Option<Int8>>,
 }
 
 struct Park(std::thread::Thread);
@@ -98,25 +108,23 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 impl Core {
     fn new() -> Result<Core, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
         }))
-        .ok_or(GpuError::NoAdapter)?;
+        .map_err(|_| GpuError::NoAdapter)?;
         let ai = adapter.get_info();
         // Ask for everything the adapter allows: model matrices are big.
         let limits = adapter.limits();
-        let (device, queue) = block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("mouli-gpu"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits.clone(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("mouli-gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits.clone(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| GpuError::Device(e.to_string()))?;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mouli-matrix"),
@@ -156,7 +164,7 @@ impl Core {
                 label: Some(entry_point),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point,
+                entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
@@ -180,11 +188,62 @@ impl Core {
             queue,
             pipelines,
             layout,
+            pipeline_layout,
             resident: Mutex::new(HashMap::new()),
             info,
             max_binding: u64::from(limits.max_storage_buffer_binding_size),
             kernels,
+            int8: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The integer-dot pipelines, built the first time they are asked for; `None` when this
+    /// device or driver refuses them.
+    pub(crate) fn int8(&self) -> Option<&Int8> {
+        self.int8
+            .get_or_init(|| {
+                self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let built = self.build_int8();
+                let failed = block_on(self.device.pop_error_scope()).is_some();
+                if failed {
+                    None
+                } else {
+                    Some(built)
+                }
+            })
+            .as_ref()
+    }
+
+    fn build_int8(&self) -> Int8 {
+        let make = |label: &str, src: &str, entry: &str| {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&self.pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+        };
+        let mut mats = HashMap::new();
+        for (ty, name) in [
+            (GgmlType::Q4_K, "q4_k"),
+            (GgmlType::Q6_K, "q6_k"),
+            (GgmlType::Q8_0, "q8_0"),
+        ] {
+            mats.insert(ty, make("mouli-int8", INT8, name));
+        }
+        Int8 {
+            quant: make("mouli-quant", QUANT, "quant_x"),
+            mats,
+        }
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -327,7 +386,7 @@ impl Core {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::Wait);
         rx.recv()
             .map_err(|_| BackendError::Device("the device never answered".into()))?
             .map_err(|e| BackendError::Device(e.to_string()))?;
@@ -349,6 +408,7 @@ impl Core {
 pub struct Gpu {
     core: Arc<Core>,
     products: bool,
+    int8: bool,
 }
 
 impl Gpu {
@@ -358,9 +418,19 @@ impl Gpu {
     /// # Errors
     /// [`GpuError`] when there is no adapter or the device cannot be opened.
     pub fn new() -> Result<Gpu, GpuError> {
+        let core = Arc::new(Core::new()?);
+        // Quantising the input to 8 bits pays where the hardware has a fast integer dot product
+        // (discrete cards); an integrated GPU does better with plain floats. `MOULI_GPU_INT8`
+        // (1 or 0) overrides the guess.
+        let int8 = match std::env::var("MOULI_GPU_INT8").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => core.info.kind == "discrete",
+        };
         Ok(Gpu {
-            core: Arc::new(Core::new()?),
+            core,
             products: true,
+            int8,
         })
     }
 
@@ -369,6 +439,15 @@ impl Gpu {
     #[must_use]
     pub fn decoder_only(mut self) -> Gpu {
         self.products = false;
+        self
+    }
+
+    /// Chooses whether the whole-model decoder reads its input as 8-bit blocks and adds up with
+    /// the integer dot product (slightly different rounding than floats; faster where the device
+    /// has hardware for it). The default is on for discrete GPUs only; see `MOULI_GPU_INT8`.
+    #[must_use]
+    pub fn with_int8(mut self, on: bool) -> Gpu {
+        self.int8 = on;
         self
     }
 
@@ -400,7 +479,7 @@ impl Backend for Gpu {
         source: &dyn mouli_llm::backend::MatSource,
         max_ctx: usize,
     ) -> Result<Option<Box<dyn mouli_llm::backend::Decoder>>, BackendError> {
-        resident::build(&self.core, plan, source, max_ctx)
+        resident::build(&self.core, plan, source, max_ctx, self.int8)
     }
 
     fn stage_decoder(
@@ -411,7 +490,7 @@ impl Backend for Gpu {
         source: &dyn mouli_llm::backend::MatSource,
         max_ctx: usize,
     ) -> Result<Option<Box<dyn mouli_llm::backend::Decoder>>, BackendError> {
-        resident::build_range(&self.core, plan, source, max_ctx, layers, head)
+        resident::build_range(&self.core, plan, source, max_ctx, layers, head, self.int8)
     }
 
     fn matvec(&self, w: &Weights<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError> {

@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 mouli-llm = { path = "../mouli-llm" }
-wgpu = { version = "22.1", default-features = false, features = ["wgsl"] }
+wgpu = { version = "26", default-features = false, features = ["wgsl", "vulkan", "metal", "dx12"] }
 
 [lints]
 workspace = true

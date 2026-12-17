@@ -231,6 +231,8 @@ four model shapes on the device and on the CPU, and rewind, replay and prefill) 
 reads its own memory several times faster than this machine's whole memory system, which is where this should
 pay off; that has not been measured, and no number is claimed for it.
 
+On a discrete GPU the server also reads each input vector as 8-bit blocks and adds up with the integer dot product, as llama.cpp does on CUDA; on an integrated GPU it uses plain floats (an Intel UHD 620 has no such instruction and was the same speed either way). `MOULI_GPU_INT8=1` or `0` forces it on or off (with `docker run`, `-e MOULI_GPU_INT8=1`). The answers differ from the float path by the rounding of the input, as the CPU's 8-bit path does; the speed on a discrete card is not measured yet.
+
 ## One model on several machines (`stage` and `--pipeline`)
 
 A model too big for one machine's memory can be split by layers. Each machine runs some of the layers; the machine that serves the API sends every token through them in order.
