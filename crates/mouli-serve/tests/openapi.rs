@@ -16,8 +16,7 @@ fn calls_in_markdown() -> BTreeSet<(String, String)> {
         for part in span.split(", ") {
             let mut it = part.split_whitespace();
             if let (Some(m), Some(p), None) = (it.next(), it.next(), it.next()) {
-                if ["GET", "POST", "DELETE", "PUT"].contains(&m) && p.starts_with('/') && p != "/"
-                {
+                if ["GET", "POST", "DELETE", "PUT"].contains(&m) && p.starts_with('/') && p != "/" {
                     out.insert((m.to_string(), p.to_string()));
                 }
             }
@@ -53,11 +52,21 @@ fn calls_in_openapi() -> BTreeSet<(String, String)> {
 #[test]
 fn the_openapi_file_and_the_prose_list_the_same_calls() {
     let (md, yaml) = (calls_in_markdown(), calls_in_openapi());
-    assert!(md.len() >= 14, "found only {} calls in API.md: {md:?}", md.len());
+    assert!(
+        md.len() >= 14,
+        "found only {} calls in API.md: {md:?}",
+        md.len()
+    );
     let only_md: Vec<_> = md.difference(&yaml).collect();
     let only_yaml: Vec<_> = yaml.difference(&md).collect();
-    assert!(only_md.is_empty(), "in API.md but not openapi.yaml: {only_md:?}");
-    assert!(only_yaml.is_empty(), "in openapi.yaml but not API.md: {only_yaml:?}");
+    assert!(
+        only_md.is_empty(),
+        "in API.md but not openapi.yaml: {only_md:?}"
+    );
+    assert!(
+        only_yaml.is_empty(),
+        "in openapi.yaml but not API.md: {only_yaml:?}"
+    );
 }
 
 #[test]
