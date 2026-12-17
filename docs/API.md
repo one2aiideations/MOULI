@@ -52,6 +52,7 @@ lands in a hash-chained audit log (`--state DIR`).
 |---|---|
 | `POST /v1/agent/sessions` | Opens a session: `{"events":[{"event":"session","session":"ses-000001"}]}`. |
 | `POST /v1/agent/sessions/{id}/messages` | `{"text":"..."}`: chat, or `/capability key=value ...` to call a tool (`files.write`, `files.read`, `files.list`, `files.delete`, `web.fetch`, `browser.open`, `browser.click`, `browser.fill`). Replies are `output`, `approval` (waiting for someone else) or `error` events. |
+| `DELETE /v1/agent/sessions/{id}` | Closes a session you own. Refused (`400`) while an approval for it is pending. A person may have 32 open at once; the 33rd `POST /v1/agent/sessions` is `429` until one is closed. |
 | `GET /v1/agent/sessions/{id}/history` | The conversation so far. |
 | `POST /v1/agent/approvals/{id}/decision` | `{"approve":true}` by a person with the approver role who is not the requester. |
 | `POST /v1/agent/jobs`, `GET /v1/agent/jobs`, `DELETE /v1/agent/jobs/{id}` | Scheduled jobs that run as the person. |
