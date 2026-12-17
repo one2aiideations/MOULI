@@ -30,8 +30,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// A whole request (head and body) must arrive within this, however slowly it is sent.
+const REQUEST_READ_LIMIT: Duration = Duration::from_secs(30);
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -495,12 +497,20 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
+    let max_connections = match flag(args, "--max-connections") {
+        None => MAX_CONNECTIONS,
+        Some(n) => n
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=10_000).contains(n))
+            .ok_or("--max-connections must be a number from 1 to 10000")?,
+    };
     for conn in listener.incoming() {
         if stopping.load(Ordering::SeqCst) {
             break;
         }
         let Ok(mut stream) = conn else { continue };
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+        if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
             active.fetch_sub(1, Ordering::SeqCst);
             let _ = mouli_serve::http::write_response(
                 &mut stream,
@@ -518,7 +528,8 @@ fn serve(args: &[String]) -> Result<(), String> {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let mut s: TcpStream = stream;
+            let mut s =
+                mouli_serve::http::ReadDeadline::new(stream, REQUEST_READ_LIMIT, IO_TIMEOUT);
             server.handle(&mut s, now);
             active.fetch_sub(1, Ordering::SeqCst);
         });
@@ -605,6 +616,7 @@ serve options:
   --cors-origin ORIGIN   let browser pages from ORIGIN (or * for any) call the API
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
   --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
+  --max-connections N    open connections at once (default 128); more get 503. A request must arrive within 30 s
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --egress-log FILE      (with --web-allow) one line per outbound web request: time, tenant, method, host, result (no paths)

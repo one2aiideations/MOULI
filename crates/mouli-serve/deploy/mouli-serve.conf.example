@@ -23,3 +23,6 @@ log = /var/log/mouli/requests.log
 # Other servers as models (repeat the line for more).
 # upstream = big=https://example.org/v1#some-model
 # upstream-key-file = /etc/mouli/upstream-key
+
+# Open connections at once (default 128); more get 503. A request must arrive within 30 seconds.
+# max-connections = 128
