@@ -232,6 +232,33 @@ fn open_gpu() -> Result<Arc<dyn mouli_llm::backend::Backend>, String> {
     Err("--gpu: this build has no GPU support (build with `--features gpu`)".into())
 }
 
+/// A pipeline from `ADDR,ADDR` (stages named), or `auto` / `auto:PORT,PORT` (stages found on the
+/// local network).
+fn pipeline_from(spec: &str, secret: Vec<u8>) -> Result<mouli_serve::dist::Pipeline, String> {
+    use mouli_serve::dist::{Pipeline, DISCOVERY_PORT};
+    if let Some(rest) = spec.strip_prefix("auto") {
+        let ports = match rest.strip_prefix(':') {
+            None if rest.is_empty() => vec![DISCOVERY_PORT],
+            Some(p) => p
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .parse::<u16>()
+                        .map_err(|_| format!("{s}: not a port"))
+                })
+                .collect::<Result<_, _>>()?,
+            None => return Err("use `auto` or `auto:PORT[,PORT]`".into()),
+        };
+        return Pipeline::discovering(ports, secret);
+    }
+    let stages = spec
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Pipeline::new(stages, secret)
+}
+
 /// `pipeline-check ADDR,ADDR --pipeline-secret-file FILE`: ask each stage who it is.
 fn pipeline_check(args: &[String]) -> Result<(), String> {
     let list = args
@@ -240,12 +267,7 @@ fn pipeline_check(args: &[String]) -> Result<(), String> {
     let secret = mouli_serve::dist::read_secret(
         &flag(args, "--pipeline-secret-file").ok_or("--pipeline-secret-file FILE is required")?,
     )?;
-    let stages = list
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let (report, ok) = mouli_serve::dist::Pipeline::new(stages, secret)?.report();
+    let (report, ok) = pipeline_from(list, secret)?.report();
     println!("{report}");
     if ok {
         Ok(())
@@ -282,6 +304,22 @@ fn stage_command(args: &[String]) -> Result<(), String> {
         max_connections: num("--max-connections", 16)?,
         secret,
         idle: Duration::from_secs(num("--idle-seconds", 3600)? as u64),
+        device: if args.iter().any(|a| a == "--gpu") {
+            Some(open_gpu()?)
+        } else {
+            None
+        },
+        discover_port: if args.iter().any(|a| a == "--no-discover") {
+            None
+        } else {
+            Some(
+                u16::try_from(num(
+                    "--discover-port",
+                    usize::from(mouli_serve::dist::DISCOVERY_PORT),
+                )?)
+                .map_err(|_| "--discover-port must be a port number")?,
+            )
+        },
     };
     if !name
         .bytes()
@@ -290,10 +328,22 @@ fn stage_command(args: &[String]) -> Result<(), String> {
         return Err("--model must be a plain file name without .gguf".into());
     }
     let path = PathBuf::from(&dir).join(format!("{name}.gguf"));
-    let model = mouli_llm::Model::open(&path).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    let mut model =
+        mouli_llm::Model::open(&path).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    if let Some(d) = &cfg.device {
+        model.set_backend(Arc::clone(d));
+        let head = b == model.config().n_layer;
+        match model.open_stage_decoder(a..b, head, 1) {
+            Ok(Some(_)) => eprintln!("mouli-serve stage: layers {a}-{b} run on {}", d.name()),
+            Ok(None) => eprintln!(
+                "mouli-serve stage: the device cannot run these layers; they run on the CPU"
+            ),
+            Err(e) => return Err(format!("opening the device: {e:?}")),
+        }
+    }
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
     eprintln!(
-        "mouli-serve stage: {name} layers {a}-{b} of {}, listening on {bind} (frames are authenticated, not encrypted)",
+        "mouli-serve stage: {name} layers {a}-{b} of {}, listening on {bind} (frames are encrypted and authenticated)",
         model.config().n_layer
     );
     mouli_serve::dist::serve_stage(&listener, &model, &cfg, &AtomicBool::new(false))
@@ -387,20 +437,15 @@ fn serve(args: &[String]) -> Result<(), String> {
     let pipeline = flag(args, "--pipeline");
     if args.iter().any(|a| a == "--gpu") {
         if pipeline.is_some() {
-            return Err("--gpu and --pipeline cannot be used together".into());
+            return Err("--gpu and --pipeline cannot be used together (run `stage --gpu` on the machines that hold the layers)".into());
         }
         engine.set_device(open_gpu()?);
     }
     if let Some(list) = pipeline {
         let secret_file = flag(args, "--pipeline-secret-file")
             .ok_or("--pipeline needs --pipeline-secret-file FILE")?;
-        let stages: Vec<String> = list
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
         let secret = mouli_serve::dist::read_secret(&secret_file)?;
-        let pipe = mouli_serve::dist::Pipeline::new(stages, secret)?;
+        let pipe = pipeline_from(&list, secret)?;
         let (report, ok) = pipe.report();
         eprintln!(
             "mouli-serve: pipeline{}\n{report}",
@@ -733,7 +778,7 @@ serve options:
   --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
   --max-connections N    open connections at once (default 128); more get 503. A request must arrive within 30 s
   --gpu                  run models on the GPU (Vulkan) when it can run them whole; needs a build with `--features gpu`
-  --pipeline A:P,B:P     run models across `stage` machines (in any order); needs --pipeline-secret-file FILE
+  --pipeline A:P,B:P     run models across `stage` machines (in any order), or `auto` to find them on the network; needs --pipeline-secret-file FILE
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --egress-log FILE      (with --web-allow) one line per outbound web request: time, tenant, method, host, result (no paths)

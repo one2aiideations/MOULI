@@ -14663,6 +14663,24 @@ pub mod backend {
         ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
             Ok(None)
         }
+
+        /// Like [`Backend::decoder`] for only layers `layers` of the network, with the output
+        /// head when `head`: one stage of a model split across machines. Its [`Decoder::stage`]
+        /// takes the hidden state in and gives the new one (or the logits) back. The default is
+        /// `None`.
+        ///
+        /// # Errors
+        /// The device failed while setting up.
+        fn stage_decoder(
+            &self,
+            _plan: &DevicePlan,
+            _layers: std::ops::Range<usize>,
+            _head: bool,
+            _source: &dyn MatSource,
+            _max_ctx: usize,
+        ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
+            Ok(None)
+        }
     }
 
     /// Where a weight matrix lives in the model file, and its shape. No bytes.
@@ -14757,6 +14775,21 @@ pub mod backend {
         /// # Errors
         /// As [`Decoder::forward`].
         fn advance(&mut self, x: &[f32], pos: usize) -> Result<(), BackendError>;
+
+        /// Runs this decoder's layers on the hidden state `x` at `pos` and leaves the new hidden
+        /// state in `x`; or, when `logits` is given (the decoder has the output head), fills
+        /// them instead. Only decoders from [`Backend::stage_decoder`] do this.
+        ///
+        /// # Errors
+        /// [`BackendError::Unsupported`] by default; or the device failed.
+        fn stage(
+            &mut self,
+            _x: &mut [f32],
+            _pos: usize,
+            _logits: Option<&mut [f32]>,
+        ) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
 
         /// [`Decoder::advance`] for `n` consecutive prompt tokens at once: `xs` holds their
         /// embeddings one after another, the first at `pos0`. A device that pays a cost per call
@@ -15606,6 +15639,36 @@ mod model {
                 return Ok(None);
             };
             Ok(self.backend.decoder(&plan, &Source(self), max_ctx)?)
+        }
+
+        /// A device decoder for layers `layers` only (see
+        /// [`crate::backend::Backend::stage_decoder`]).
+        ///
+        /// # Errors
+        /// The device failed while setting up.
+        pub fn open_stage_decoder(
+            &self,
+            layers: std::ops::Range<usize>,
+            head: bool,
+            max_ctx: usize,
+        ) -> Result<Option<Box<dyn crate::backend::Decoder>>, LlmError> {
+            use crate::backend::{BackendError, MatRef, MatSource};
+            struct Source<'a>(&'a Model);
+            impl MatSource for Source<'_> {
+                fn bytes(&self, m: &MatRef) -> Result<Vec<u8>, BackendError> {
+                    self.0
+                        .backing
+                        .fetch(m.key, m.key + m.len)
+                        .map(|b| b.to_vec())
+                        .map_err(|e| BackendError::Device(e.to_string()))
+                }
+            }
+            let Some(plan) = self.device_plan() else {
+                return Ok(None);
+            };
+            Ok(self
+                .backend
+                .stage_decoder(&plan, layers, head, &Source(self), max_ctx)?)
         }
 
         /// The matrix as the backend sees it.

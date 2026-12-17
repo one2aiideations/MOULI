@@ -24,10 +24,13 @@ use mouli_llm::backend::{Backend, BackendError, Cpu, Decoder, DevicePlan, MatSou
 use mouli_llm::{Model, Session};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, UdpSocket};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 const MAGIC: &[u8; 10] = b"MOULIPIPE1";
 /// The largest frame accepted, before any memory is set aside for it.
@@ -213,7 +216,7 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// What a stage serves.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StageConfig {
     /// The layers this stage runs.
     pub layers: Range<usize>,
@@ -227,6 +230,46 @@ pub struct StageConfig {
     pub secret: Vec<u8>,
     /// How long a connection may be silent before it is closed.
     pub idle: Duration,
+    /// Run the layers on this device (a GPU) when it can; the CPU otherwise. The model must have
+    /// been given the same backend with `Model::set_backend`.
+    pub device: Option<Arc<dyn Backend>>,
+    /// Answer discovery probes (see [`discover`]) on this UDP port.
+    pub discover_port: Option<u16>,
+}
+
+/// Where a stage's layers run for one connection.
+enum Compute<'m> {
+    Cpu(Box<Session<'m>>),
+    Dev(Box<dyn Decoder>),
+}
+
+impl Compute<'_> {
+    /// Runs the stage's layers on `x` at `pos`; with `want`, returns the logits too.
+    fn step(
+        &mut self,
+        layers: &Range<usize>,
+        x: &mut [f32],
+        pos: usize,
+        want: bool,
+        n_vocab: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        match self {
+            Compute::Cpu(s) => s
+                .run_stage(layers.clone(), x, pos, want)
+                .map(|o| o.map(<[f32]>::to_vec))
+                .map_err(|e| format!("{e:?}")),
+            Compute::Dev(d) => {
+                if want {
+                    let mut l = vec![0.0f32; n_vocab];
+                    d.stage(x, pos, Some(&mut l)).map_err(|e| e.to_string())?;
+                    Ok(Some(l))
+                } else {
+                    d.stage(x, pos, None).map_err(|e| e.to_string())?;
+                    Ok(None)
+                }
+            }
+        }
+    }
 }
 
 /// Serves stage connections on `listener` until `stop` is set (and one more connection arrives
@@ -251,7 +294,28 @@ pub fn serve_stage(
         ));
     }
     let active = AtomicUsize::new(0);
+    let tcp_port = listener.local_addr().map_err(|e| e.to_string())?.port();
     std::thread::scope(|scope| {
+        if let Some(port) = cfg.discover_port {
+            match UdpSocket::bind(("0.0.0.0", port)) {
+                Ok(sock) => {
+                    let mut id = [0u8; 8];
+                    if let Ok(r) = random(8) {
+                        id.copy_from_slice(&r);
+                    }
+                    let info = StageAnnounce {
+                        id,
+                        tcp_port,
+                        model: cfg.name.clone(),
+                        layers: cfg.layers.clone(),
+                        n_layer: c.n_layer,
+                    };
+                    let secret = &cfg.secret;
+                    scope.spawn(move || answer_probes(&sock, secret, &info, stop));
+                }
+                Err(e) => eprintln!("mouli-serve stage: discovery on UDP {port} is off: {e}"),
+            }
+        }
         for conn in listener.incoming() {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -329,8 +393,19 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
         )?;
         return Ok(());
     }
-    let mut session = Session::new_cpu(model, ctx).map_err(|e| bad(format!("{e:?}")))?;
     let head = cfg.layers.end == c.n_layer;
+    let device = match &cfg.device {
+        Some(_) => model
+            .open_stage_decoder(cfg.layers.clone(), head, ctx)
+            .map_err(|e| bad(format!("{e:?}")))?,
+        None => None,
+    };
+    let mut session = match device {
+        Some(d) => Compute::Dev(d),
+        None => Compute::Cpu(Box::new(
+            Session::new_cpu(model, ctx).map_err(|e| bad(format!("{e:?}")))?,
+        )),
+    };
     let mut hello = vec![M_OPENED];
     for v in [
         cfg.layers.start,
@@ -378,15 +453,15 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
         let mut failed = None;
         for (i, x) in xs.chunks_mut(c.n_embd).enumerate() {
             let last = i == n - 1;
-            match session.run_stage(cfg.layers.clone(), x, pos0 + i, head && want && last) {
+            match session.step(&cfg.layers, x, pos0 + i, head && want && last, c.n_vocab) {
                 Ok(Some(logits)) => {
                     let mut r = vec![M_LOGITS];
-                    put_f32(&mut r, logits);
+                    put_f32(&mut r, &logits);
                     reply = Some(r);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    failed = Some(format!("{e:?}"));
+                    failed = Some(e);
                     break;
                 }
             }
@@ -410,9 +485,26 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
 /// The machine that serves the API: it sends each token's hidden state down the stages.
 #[derive(Debug)]
 pub struct Pipeline {
-    stages: Vec<String>,
+    stages: Stages,
     secret: Vec<u8>,
 }
+
+/// Where the stage list comes from.
+#[derive(Debug)]
+enum Stages {
+    /// Given by the operator.
+    Fixed(Vec<String>),
+    /// Found on the local network, again whenever the last look is old.
+    Found {
+        ports: Vec<u16>,
+        last: Mutex<Option<(Instant, Vec<String>)>>,
+    },
+}
+
+/// How long a discovery result is used before looking again.
+const DISCOVERY_AGE: Duration = Duration::from_secs(10);
+/// How long a discovery waits for answers.
+const DISCOVERY_WAIT: Duration = Duration::from_millis(1500);
 
 impl Pipeline {
     /// A pipeline through the stages at these addresses (`host:port`), in any order: each says
@@ -429,7 +521,64 @@ impl Pipeline {
                 "the shared secret must be at least {MIN_SECRET} characters"
             ));
         }
-        Ok(Pipeline { stages, secret })
+        Ok(Pipeline {
+            stages: Stages::Fixed(stages),
+            secret,
+        })
+    }
+
+    /// A pipeline whose stages are found on the local network: any stage started with the same
+    /// secret and listening for probes on one of `ports` joins. The list is looked up again
+    /// whenever it is older than ten seconds and a model is opened, so a stage that is started
+    /// or stopped is noticed by the next request that needs a new session.
+    ///
+    /// # Errors
+    /// The secret is too short or no port is given.
+    pub fn discovering(ports: Vec<u16>, secret: Vec<u8>) -> Result<Self, String> {
+        if ports.is_empty() {
+            return Err("discovery needs a port".into());
+        }
+        if secret.len() < MIN_SECRET {
+            return Err(format!(
+                "the shared secret must be at least {MIN_SECRET} characters"
+            ));
+        }
+        Ok(Pipeline {
+            stages: Stages::Found {
+                ports,
+                last: Mutex::new(None),
+            },
+            secret,
+        })
+    }
+
+    /// The stage addresses now: the given list, or what discovery finds.
+    fn addrs(&self) -> Vec<String> {
+        match &self.stages {
+            Stages::Fixed(v) => v.clone(),
+            Stages::Found { ports, last } => {
+                let Ok(mut g) = last.lock() else {
+                    return Vec::new();
+                };
+                if let Some((at, v)) = g.as_ref() {
+                    if at.elapsed() < DISCOVERY_AGE && !v.is_empty() {
+                        return v.clone();
+                    }
+                }
+                let v = discover(&self.secret, ports, DISCOVERY_WAIT);
+                *g = Some((Instant::now(), v.clone()));
+                v
+            }
+        }
+    }
+
+    /// Drops what discovery found, so the next use looks again.
+    fn forget(&self) {
+        if let Stages::Found { last, .. } = &self.stages {
+            if let Ok(mut g) = last.lock() {
+                *g = None;
+            }
+        }
     }
 
     fn open_stage(&self, addr: &str, ctx: usize, fp: &[u8; 32]) -> Result<Opened, BackendError> {
@@ -507,11 +656,34 @@ impl Backend for Pipeline {
         _source: &dyn MatSource,
         max_ctx: usize,
     ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
+        let r = self.open_decoder(plan, max_ctx);
+        if r.is_err() {
+            // What discovery found may be stale: look again next time.
+            self.forget();
+        }
+        r
+    }
+}
+
+impl Pipeline {
+    fn open_decoder(
+        &self,
+        plan: &DevicePlan,
+        max_ctx: usize,
+    ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
         let fp = fingerprint(&plan.config);
         let mut ready = Vec::new();
-        for addr in &self.stages {
+        let addrs = self.addrs();
+        if addrs.is_empty() {
+            return Err(BackendError::Device(
+                "no pipeline stage answered (is `mouli-serve stage` running with the same secret?)"
+                    .into(),
+            ));
+        }
+        for addr in &addrs {
             match self.open_stage(addr, max_ctx, &fp)? {
-                Opened::OtherModel => return Ok(None),
+                // A stage of another model is not part of this one's pipeline.
+                Opened::OtherModel => {}
                 Opened::Ready {
                     chan,
                     layers,
@@ -531,6 +703,9 @@ impl Backend for Pipeline {
                     ready.push((layers, head, chan, addr.clone()));
                 }
             }
+        }
+        if ready.is_empty() {
+            return Ok(None);
         }
         ready.sort_by_key(|(l, _, _, _)| l.start);
         let mut next = 0;
@@ -681,7 +856,7 @@ impl Pipeline {
     /// Asks every stage who it is. Each entry is the stage's answer or why it did not give one.
     #[must_use]
     pub fn inspect(&self) -> Vec<Result<StageInfo, String>> {
-        self.stages
+        self.addrs()
             .iter()
             .map(|addr| {
                 let dev = |e: String| format!("{addr}: {e}");
@@ -713,13 +888,15 @@ impl Pipeline {
             .collect()
     }
 
-    /// A readable report on the pipeline and whether it can serve: every stage answers, they
-    /// serve one model, and together they cover every layer once.
+    /// A readable report on the pipeline and whether it can serve: every stage answers, and for
+    /// each model the stages together cover every layer once.
     #[must_use]
     pub fn report(&self) -> (String, bool) {
+        let results = self.inspect();
+        let total = results.len();
         let mut lines = Vec::new();
         let mut good = Vec::new();
-        for r in self.inspect() {
+        for r in results {
             match r {
                 Ok(i) => {
                     lines.push(format!(
@@ -736,30 +913,35 @@ impl Pipeline {
                 Err(e) => lines.push(format!("  DOWN {e}")),
             }
         }
-        let mut ok = good.len() == self.stages.len() && !good.is_empty();
-        if ok {
-            good.sort_by_key(|i| i.layers.start);
-            if good.iter().any(|i| i.model != good[0].model) {
-                lines.push("  the stages serve different models".into());
-                ok = false;
-            }
+        let mut ok = total > 0 && good.len() == total;
+        let mut models: Vec<String> = good.iter().map(|i| i.model.clone()).collect();
+        models.sort();
+        models.dedup();
+        for m in &models {
+            let mut mine: Vec<&StageInfo> = good.iter().filter(|i| &i.model == m).collect();
+            mine.sort_by_key(|i| i.layers.start);
             let mut next = 0;
-            for i in &good {
+            let mut problem = None;
+            for i in &mine {
                 if i.layers.start != next {
-                    lines.push(format!(
-                        "  layers {next}-{} are not served once",
+                    problem = Some(format!(
+                        "layers {next}-{} are not served once",
                         i.layers.start
                     ));
-                    ok = false;
                     break;
                 }
                 next = i.layers.end;
             }
-            if ok && !(next == good[0].n_layer && good.last().is_some_and(|i| i.head)) {
-                lines.push(format!(
-                    "  the stages cover layers 0-{next} of {}",
-                    good[0].n_layer
+            if problem.is_none()
+                && !(next == mine[0].n_layer && mine.last().is_some_and(|i| i.head))
+            {
+                problem = Some(format!(
+                    "the stages cover layers 0-{next} of {}",
+                    mine[0].n_layer
                 ));
+            }
+            if let Some(p) = problem {
+                lines.push(format!("  {m}: {p}"));
                 ok = false;
             }
         }
@@ -770,6 +952,138 @@ impl Pipeline {
         });
         (lines.join("\n"), ok)
     }
+}
+
+// ---- Finding stages on the local network -------------------------------------------------
+
+const PROBE: &[u8; 10] = b"MOULIDISC1";
+const ANSWER: &[u8; 10] = b"MOULIDISR1";
+/// A probe is padded to this size; an answer is never larger, so a probe cannot be used to make
+/// a bigger packet go somewhere else.
+const DATAGRAM: usize = 128;
+/// The default UDP port a stage listens on for probes.
+pub const DISCOVERY_PORT: u16 = 8091;
+
+/// What a stage tells a probe.
+struct StageAnnounce {
+    id: [u8; 8],
+    tcp_port: u16,
+    model: String,
+    layers: Range<usize>,
+    n_layer: usize,
+}
+
+fn probe_proof(secret: &[u8], nonce: &[u8]) -> [u8; 32] {
+    hmac_sha256(secret, &[b"probe", nonce].concat())
+}
+
+fn answer_body(a: &StageAnnounce, nonce: &[u8]) -> Vec<u8> {
+    let mut name: Vec<u8> = a.model.bytes().take(40).collect();
+    let mut b = ANSWER.to_vec();
+    b.extend_from_slice(nonce);
+    b.extend_from_slice(&a.id);
+    b.extend_from_slice(&a.tcp_port.to_le_bytes());
+    for v in [a.n_layer, a.layers.start, a.layers.end] {
+        b.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    b.push(name.len() as u8);
+    b.append(&mut name);
+    b
+}
+
+/// A stage's side: answers probes that prove the shared secret, until `stop`.
+fn answer_probes(sock: &UdpSocket, secret: &[u8], info: &StageAnnounce, stop: &AtomicBool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; 512];
+    while !stop.load(Ordering::SeqCst) {
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let nonce_at = PROBE.len();
+        if n != DATAGRAM || &buf[..PROBE.len()] != PROBE {
+            continue;
+        }
+        let nonce = &buf[nonce_at..nonce_at + NONCE];
+        let proof = &buf[nonce_at + NONCE..nonce_at + NONCE + 32];
+        if !same(proof, &probe_proof(secret, nonce)) {
+            continue;
+        }
+        let mut reply = answer_body(info, nonce);
+        let mac = hmac_sha256(secret, &[b"answer", &reply[..]].concat());
+        reply.extend_from_slice(&mac);
+        debug_assert!(reply.len() <= DATAGRAM);
+        let _ = sock.send_to(&reply, from);
+    }
+}
+
+/// Asks the local network which stages are there: sends an authenticated probe to the broadcast
+/// address (and to this machine) on each of `ports` and collects the answers for `wait`. Only
+/// stages that know `secret` answer, and only answers that prove it are believed. Broadcasts do
+/// not cross routers: stages on other networks need `--pipeline ADDR,ADDR`.
+#[must_use]
+pub fn discover(secret: &[u8], ports: &[u16], wait: Duration) -> Vec<String> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_broadcast(true);
+    let Ok(nonce) = random(NONCE) else {
+        return Vec::new();
+    };
+    let mut probe = PROBE.to_vec();
+    probe.extend_from_slice(&nonce);
+    probe.extend_from_slice(&probe_proof(secret, &nonce));
+    probe.resize(DATAGRAM, 0);
+    for &p in ports {
+        for target in ["255.255.255.255", "127.0.0.1"] {
+            let _ = sock.send_to(&probe, (target, p));
+        }
+    }
+    let end = Instant::now() + wait;
+    let mut found: Vec<([u8; 8], Vec<SocketAddr>)> = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = sock.set_read_timeout(Some(left));
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            break;
+        };
+        if n < ANSWER.len() + NONCE + 8 + 2 + 12 + 1 + 32 || &buf[..ANSWER.len()] != ANSWER {
+            continue;
+        }
+        let body = &buf[..n - 32];
+        if !same(
+            &buf[n - 32..n],
+            &hmac_sha256(secret, &[b"answer", body].concat()),
+        ) {
+            continue;
+        }
+        if &body[ANSWER.len()..ANSWER.len() + NONCE] != nonce.as_slice() {
+            continue;
+        }
+        let at = ANSWER.len() + NONCE;
+        let id: [u8; 8] = body[at..at + 8].try_into().unwrap_or([0; 8]);
+        let port = u16::from_le_bytes([body[at + 8], body[at + 9]]);
+        let addr = SocketAddr::new(from.ip(), port);
+        // The same stage answers a probe once per way it can be reached (this machine, the
+        // network); keep each way, in the order the answers came, and use the first that works.
+        match found.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, ways)) => ways.push(addr),
+            None => found.push((id, vec![addr])),
+        }
+    }
+    let mut out: Vec<String> = found
+        .into_iter()
+        .filter_map(|(_, ways)| {
+            ways.into_iter()
+                .find(|a| TcpStream::connect_timeout(a, Duration::from_millis(500)).is_ok())
+                .map(|a| a.to_string())
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -884,6 +1198,91 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A stage that answers probes on a free UDP port, for as long as the returned flag is false.
+    fn announcing(
+        secret: &'static [u8],
+        port_tcp: u16,
+        layers: Range<usize>,
+    ) -> (u16, std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s2 = std::sync::Arc::clone(&stop);
+        let h = std::thread::spawn(move || {
+            let info = StageAnnounce {
+                id: [port_tcp as u8; 8],
+                tcp_port: port_tcp,
+                model: "tiny-model".into(),
+                layers,
+                n_layer: 4,
+            };
+            answer_probes(&sock, secret, &info, &s2);
+        });
+        (port, stop, h)
+    }
+
+    #[test]
+    fn stages_with_the_secret_are_found_and_others_stay_silent() {
+        // Real listeners: a stage that cannot be connected to is not reported.
+        let (l1, l2) = (
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let (t1, t2) = (
+            l1.local_addr().unwrap().port(),
+            l2.local_addr().unwrap().port(),
+        );
+        let (p1, stop1, h1) = announcing(SECRET, t1, 0..2);
+        let (p2, stop2, h2) = announcing(SECRET, t2, 2..4);
+        let found = discover(SECRET, &[p1, p2], Duration::from_millis(600));
+        let mut want = vec![format!("127.0.0.1:{t1}"), format!("127.0.0.1:{t2}")];
+        want.sort();
+        assert_eq!(found, want);
+        let wrong = discover(
+            b"a different secret entirely!!",
+            &[p1, p2],
+            Duration::from_millis(400),
+        );
+        assert!(
+            wrong.is_empty(),
+            "a probe without the secret gets no answer"
+        );
+        // A port nobody listens on finds nothing, and does not hang.
+        let t = Instant::now();
+        assert!(discover(SECRET, &[1], Duration::from_millis(300)).is_empty());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        for (s, h) in [(stop1, h1), (stop2, h2)] {
+            s.store(true, Ordering::SeqCst);
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_answer_is_never_bigger_than_a_probe_and_forged_answers_are_ignored() {
+        let a = StageAnnounce {
+            id: [1; 8],
+            tcp_port: 1,
+            model: "x".repeat(200),
+            layers: 0..1,
+            n_layer: 1,
+        };
+        let body = answer_body(&a, &[0u8; NONCE]);
+        assert!(body.len() + 32 <= DATAGRAM, "{}", body.len());
+        // Someone answers a probe with a forged answer: a made-up proof is not believed.
+        let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = fake.local_addr().unwrap().port();
+        fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (_, from) = fake.recv_from(&mut buf).unwrap();
+            let mut r = answer_body(&a, &buf[10..26]);
+            r.extend_from_slice(&[7u8; 32]);
+            fake.send_to(&r, from).unwrap();
+        });
+        assert!(discover(SECRET, &[port], Duration::from_millis(500)).is_empty());
+        h.join().unwrap();
     }
 
     #[test]

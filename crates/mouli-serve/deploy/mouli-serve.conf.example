@@ -31,4 +31,5 @@ log = /var/log/mouli/requests.log
 
 # Run the model across `mouli-serve stage` machines (see "One model on several machines").
 # pipeline = 10.0.0.2:8090,10.0.0.3:8090
+# pipeline = auto
 # pipeline-secret-file = /etc/mouli/pipe.secret
