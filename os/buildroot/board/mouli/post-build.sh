@@ -33,7 +33,7 @@ ln -sf sbin/moulid "${TARGET_DIR}/init"          # initramfs: the kernel runs /i
 ln -sf moulid "${TARGET_DIR}/sbin/init"
 # The Rust model server and command-line tools (built static by os/build.sh); optional here so
 # an older build script still works.
-for pair in "MOULI_SERVE_BIN:mouli-serve" "MOULI_CORE_BIN:mouli-core"; do
+for pair in "MOULI_SERVE_BIN:mouli-serve" "MOULI_CORE_BIN:mouli-core" "MOULI_MESH_BIN:mouli-meshd"; do
     var="${pair%%:*}"; name="${pair#*:}"
     eval "bin=\${$var:-}"
     if [ -n "$bin" ] && [ -x "$bin" ]; then

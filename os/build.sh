@@ -19,11 +19,12 @@ export MOULID_BIN
 # The model server and the Rust command-line tools ride along in /usr/bin. They are not started at
 # boot yet (moulid still runs the llama.cpp server); they are there to be run by hand, and the
 # image check proves they build static and fit.
-cargo build --release --locked -p mouli-serve -p mouli-coreutils --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
+cargo build --release --locked -p mouli-serve -p mouli-coreutils -p mouli-mesh --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
 MOULI_SERVE_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/mouli-serve"
 MOULI_CORE_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/mouli-core"
-[ -x "$MOULI_SERVE_BIN" ] && [ -x "$MOULI_CORE_BIN" ] || { echo "mouli-serve / mouli-core build failed"; exit 1; }
-export MOULI_SERVE_BIN MOULI_CORE_BIN
+MOULI_MESH_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$TARGET/release/mouli-meshd"
+[ -x "$MOULI_SERVE_BIN" ] && [ -x "$MOULI_CORE_BIN" ] && [ -x "$MOULI_MESH_BIN" ] || { echo "mouli-serve / mouli-core / mouli-meshd build failed"; exit 1; }
+export MOULI_SERVE_BIN MOULI_CORE_BIN MOULI_MESH_BIN
 if [ ! -d "$BR" ]; then
     git clone --depth 1 --branch "$BR_VERSION" https://github.com/buildroot/buildroot "$BR"
 fi
