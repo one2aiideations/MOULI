@@ -9,6 +9,7 @@
 //! | `keys` | API keys, as `mouli-serve --keys` reads them. Without it nothing listens on the network. |
 //! | `mouli-serve.conf` | optional `--config` file for the API server |
 //! | `secret` | the shared secret for stages, seeds and the mesh (at least 16 characters) |
+//! | `gpu` | optional, empty: run the API server and the stage on the GPU (`/usr/bin/mouli-serve-gpu`, in the GPU image) |
 //! | `stage.args`, `seed.args`, `mesh.args` | optional: one argument per line for `mouli-serve stage`, `mouli-serve seed` and `mouli-meshd run`; a file that exists starts that service |
 //!
 //! Models live in `models/` on the same partition. Arguments are passed to the programs as they
@@ -48,6 +49,18 @@ pub fn services(root: &Path, bin: &Path) -> (Vec<Service>, Vec<String>) {
     let mut notes = Vec::new();
     let text = |name: &str| std::fs::read_to_string(server.join(name)).ok();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    // The GPU build is a separate program (the static one cannot load a graphics driver), and is
+    // used only when asked for with `server/gpu` and when the image has it.
+    let gpu_bin = bin.join("mouli-serve-gpu");
+    let use_gpu = server.join("gpu").exists() && gpu_bin.exists();
+    if server.join("gpu").exists() && !gpu_bin.exists() {
+        notes.push("server/gpu is set but this image has no GPU build (mouli-serve-gpu); running on the CPU".into());
+    }
+    let serve_bin = if use_gpu {
+        gpu_bin
+    } else {
+        bin.join("mouli-serve")
+    };
     let secret = server.join("secret");
     let have_secret = std::fs::read_to_string(&secret).is_ok_and(|t| t.trim().len() >= 16);
 
@@ -69,9 +82,12 @@ pub fn services(root: &Path, bin: &Path) -> (Vec<Service>, Vec<String>) {
             "--bind".into(),
             "0.0.0.0:8080".into(),
         ]);
+        if use_gpu {
+            args.push("--gpu".into());
+        }
         out.push(Service {
             name: "api",
-            program: bin.join("mouli-serve"),
+            program: serve_bin.clone(),
             args,
         });
     } else {
@@ -96,6 +112,9 @@ pub fn services(root: &Path, bin: &Path) -> (Vec<Service>, Vec<String>) {
         }
         let mut args: Vec<String> = first.map(str::to_string).into_iter().collect();
         args.extend(read_args(&t));
+        if use_gpu && name == "stage" && !args.iter().any(|a| a == "--gpu") {
+            args.push("--gpu".into());
+        }
         if !args
             .iter()
             .any(|a| a == "--pipeline-secret-file" || a == "--secret-file")
@@ -113,7 +132,11 @@ pub fn services(root: &Path, bin: &Path) -> (Vec<Service>, Vec<String>) {
                 "seed" => "seed",
                 _ => "mesh",
             },
-            program: bin.join(program),
+            program: if use_gpu && program == "mouli-serve" {
+                serve_bin.clone()
+            } else {
+                bin.join(program)
+            },
             args,
         });
     }
@@ -301,6 +324,37 @@ mod tests {
             Duration::from_millis(50),
         );
         assert!(lines[0].contains("cannot start"));
+    }
+
+    #[test]
+    fn the_gpu_build_is_used_only_when_asked_for_and_present() {
+        let root = scratch("gpu");
+        let bin = scratch("gpubin");
+        let s = root.join("server");
+        std::fs::write(s.join("keys"), "x").unwrap();
+        std::fs::write(s.join("secret"), "a shared secret 0123456").unwrap();
+        std::fs::write(s.join("stage.args"), "--model\nm\n--layers\n0-4\n").unwrap();
+        // Not asked for: the usual program, on the CPU.
+        let (svc, notes) = services(&root, &bin);
+        assert!(notes.is_empty());
+        assert!(svc
+            .iter()
+            .all(|x| x.program.ends_with("mouli-serve") && !x.args.contains(&"--gpu".to_string())));
+        // Asked for, but the image has no GPU build: said so, CPU.
+        std::fs::write(s.join("gpu"), "").unwrap();
+        let (svc, notes) = services(&root, &bin);
+        assert!(notes[0].contains("no GPU build"));
+        assert!(svc.iter().all(|x| x.program.ends_with("mouli-serve")));
+        // Asked for and present: the API and the stage run the GPU program with --gpu.
+        std::fs::write(bin.join("mouli-serve-gpu"), "").unwrap();
+        let (svc, notes) = services(&root, &bin);
+        assert!(notes.is_empty());
+        for x in &svc {
+            assert!(x.program.ends_with("mouli-serve-gpu"), "{x:?}");
+            assert!(x.args.contains(&"--gpu".to_string()), "{x:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]
