@@ -787,7 +787,7 @@ fn generate(
     let speculate = job.temperature <= 0.0
         && json.is_none()
         && std::env::var_os("MOULI_NO_SPECULATE").is_none()
-        && !run.peek(Session::on_device)?;
+        && run.peek(Session::can_pick)?;
     let mut text: Vec<u32> = if speculate { ids.to_vec() } else { Vec::new() };
     let mut ready: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     let mut carried: Option<u32> = None;

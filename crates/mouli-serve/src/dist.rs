@@ -50,6 +50,7 @@ const M_INFO: u8 = 8;
 const M_INFOR: u8 = 9;
 const M_HIDDEN: u8 = 4;
 const M_LOGITS: u8 = 5;
+const M_PICKS: u8 = 7;
 const M_DONE: u8 = 6;
 const M_OTHER_MODEL: u8 = 254;
 pub(crate) const M_ERROR: u8 = 255;
@@ -461,7 +462,8 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
         }
         let pos0 = u32_at(&m, 1).unwrap_or(0) as usize;
         let n = u32_at(&m, 5).unwrap_or(0) as usize;
-        let want = m[9] != 0;
+        // 0: no answer wanted; 1: the last token's logits; 2: the greedy pick after each token.
+        let want = m[9];
         if n == 0 || n > MAX_STEP_TOKENS {
             reply_error(&mut ch, M_ERROR, "a step holds 1 to 256 tokens")?;
             return Ok(());
@@ -472,9 +474,27 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
         };
         let mut reply = None;
         let mut failed = None;
+        let mut picks: Vec<u8> = Vec::new();
         for (i, x) in xs.chunks_mut(c.n_embd).enumerate() {
             let last = i == n - 1;
-            match session.step(&cfg.layers, x, pos0 + i, head && want && last, c.n_vocab) {
+            let logits_here = head && (want == 2 || (want == 1 && last));
+            match session.step(&cfg.layers, x, pos0 + i, logits_here, c.n_vocab) {
+                Ok(Some(logits)) if want == 2 => {
+                    let best = logits
+                        .iter()
+                        .enumerate()
+                        .fold(
+                            (0usize, f32::MIN),
+                            |m, (k, &v)| if v > m.1 { (k, v) } else { m },
+                        )
+                        .0;
+                    picks.extend_from_slice(&(best as u32).to_le_bytes());
+                    if last {
+                        let mut r = vec![M_PICKS];
+                        r.extend_from_slice(&picks);
+                        reply = Some(r);
+                    }
+                }
                 Ok(Some(logits)) => {
                     let mut r = vec![M_LOGITS];
                     put_f32(&mut r, &logits);
@@ -828,11 +848,11 @@ enum Exchange {
     Lost(std::io::Error),
 }
 
-fn exchange(hop: &mut Hop, pos0: usize, n: usize, want: bool, hidden: &[f32]) -> Exchange {
+fn exchange(hop: &mut Hop, pos0: usize, n: usize, want: u8, hidden: &[f32]) -> Exchange {
     let mut m = vec![M_STEP];
     m.extend_from_slice(&(pos0 as u32).to_le_bytes());
     m.extend_from_slice(&(n as u32).to_le_bytes());
-    m.push(u8::from(want));
+    m.push(want);
     put_f32(&mut m, hidden);
     if let Err(e) = hop.chan.send(&m) {
         return Exchange::Lost(e);
@@ -877,7 +897,7 @@ impl Remote {
                 while at < have {
                     let n = (have - at).min(REPLAY_CHUNK);
                     let part = &hop.sent[at * n_embd..(at + n) * n_embd];
-                    match exchange(&mut fresh, at, n, false, part) {
+                    match exchange(&mut fresh, at, n, 0, part) {
                         Exchange::Reply(r) if matches!(r.first(), Some(&(M_HIDDEN | M_DONE))) => {}
                         _ => {
                             ok = false;
@@ -918,6 +938,26 @@ impl Remote {
         n: usize,
         want: bool,
     ) -> Result<Option<Vec<f32>>, BackendError> {
+        self.run_as(xs, pos0, n, u8::from(want))
+    }
+
+    /// [`Remote::run`] asking for the greedy pick after each of the `n` tokens (as token numbers).
+    fn run_picks(&mut self, xs: &[f32], pos0: usize, n: usize) -> Result<Vec<u32>, BackendError> {
+        let r = self
+            .run_as(xs, pos0, n, 2)?
+            .ok_or_else(|| BackendError::Device("no picks came back".into()))?;
+        Ok(r.iter().map(|&v| v as u32).collect())
+    }
+
+    /// `want` is 0 (nothing back), 1 (the last token's logits) or 2 (the pick after each token,
+    /// returned as floats holding token numbers, exact up to 16 million).
+    fn run_as(
+        &mut self,
+        xs: &[f32],
+        pos0: usize,
+        n: usize,
+        want: u8,
+    ) -> Result<Option<Vec<f32>>, BackendError> {
         if n == 0 || n > MAX_STEP_TOKENS || xs.len() != n * self.n_embd {
             return Err(BackendError::Device(
                 "the hidden states have the wrong size".into(),
@@ -941,7 +981,7 @@ impl Remote {
             }
             let mut tries = 0;
             let reply = loop {
-                match exchange(hop, pos0, n, want && i == last, &hidden) {
+                match exchange(hop, pos0, n, if i == last { want } else { 0 }, &hidden) {
                     Exchange::Reply(r) => break Ok(r),
                     Exchange::Lost(e) => {
                         tries += 1;
@@ -970,7 +1010,19 @@ impl Remote {
                     })?;
                     Ok(None)
                 }
-                (Some(&M_LOGITS), true) if want => {
+                (Some(&M_PICKS), true) if want == 2 && r.len() == 1 + n * 4 => {
+                    if hop.keep {
+                        hop.sent.extend_from_slice(&hidden);
+                    }
+                    let ids = (0..n)
+                        .map(|k| {
+                            let b = &r[1 + 4 * k..5 + 4 * k];
+                            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32
+                        })
+                        .collect();
+                    Ok(Some(Some(ids)))
+                }
+                (Some(&M_LOGITS), true) if want == 1 => {
                     if hop.keep {
                         hop.sent.extend_from_slice(&hidden);
                     }
@@ -980,7 +1032,7 @@ impl Remote {
                             BackendError::Device(format!("stage {} sent bad logits", hop.addr))
                         })
                 }
-                (Some(&M_DONE), true) if !want => {
+                (Some(&M_DONE), true) if want == 0 => {
                     if hop.keep {
                         hop.sent.extend_from_slice(&hidden);
                     }
@@ -1028,6 +1080,22 @@ impl Decoder for Remote {
 
     fn advance_many(&mut self, xs: &[f32], pos0: usize, n: usize) -> Result<(), BackendError> {
         self.run(xs, pos0, n, false).map(|_| ())
+    }
+
+    /// Checking guesses costs the output head for every guessed token, which only pays when a
+    /// round trip over the network costs more than that (a slow link); on a fast network it
+    /// makes things slower. So it is off unless `MOULI_PIPELINE_SPECULATE=1`.
+    fn supports_picks(&self) -> bool {
+        std::env::var_os("MOULI_PIPELINE_SPECULATE").is_some_and(|v| v == "1")
+    }
+
+    fn forward_picks(
+        &mut self,
+        xs: &[f32],
+        pos0: usize,
+        n: usize,
+    ) -> Result<Vec<u32>, BackendError> {
+        self.run_picks(xs, pos0, n)
     }
 }
 
