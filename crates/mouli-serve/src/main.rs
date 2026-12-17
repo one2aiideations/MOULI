@@ -232,6 +232,28 @@ fn open_gpu() -> Result<Arc<dyn mouli_llm::backend::Backend>, String> {
     Err("--gpu: this build has no GPU support (build with `--features gpu`)".into())
 }
 
+/// `pipeline-check ADDR,ADDR --pipeline-secret-file FILE`: ask each stage who it is.
+fn pipeline_check(args: &[String]) -> Result<(), String> {
+    let list = args
+        .first()
+        .ok_or("usage: mouli-serve pipeline-check ADDR,ADDR --pipeline-secret-file FILE")?;
+    let secret = mouli_serve::dist::read_secret(
+        &flag(args, "--pipeline-secret-file").ok_or("--pipeline-secret-file FILE is required")?,
+    )?;
+    let stages = list
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (report, ok) = mouli_serve::dist::Pipeline::new(stages, secret)?.report();
+    println!("{report}");
+    if ok {
+        Ok(())
+    } else {
+        Err("the pipeline is not complete".into())
+    }
+}
+
 /// `stage`: run some layers of a model for a pipeline (see `mouli_serve::dist`).
 fn stage_command(args: &[String]) -> Result<(), String> {
     let expanded = mouli_serve::config::expand(args)?;
@@ -255,6 +277,7 @@ fn stage_command(args: &[String]) -> Result<(), String> {
     };
     let cfg = mouli_serve::dist::StageConfig {
         layers: a..b,
+        name: name.clone(),
         max_ctx: num("--context", 4096)?,
         max_connections: num("--max-connections", 16)?,
         secret,
@@ -377,9 +400,17 @@ fn serve(args: &[String]) -> Result<(), String> {
             .filter(|s| !s.is_empty())
             .collect();
         let secret = mouli_serve::dist::read_secret(&secret_file)?;
-        let n = stages.len();
-        engine.set_device(Arc::new(mouli_serve::dist::Pipeline::new(stages, secret)?));
-        eprintln!("mouli-serve: models run across {n} pipeline stage(s)");
+        let pipe = mouli_serve::dist::Pipeline::new(stages, secret)?;
+        let (report, ok) = pipe.report();
+        eprintln!(
+            "mouli-serve: pipeline{}\n{report}",
+            if ok {
+                ""
+            } else {
+                " (not complete; a model it cannot run goes to this machine's CPU)"
+            }
+        );
+        engine.set_device(Arc::new(pipe));
     }
     let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
@@ -663,6 +694,7 @@ fn main() {
             None => Err("usage: mouli-serve config-check FILE".into()),
         },
         Some("stage") => stage_command(&args[1..]),
+        Some("pipeline-check") => pipeline_check(&args[1..]),
         Some("serve") => serve(&args[1..]),
         _ => Err(USAGE.into()),
     };
@@ -685,6 +717,7 @@ commands:
   fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]   will it fit, how fast?
   healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
   config-check FILE                                            check a --config file and show the options it gives
+  pipeline-check ADDR,ADDR --pipeline-secret-file FILE         ask each stage who it is; exit 0 if the pipeline is complete
   stage --models DIR --model NAME --layers A-B --pipeline-secret-file FILE [--bind ADDR] [--context N]
                                                                run layers A..B of a model for a pipeline
 

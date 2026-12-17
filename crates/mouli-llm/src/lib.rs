@@ -14757,6 +14757,26 @@ pub mod backend {
         /// # Errors
         /// As [`Decoder::forward`].
         fn advance(&mut self, x: &[f32], pos: usize) -> Result<(), BackendError>;
+
+        /// [`Decoder::advance`] for `n` consecutive prompt tokens at once: `xs` holds their
+        /// embeddings one after another, the first at `pos0`. A device that pays a cost per call
+        /// (a network hop, say) can do better by taking them together; the default goes one at
+        /// a time.
+        ///
+        /// # Errors
+        /// As [`Decoder::forward`], or `xs` does not split into `n` equal embeddings.
+        fn advance_many(&mut self, xs: &[f32], pos0: usize, n: usize) -> Result<(), BackendError> {
+            if n == 0 || !xs.len().is_multiple_of(n) {
+                return Err(BackendError::Device(
+                    "the embeddings do not split into equal parts".into(),
+                ));
+            }
+            let w = xs.len() / n;
+            for i in 0..n {
+                self.advance(&xs[i * w..(i + 1) * w], pos0 + i)?;
+            }
+            Ok(())
+        }
     }
 
     /// The engine's own CPU kernels.
@@ -15908,6 +15928,8 @@ mod session {
 
     /// Tokens processed together when a prompt is read.
     const PREFILL_CHUNK: usize = 32;
+    /// Prompt tokens handed to a device decoder in one call.
+    const DEVICE_PREFILL: usize = 64;
     /// Work (tokens times context times width) below which attention stays on one thread.
     const ATTENTION_PARALLEL_MIN_WORK: usize = 1 << 22;
 
@@ -16824,12 +16846,16 @@ mod session {
                         "an observer cannot watch a model that runs on a device",
                     ));
                 }
-                for &t in head {
-                    self.model.embed(t, &mut self.x)?;
-                    if let Some(d) = self.dev.as_mut() {
-                        d.advance(&self.x, self.pos)?;
+                let width = self.x.len();
+                for group in head.chunks(DEVICE_PREFILL) {
+                    let mut xs = vec![0.0f32; group.len() * width];
+                    for (&tok, out) in group.iter().zip(xs.chunks_mut(width)) {
+                        self.model.embed(tok, out)?;
                     }
-                    self.pos += 1;
+                    if let Some(d) = self.dev.as_mut() {
+                        d.advance_many(&xs, self.pos, group.len())?;
+                    }
+                    self.pos += group.len();
                 }
                 return self.forward_inner(*last, obs);
             }

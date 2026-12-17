@@ -252,13 +252,15 @@ mouli-serve serve --models /srv/models --keys /etc/mouli/keys --pipeline 10.0.0.
 
 It still needs the model file (for the vocabulary and the embedding table) but runs none of the layers. Everything else (keys, limits, tools, `--agent`) works as before. The startup log says `llama runs on pipeline`; if a stage cannot be reached, or serves a different model, the log says so and that model runs on this machine's CPU instead.
 
+Check it before and after you start: `mouli-serve pipeline-check 10.0.0.2:8090,10.0.0.3:8090 --pipeline-secret-file /etc/mouli/pipe.secret` asks each stage who it is, and says which layers are missing or served twice, which stage is down, and whether they serve the same model. It exits 0 only when the pipeline is complete. `serve` prints the same report when it starts.
+
 What to know:
 
-- **It does not make one request faster.** The stages work one after another and each token goes through the network to every stage, so it is slower than one machine that could hold the model. It is for models that do not fit. Several requests at once (`--slots`) keep the stages busier.
-- **Nothing is encrypted.** The hidden states follow from the prompt. Every connection is authenticated with a shared secret (a challenge-response, then each message carries a keyed check that stops tampering and replay), but the content is readable on the wire. Use a private network or a tunnel (WireGuard, SSH). Put the secret in a file of at least 16 characters, readable only by the server's user.
-- **A stage that goes away ends the requests in progress.** The cached conversation lives in the stages; start the stage again and the next request rebuilds it.
-- Not combined with `--gpu`. Gemma 4 models cannot be split yet.
-- Written from the layer arithmetic out and checked on one machine (two stages and a coordinator on loopback gave the same text as a single process); not yet run across real machines.
+- **It does not make one request faster.** The stages work one after another and each token goes through the network to every stage, so it is slower than one machine that could hold the model. It is for models that do not fit. Several requests at once (`--slots`) keep the stages busier. A prompt goes in chunks of up to 64 tokens, so a long prompt costs a few round trips per stage, not one per token.
+- **The traffic is encrypted and authenticated.** After a challenge-response on the shared secret, every message is sealed with ChaCha20-Poly1305, so the prompt-derived hidden states are not readable on the wire and a message cannot be altered, replayed or reordered. There is no forward secrecy: someone who has the secret and a recording can read it. Put the secret in a file of at least 16 characters readable only by the server's user, and change it when people or machines change. Still prefer a private network; a stage accepts connections from anyone who can reach its port and knows the secret.
+- **A stage that goes away fails the request in progress** with a message naming the stage and its layers. The cached conversation lives in the stages, so the next request rebuilds it; once the stage is back, requests work again without restarting the API server.
+- Not combined with `--gpu`. Gemma 4 models cannot be split yet. Stages run on the CPU.
+- Written from the layer arithmetic out and checked on one machine (two stages and a coordinator on loopback gave the same text as a single process, including a 319-token prompt and a stage taken away and brought back); not yet run across real machines.
 
 ## Will it fit? (`fit` and `/v1/fit`)
 

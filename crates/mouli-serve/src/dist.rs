@@ -9,12 +9,16 @@
 //! faster: the stages work one after another, and every token costs a round trip to each.
 //!
 //! The wire format is written here from scratch. A connection starts with a challenge-response
-//! on a shared secret (both sides prove they know it without sending it), and every frame after
-//! that carries an HMAC-SHA-256 tag over its direction, a counter and its bytes, so a frame
-//! cannot be altered, replayed or dropped unnoticed. **Nothing is encrypted**: the hidden states
-//! are a function of the prompt. Run the stages on a private network, or inside a tunnel such as
-//! WireGuard or SSH.
+//! on a shared secret (both sides prove they know it without sending it) that also gives a
+//! key for this connection. Every frame after that is sealed with ChaCha20-Poly1305 (RFC 8439)
+//! under that key, with a nonce made of the direction and a counter, so the hidden states (which
+//! follow from the prompt) are encrypted, and a frame cannot be altered, replayed, reordered or
+//! dropped unnoticed. There is no forward secrecy: anyone who learns the shared secret and
+//! recorded the traffic can read it, so keep the secret in a file only the server can read and
+//! change it when staff or machines change. A prompt is sent a chunk at a time, not a token at a
+//! time, so a long prompt costs a few round trips per stage.
 
+use mouli_crypto::aead;
 use mouli_crypto::hmac::hmac_sha256;
 use mouli_llm::backend::{Backend, BackendError, Cpu, Decoder, DevicePlan, MatSource, Weights};
 use mouli_llm::{Model, Session};
@@ -28,14 +32,19 @@ use std::time::Duration;
 const MAGIC: &[u8; 10] = b"MOULIPIPE1";
 /// The largest frame accepted, before any memory is set aside for it.
 const MAX_FRAME: usize = 16 << 20;
-const TAG: usize = 32;
+/// Bytes the cipher adds to a frame.
+const SEAL: usize = 16;
 const NONCE: usize = 16;
+/// The most tokens one step may carry.
+const MAX_STEP_TOKENS: usize = 256;
 /// The shortest shared secret accepted.
 pub const MIN_SECRET: usize = 16;
 
 const M_OPEN: u8 = 1;
 const M_OPENED: u8 = 2;
 const M_STEP: u8 = 3;
+const M_INFO: u8 = 8;
+const M_INFOR: u8 = 9;
 const M_HIDDEN: u8 = 4;
 const M_LOGITS: u8 = 5;
 const M_DONE: u8 = 6;
@@ -89,12 +98,11 @@ struct Chan<S> {
     got: u64,
 }
 
-fn tag(key: &[u8], dir: u8, seq: u64, payload: &[u8]) -> [u8; 32] {
-    let mut m = Vec::with_capacity(9 + payload.len());
-    m.push(dir);
-    m.extend_from_slice(&seq.to_le_bytes());
-    m.extend_from_slice(payload);
-    hmac_sha256(key, &m)
+fn nonce(dir: u8, seq: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[0] = dir;
+    n[4..].copy_from_slice(&seq.to_le_bytes());
+    n
 }
 
 impl<S: Read + Write> Chan<S> {
@@ -102,12 +110,12 @@ impl<S: Read + Write> Chan<S> {
         if payload.len() > MAX_FRAME {
             return Err(bad("frame too large"));
         }
-        let t = tag(&self.key, self.side, self.sent, payload);
+        let len = ((payload.len() + SEAL) as u32).to_le_bytes();
+        let sealed = aead::seal(&self.key, &nonce(self.side, self.sent), &len, payload);
         self.sent += 1;
-        let mut out = Vec::with_capacity(4 + payload.len() + TAG);
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload);
-        out.extend_from_slice(&t);
+        let mut out = Vec::with_capacity(4 + sealed.len());
+        out.extend_from_slice(&len);
+        out.extend_from_slice(&sealed);
         self.s.write_all(&out)?;
         self.s.flush()
     }
@@ -116,19 +124,15 @@ impl<S: Read + Write> Chan<S> {
         let mut len = [0u8; 4];
         self.s.read_exact(&mut len)?;
         let n = u32::from_le_bytes(len) as usize;
-        if n > MAX_FRAME {
+        if !(SEAL..=MAX_FRAME + SEAL).contains(&n) {
             return Err(bad("frame too large"));
         }
-        let mut payload = vec![0u8; n];
-        self.s.read_exact(&mut payload)?;
-        let mut t = [0u8; TAG];
-        self.s.read_exact(&mut t)?;
-        let want = tag(&self.key, 1 - self.side, self.got, &payload);
-        if !same(&t, &want) {
-            return Err(bad("a frame failed its check"));
-        }
+        let mut sealed = vec![0u8; n];
+        self.s.read_exact(&mut sealed)?;
+        let plain = aead::open(&self.key, &nonce(1 - self.side, self.got), &len, &sealed)
+            .ok_or_else(|| bad("a frame failed its check"))?;
         self.got += 1;
-        Ok(payload)
+        Ok(plain)
     }
 }
 
@@ -217,6 +221,8 @@ pub struct StageConfig {
     pub max_ctx: usize,
     /// Connections served at once.
     pub max_connections: usize,
+    /// The model's name, told to anyone who asks (`pipeline-check`).
+    pub name: String,
     /// The shared secret.
     pub secret: Vec<u8>,
     /// How long a connection may be silent before it is closed.
@@ -283,6 +289,22 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
     ch.s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let open = ch.recv()?;
     let c = model.config();
+    if open.first() == Some(&M_INFO) {
+        let mut r = vec![M_INFOR];
+        for v in [
+            cfg.layers.start,
+            cfg.layers.end,
+            usize::from(cfg.layers.end == c.n_layer),
+            c.n_embd,
+            c.n_vocab,
+            c.n_layer,
+        ] {
+            r.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        r.extend_from_slice(cfg.name.as_bytes());
+        ch.send(&r)?;
+        return Ok(());
+    }
     if open.first() != Some(&M_OPEN) || open.len() != 1 + 4 + 32 {
         reply_error(&mut ch, M_ERROR, "expected an open request")?;
         return Ok(());
@@ -337,32 +359,49 @@ fn serve_connection(conn: TcpStream, model: &Model, cfg: &StageConfig) -> std::i
             }
             Err(e) => return Err(e),
         };
-        if m.first() != Some(&M_STEP) || m.len() < 6 {
+        if m.first() != Some(&M_STEP) || m.len() < 10 {
             reply_error(&mut ch, M_ERROR, "expected a step")?;
             return Ok(());
         }
-        let pos = u32_at(&m, 1).unwrap_or(0) as usize;
-        let want = m[5] != 0;
-        let Some(mut x) = get_f32(&m[6..], c.n_embd) else {
-            reply_error(&mut ch, M_ERROR, "the hidden state has the wrong size")?;
+        let pos0 = u32_at(&m, 1).unwrap_or(0) as usize;
+        let n = u32_at(&m, 5).unwrap_or(0) as usize;
+        let want = m[9] != 0;
+        if n == 0 || n > MAX_STEP_TOKENS {
+            reply_error(&mut ch, M_ERROR, "a step holds 1 to 256 tokens")?;
+            return Ok(());
+        }
+        let Some(mut xs) = get_f32(&m[10..], n * c.n_embd) else {
+            reply_error(&mut ch, M_ERROR, "the hidden states have the wrong size")?;
             return Ok(());
         };
-        let out = session.run_stage(cfg.layers.clone(), &mut x, pos, head && want);
-        match out {
-            Ok(Some(logits)) => {
-                let mut r = vec![M_LOGITS];
-                put_f32(&mut r, logits);
-                ch.send(&r)?;
+        let mut reply = None;
+        let mut failed = None;
+        for (i, x) in xs.chunks_mut(c.n_embd).enumerate() {
+            let last = i == n - 1;
+            match session.run_stage(cfg.layers.clone(), x, pos0 + i, head && want && last) {
+                Ok(Some(logits)) => {
+                    let mut r = vec![M_LOGITS];
+                    put_f32(&mut r, logits);
+                    reply = Some(r);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed = Some(format!("{e:?}"));
+                    break;
+                }
             }
-            Ok(None) if head => ch.send(&[M_DONE])?,
-            Ok(None) => {
+        }
+        if let Some(e) = failed {
+            reply_error(&mut ch, M_ERROR, &e)?;
+            return Ok(());
+        }
+        match reply {
+            Some(r) => ch.send(&r)?,
+            None if head => ch.send(&[M_DONE])?,
+            None => {
                 let mut r = vec![M_HIDDEN];
-                put_f32(&mut r, &x);
+                put_f32(&mut r, &xs);
                 ch.send(&r)?;
-            }
-            Err(e) => {
-                reply_error(&mut ch, M_ERROR, &format!("{e:?}"))?;
-                return Ok(());
             }
         }
     }
@@ -489,13 +528,13 @@ impl Backend for Pipeline {
                             "stage {addr} reports a different shape than the model"
                         )));
                     }
-                    ready.push((layers, head, chan));
+                    ready.push((layers, head, chan, addr.clone()));
                 }
             }
         }
-        ready.sort_by_key(|(l, _, _)| l.start);
+        ready.sort_by_key(|(l, _, _, _)| l.start);
         let mut next = 0;
-        for (l, _, _) in &ready {
+        for (l, _, _, _) in &ready {
             if l.start != next {
                 return Err(BackendError::Device(format!(
                     "the stages leave layers {next}-{} unserved or serve some twice",
@@ -504,7 +543,7 @@ impl Backend for Pipeline {
             }
             next = l.end;
         }
-        let covers = next == plan.config.n_layer && ready.last().is_some_and(|(_, h, _)| *h);
+        let covers = next == plan.config.n_layer && ready.last().is_some_and(|(_, h, _, _)| *h);
         if !covers {
             return Err(BackendError::Device(format!(
                 "the stages cover layers 0-{next} of {}",
@@ -512,59 +551,87 @@ impl Backend for Pipeline {
             )));
         }
         Ok(Some(Box::new(Remote {
-            chans: ready.into_iter().map(|(_, _, c)| c).collect(),
+            hops: ready
+                .into_iter()
+                .map(|(layers, _, chan, addr)| Hop { chan, addr, layers })
+                .collect(),
             n_embd: plan.config.n_embd,
             n_vocab: plan.config.n_vocab,
         })))
     }
 }
 
+/// One stage as a session sees it.
+struct Hop {
+    chan: Chan<TcpStream>,
+    addr: String,
+    layers: Range<usize>,
+}
+
 /// A session spread over the stages: one connection to each.
 struct Remote {
-    chans: Vec<Chan<TcpStream>>,
+    hops: Vec<Hop>,
     n_embd: usize,
     n_vocab: usize,
 }
 
 impl Remote {
-    fn run(&mut self, x: &[f32], pos: usize, want: bool) -> Result<Option<Vec<f32>>, BackendError> {
-        if x.len() != self.n_embd {
+    /// Sends `n` consecutive tokens' hidden states (`xs`, the first at `pos0`) through every
+    /// stage. With `want`, the last token's logits come back.
+    fn run(
+        &mut self,
+        xs: &[f32],
+        pos0: usize,
+        n: usize,
+        want: bool,
+    ) -> Result<Option<Vec<f32>>, BackendError> {
+        if n == 0 || n > MAX_STEP_TOKENS || xs.len() != n * self.n_embd {
             return Err(BackendError::Device(
-                "the hidden state has the wrong size".into(),
+                "the hidden states have the wrong size".into(),
             ));
         }
-        let io = |e: std::io::Error| BackendError::Device(format!("pipeline: {e}"));
-        let mut hidden = x.to_vec();
-        let last = self.chans.len() - 1;
-        for (i, ch) in self.chans.iter_mut().enumerate() {
+        let mut hidden = xs.to_vec();
+        let last = self.hops.len().saturating_sub(1);
+        for (i, hop) in self.hops.iter_mut().enumerate() {
+            let down = |e: std::io::Error| {
+                BackendError::Device(format!(
+                    "stage {} (layers {}-{}) is not answering: {e}",
+                    hop.addr, hop.layers.start, hop.layers.end
+                ))
+            };
             let mut m = vec![M_STEP];
-            m.extend_from_slice(&(pos as u32).to_le_bytes());
+            m.extend_from_slice(&(pos0 as u32).to_le_bytes());
+            m.extend_from_slice(&(n as u32).to_le_bytes());
             m.push(u8::from(want && i == last));
             put_f32(&mut m, &hidden);
-            ch.send(&m).map_err(io)?;
-            let r = ch.recv().map_err(io)?;
+            hop.chan.send(&m).map_err(down)?;
+            let r = hop.chan.recv().map_err(down)?;
             match (r.first(), i == last) {
                 (Some(&M_HIDDEN), false) => {
-                    hidden = get_f32(&r[1..], self.n_embd).ok_or_else(|| {
-                        BackendError::Device("a stage sent a bad hidden state".into())
+                    hidden = get_f32(&r[1..], n * self.n_embd).ok_or_else(|| {
+                        BackendError::Device(format!("stage {} sent a bad hidden state", hop.addr))
                     })?;
                 }
                 (Some(&M_LOGITS), true) if want => {
                     return get_f32(&r[1..], self.n_vocab).map(Some).ok_or_else(|| {
-                        BackendError::Device("the last stage sent bad logits".into())
+                        BackendError::Device(format!("stage {} sent bad logits", hop.addr))
                     });
                 }
                 (Some(&M_DONE), true) if !want => return Ok(None),
                 (Some(&M_ERROR), _) => {
                     return Err(BackendError::Device(format!(
-                        "stage {i}: {}",
+                        "stage {} (layers {}-{}): {}",
+                        hop.addr,
+                        hop.layers.start,
+                        hop.layers.end,
                         String::from_utf8_lossy(&r[1..])
                     )))
                 }
                 _ => {
-                    return Err(BackendError::Device(
-                        "a stage gave an unexpected answer".into(),
-                    ))
+                    return Err(BackendError::Device(format!(
+                        "stage {} gave an unexpected answer",
+                        hop.addr
+                    )))
                 }
             }
         }
@@ -575,7 +642,7 @@ impl Remote {
 impl Decoder for Remote {
     fn forward(&mut self, x: &[f32], pos: usize, logits: &mut [f32]) -> Result<(), BackendError> {
         let l = self
-            .run(x, pos, true)?
+            .run(x, pos, 1, true)?
             .ok_or_else(|| BackendError::Device("no logits came back".into()))?;
         if logits.len() != l.len() {
             return Err(BackendError::Device(
@@ -587,7 +654,121 @@ impl Decoder for Remote {
     }
 
     fn advance(&mut self, x: &[f32], pos: usize) -> Result<(), BackendError> {
-        self.run(x, pos, false).map(|_| ())
+        self.run(x, pos, 1, false).map(|_| ())
+    }
+
+    fn advance_many(&mut self, xs: &[f32], pos0: usize, n: usize) -> Result<(), BackendError> {
+        self.run(xs, pos0, n, false).map(|_| ())
+    }
+}
+
+/// What a stage says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageInfo {
+    /// Where it was asked.
+    pub addr: String,
+    /// The model it serves.
+    pub model: String,
+    /// The layers it runs.
+    pub layers: Range<usize>,
+    /// Layers in the whole model.
+    pub n_layer: usize,
+    /// Whether it ends the network (output head).
+    pub head: bool,
+}
+
+impl Pipeline {
+    /// Asks every stage who it is. Each entry is the stage's answer or why it did not give one.
+    #[must_use]
+    pub fn inspect(&self) -> Vec<Result<StageInfo, String>> {
+        self.stages
+            .iter()
+            .map(|addr| {
+                let dev = |e: String| format!("{addr}: {e}");
+                let sock = addr
+                    .to_socket_addrs()
+                    .map_err(|e| dev(e.to_string()))?
+                    .next()
+                    .ok_or_else(|| dev("no address".into()))?;
+                let s = TcpStream::connect_timeout(&sock, Duration::from_secs(5))
+                    .map_err(|e| dev(format!("cannot connect ({e})")))?;
+                s.set_read_timeout(Some(Duration::from_secs(10)))
+                    .and_then(|()| s.set_write_timeout(Some(Duration::from_secs(10))))
+                    .map_err(|e| dev(e.to_string()))?;
+                let mut ch = connect_chan(s, &self.secret).map_err(|e| dev(e.to_string()))?;
+                ch.send(&[M_INFO]).map_err(|e| dev(e.to_string()))?;
+                let r = ch.recv().map_err(|e| dev(e.to_string()))?;
+                if r.first() != Some(&M_INFOR) || r.len() < 1 + 24 {
+                    return Err(dev("an unexpected answer".into()));
+                }
+                let f = |i: usize| u32_at(&r, 1 + 4 * i).unwrap_or(0) as usize;
+                Ok(StageInfo {
+                    addr: addr.clone(),
+                    model: String::from_utf8_lossy(&r[25..]).into_owned(),
+                    layers: f(0)..f(1),
+                    n_layer: f(5),
+                    head: f(2) != 0,
+                })
+            })
+            .collect()
+    }
+
+    /// A readable report on the pipeline and whether it can serve: every stage answers, they
+    /// serve one model, and together they cover every layer once.
+    #[must_use]
+    pub fn report(&self) -> (String, bool) {
+        let mut lines = Vec::new();
+        let mut good = Vec::new();
+        for r in self.inspect() {
+            match r {
+                Ok(i) => {
+                    lines.push(format!(
+                        "  {}: {} layers {}-{} of {}{}",
+                        i.addr,
+                        i.model,
+                        i.layers.start,
+                        i.layers.end,
+                        i.n_layer,
+                        if i.head { " (output head)" } else { "" }
+                    ));
+                    good.push(i);
+                }
+                Err(e) => lines.push(format!("  DOWN {e}")),
+            }
+        }
+        let mut ok = good.len() == self.stages.len() && !good.is_empty();
+        if ok {
+            good.sort_by_key(|i| i.layers.start);
+            if good.iter().any(|i| i.model != good[0].model) {
+                lines.push("  the stages serve different models".into());
+                ok = false;
+            }
+            let mut next = 0;
+            for i in &good {
+                if i.layers.start != next {
+                    lines.push(format!(
+                        "  layers {next}-{} are not served once",
+                        i.layers.start
+                    ));
+                    ok = false;
+                    break;
+                }
+                next = i.layers.end;
+            }
+            if ok && !(next == good[0].n_layer && good.last().is_some_and(|i| i.head)) {
+                lines.push(format!(
+                    "  the stages cover layers 0-{next} of {}",
+                    good[0].n_layer
+                ));
+                ok = false;
+            }
+        }
+        lines.push(if ok {
+            "the pipeline is complete".into()
+        } else {
+            "the pipeline cannot serve as it is".into()
+        });
+        (lines.join("\n"), ok)
     }
 }
 
@@ -655,10 +836,10 @@ mod tests {
         // A frame as the coordinator would write it, read by a stage at different counts.
         let key = [7u8; 32];
         let payload = b"hidden state".to_vec();
-        let t = tag(&key, 0, 0, &payload);
-        let mut frame = (payload.len() as u32).to_le_bytes().to_vec();
-        frame.extend_from_slice(&payload);
-        frame.extend_from_slice(&t);
+        let len = ((payload.len() + SEAL) as u32).to_le_bytes();
+        let sealed = aead::seal(&key, &nonce(0, 0), &len, &payload);
+        let mut frame = len.to_vec();
+        frame.extend_from_slice(&sealed);
         let read_one = |bytes: Vec<u8>, got: u64| {
             let mut ch = Chan {
                 s: Duplex(std::io::Cursor::new(bytes), Vec::new()),
@@ -682,6 +863,11 @@ mod tests {
         assert!(read_one(cut, 0).is_err(), "a cut-short frame");
         let huge = (MAX_FRAME as u32 + 1).to_le_bytes().to_vec();
         assert!(read_one(huge, 0).is_err(), "a frame larger than the limit");
+        // Nothing readable is on the wire.
+        assert!(
+            !frame.windows(6).any(|w| w == b"hidden"),
+            "the bytes are sealed"
+        );
     }
 
     /// A reader with somewhere to write, for a channel test without a socket.
