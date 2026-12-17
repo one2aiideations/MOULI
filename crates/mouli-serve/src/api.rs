@@ -234,6 +234,20 @@ pub struct Server<B: Backend> {
     next_id: AtomicU64,
 }
 
+/// The status and message a client gets when generation fails. A machine that runs part of a
+/// split model not answering is a temporary condition (503, try again); the machine's address
+/// stays in the server's log.
+fn failure(e: &dyn std::fmt::Display) -> (u16, &'static str) {
+    if e.to_string().contains("device error: stage ") {
+        (
+            503,
+            "part of the model runs on a machine that is not answering; try again shortly",
+        )
+    } else {
+        (500, "the model failed")
+    }
+}
+
 fn err_body(kind: &str, msg: &str) -> Vec<u8> {
     json::obj(vec![(
         "error",
@@ -1287,7 +1301,7 @@ impl<B: Backend> Server<B> {
                 }
                 Err(e) => {
                     eprintln!("mouli-serve: generation failed: {e}");
-                    let m = String::from_utf8(err_body("server_error", "the model failed"))
+                    let m = String::from_utf8(err_body("server_error", failure(&e).1))
                         .unwrap_or_default();
                     http::write_sse(w, &m)?;
                 }
@@ -1308,7 +1322,8 @@ impl<B: Backend> Server<B> {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("mouli-serve: generation failed: {e}");
-                let (status, body) = (500, err_body("server_error", "the model failed"));
+                let (status, message) = failure(&e);
+                let body = err_body("server_error", message);
                 if chat.stream {
                     http::write_sse_head(w)?;
                     http::write_sse(w, &String::from_utf8(body).unwrap_or_default())?;
@@ -1419,6 +1434,15 @@ impl<B: Backend> Server<B> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stage_that_is_gone_is_a_503_that_does_not_name_it() {
+        let gone = "device error: stage 10.0.0.9:8090 (layers 0-8) is gone";
+        let (status, msg) = super::failure(&gone);
+        assert_eq!(status, 503);
+        assert!(msg.contains("try again") && !msg.contains("10.0.0.9"));
+        assert_eq!(super::failure(&"something else").0, 500);
+    }
+
     use super::*;
     use crate::agent::AgentConfig;
     use crate::auth::{key_line, with_models};
