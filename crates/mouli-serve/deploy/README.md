@@ -207,3 +207,41 @@ upstream `NAME` when the local model fails before it has sent any text. Embeddin
 ## Will it fit? (`fit` and `/v1/fit`)
 
 `mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.
+
+## Backup and restore
+
+What to keep: the key file, the `--state` folder (sessions, held approvals, jobs and the audit log) and the
+`--files` folder. Models are not part of it; they can be pulled again.
+
+```sh
+sudo systemctl stop mouli-serve
+sudo deploy/backup.sh /root/mouli-$(date +%F).tgz /var/lib/mouli-serve /etc/mouli-serve
+sudo systemctl start mouli-serve
+```
+
+`backup.sh` refuses to run while a server answers at `ADDR` (default `127.0.0.1:8080`). That is on purpose:
+the audit log is appended to as the server works, and a copy taken mid-write ends in a cut-off line, which the
+server refuses to start on ("the last line is cut short"). If you back up from a disk snapshot instead, run it
+with `FORCE=1` on the snapshot. The file holds key hashes and the audit log; it is written readable by you only.
+
+To restore: stop the server, `sudo tar -xzpf mouli-DATE.tgz -C /`, start it. On the way up the server checks the
+audit chain. If the log was changed or damaged it says where and does not start, so a bad restore cannot go
+unnoticed. Tried end to end: a held delete approval survived a backup, wiping the folders and a restore, and was
+then approved by the second person.
+
+## Hostile input, load and soak
+
+`crates/mouli-serve/tests/abuse.py PORT KEYFILE MODEL` sends 26 kinds of bad request to a running server
+(binary garbage, 200 KB headers, 5000 headers, a 10 GB `Content-Length`, repeated and negative lengths, chunked
+bodies, JSON nested 100 000 deep, huge numbers, a 3 MB message, an oversized prompt, 60 idle connections, a
+client trickling bytes) and checks that each gets an error or a closed connection and that `/health` still
+answers afterwards. `load.py PORT KEYFILE CLIENTS SECONDS MODEL` runs steady chat load and prints status codes,
+tokens per second and latency. Both need only Python 3.
+
+## HTTPS
+
+The server speaks plain HTTP on a loopback address on purpose. A TLS server written inside it would be new,
+unaudited code facing the internet, and Caddy, nginx or a cloud load balancer already do this well (Caddy gets and
+renews a certificate by itself: see `Caddyfile.example`). Keep `--bind 127.0.0.1:8080` and let the proxy take
+`:443`. A request must arrive within 30 seconds however slowly it is sent, and the server keeps at most
+`--max-connections` (default 128) open; the proxy adds its own limits in front of both.
