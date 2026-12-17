@@ -50,6 +50,7 @@ pub const VALUES: &[&str] = &[
 pub const SWITCHES: &[&str] = &[
     "agent",
     "allow-open-network",
+    "gpu",
     "no-auth",
     "no-ui",
     "sandbox",

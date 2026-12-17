@@ -1,14 +1,19 @@
 //! # mouli-gpu
 //!
-//! A GPU [`Backend`] for the MOULI engine. The weight-matrix products (Q4_K, Q6_K, Q8_0) run
-//! as compute shaders through `wgpu`, which uses Vulkan on Linux and Android, Metal on Apple
-//! and DirectX 12 on Windows. Weights are uploaded once per matrix and stay on the device;
-//! only the input and output vectors cross per product. Anything else (other formats, a matrix
-//! larger than the device allows) is declined, and the engine runs it on the CPU.
+//! A GPU [`Backend`] for the MOULI engine, through `wgpu`: Vulkan on Linux and Android, Metal on
+//! Apple, DirectX 12 on Windows.
 //!
-//! This first version moves only the matrix products: norms, rope and attention still run on
-//! the CPU, so each product waits for the device. It is correct and keeps the weights off the
-//! CPU, but it is not yet fast; running whole layers on the device is the next step.
+//! **The whole network on the device.** [`Backend::decoder`] uploads a model's weights once and
+//! keeps its key/value cache on the device; a token is then one submission (about fourteen
+//! dispatches per layer: norms, the projections, biases, RoPE, the cache write, attention, the
+//! feed-forward block) and only the embedding goes in and the logits come out. This is what the
+//! server's `--gpu` uses. It runs the Llama and Qwen families (not Gemma 4) whose matrices are
+//! Q4_K, Q6_K or Q8_0; anything else, or a model whose cache or matrices do not fit the device,
+//! is declined and runs on the CPU ([`Gpu::can_run`]).
+//!
+//! **One product at a time.** The matrix products alone can also be sent to the device
+//! ([`Gpu::new`] allows it; [`Gpu::decoder_only`] turns it off). That path waits for the device
+//! after each product and is slower than the CPU; it is kept for tests and measurements.
 //!
 //! Use one [`Gpu`] per model: the cache of uploaded matrices is keyed by [`Weights::key`],
 //! which is only unique within a model.
@@ -20,6 +25,8 @@ use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
+
+mod resident;
 
 const SHADER: &str = include_str!("shader.wgsl");
 
@@ -56,8 +63,8 @@ pub struct GpuInfo {
     pub max_buffer: u64,
 }
 
-/// A GPU used to compute weight-matrix products.
-pub struct Gpu {
+/// The device and what is built on it, shared by the [`Gpu`] handle and the decoders made from it.
+struct Core {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipelines: HashMap<GgmlType, wgpu::ComputePipeline>,
@@ -65,6 +72,7 @@ pub struct Gpu {
     resident: Mutex<HashMap<usize, (usize, Arc<wgpu::Buffer>)>>,
     info: GpuInfo,
     max_binding: u64,
+    kernels: resident::Kernels,
 }
 
 struct Park(std::thread::Thread);
@@ -88,12 +96,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-impl Gpu {
-    /// Opens the best adapter on this machine (a software one if that is all there is).
-    ///
-    /// # Errors
-    /// [`GpuError`] when there is no adapter or the device cannot be opened.
-    pub fn new() -> Result<Gpu, GpuError> {
+impl Core {
+    fn new() -> Result<Core, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -170,7 +174,8 @@ impl Gpu {
             .to_string(),
             max_buffer: limits.max_buffer_size,
         };
-        Ok(Gpu {
+        let kernels = resident::Kernels::new(&device);
+        Ok(Core {
             device,
             queue,
             pipelines,
@@ -178,16 +183,11 @@ impl Gpu {
             resident: Mutex::new(HashMap::new()),
             info,
             max_binding: u64::from(limits.max_storage_buffer_binding_size),
+            kernels,
         })
     }
 
-    /// What was opened.
-    pub fn info(&self) -> &GpuInfo {
-        &self.info
-    }
-
-    /// Bytes of weights now held on the device.
-    pub fn resident_bytes(&self) -> u64 {
+    fn resident_bytes(&self) -> u64 {
         self.resident
             .lock()
             .map_or(0, |m| m.values().map(|(n, _)| *n as u64).sum())
@@ -306,7 +306,8 @@ impl Gpu {
         });
         // A dispatch dimension holds at most 65535 groups: rows beyond that go in z.
         let rows = w.rows as u32;
-        let (gx, gz) = (rows.min(65535), rows.div_ceil(65535));
+        let groups = rows.div_ceil(4);
+        let (gx, gz) = (groups.min(65535), groups.div_ceil(65535));
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -341,13 +342,72 @@ impl Gpu {
     }
 }
 
+/// A GPU. As a [`Backend`] it runs a whole model on the device when it can (see
+/// [`Backend::decoder`]): weights and the key/value cache stay there and a token is one
+/// submission. Products one at a time are available too, but are slower than the CPU, so they are
+/// off unless asked for with [`Gpu::with_products`].
+pub struct Gpu {
+    core: Arc<Core>,
+    products: bool,
+}
+
+impl Gpu {
+    /// Opens the best adapter on this machine (a software one if that is all there is). Products
+    /// one at a time are on (for tests and measurements); see [`Gpu::decoder_only`].
+    ///
+    /// # Errors
+    /// [`GpuError`] when there is no adapter or the device cannot be opened.
+    pub fn new() -> Result<Gpu, GpuError> {
+        Ok(Gpu {
+            core: Arc::new(Core::new()?),
+            products: true,
+        })
+    }
+
+    /// The same device, but a model it cannot run whole goes to the CPU instead of being sent
+    /// to the device one product at a time (which is slower than the CPU).
+    #[must_use]
+    pub fn decoder_only(mut self) -> Gpu {
+        self.products = false;
+        self
+    }
+
+    /// What was opened.
+    pub fn info(&self) -> &GpuInfo {
+        &self.core.info
+    }
+
+    /// Bytes of weights now held on the device.
+    pub fn resident_bytes(&self) -> u64 {
+        self.core.resident_bytes()
+    }
+
+    /// Whether this device can run the whole of `plan` (every matrix in a format and size it
+    /// handles, and the caches fit). When not, use the CPU.
+    pub fn can_run(&self, plan: &mouli_llm::backend::DevicePlan, max_ctx: usize) -> bool {
+        resident::can_run(&self.core, plan, max_ctx)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &str {
-        &self.info.name
+        &self.core.info.name
+    }
+
+    fn decoder(
+        &self,
+        plan: &mouli_llm::backend::DevicePlan,
+        source: &dyn mouli_llm::backend::MatSource,
+        max_ctx: usize,
+    ) -> Result<Option<Box<dyn mouli_llm::backend::Decoder>>, BackendError> {
+        resident::build(&self.core, plan, source, max_ctx)
     }
 
     fn matvec(&self, w: &Weights<'_>, x: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
-        self.run(w, x, 1, out)
+        if !self.products {
+            return Err(BackendError::Unsupported);
+        }
+        self.core.run(w, x, 1, out)
     }
 
     fn matmat(
@@ -357,6 +417,9 @@ impl Backend for Gpu {
         t: usize,
         out: &mut [f32],
     ) -> Result<(), BackendError> {
-        self.run(w, xs, t, out)
+        if !self.products {
+            return Err(BackendError::Unsupported);
+        }
+        self.core.run(w, xs, t, out)
     }
 }

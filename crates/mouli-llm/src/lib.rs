@@ -14648,6 +14648,115 @@ pub mod backend {
             t: usize,
             out: &mut [f32],
         ) -> Result<(), BackendError>;
+
+        /// A decoder that keeps the whole network (weights and the key/value cache) on the device
+        /// and computes one token per call, or `None` when this backend only does products. The
+        /// default is `None`.
+        ///
+        /// # Errors
+        /// The device failed while setting up.
+        fn decoder(
+            &self,
+            _plan: &DevicePlan,
+            _source: &dyn MatSource,
+            _max_ctx: usize,
+        ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
+            Ok(None)
+        }
+    }
+
+    /// Where a weight matrix lives in the model file, and its shape. No bytes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MatRef {
+        /// The same identity as [`Weights::key`].
+        pub key: usize,
+        /// Size in bytes.
+        pub len: usize,
+        /// Element type.
+        pub ty: GgmlType,
+        /// Output rows.
+        pub rows: usize,
+        /// Inputs per row.
+        pub cols: usize,
+    }
+
+    /// One decoder layer as plain data.
+    #[derive(Debug, Clone)]
+    pub struct DeviceLayer {
+        /// RMSNorm weight before attention.
+        pub attn_norm: Vec<f32>,
+        /// Query projection.
+        pub wq: MatRef,
+        /// Key projection.
+        pub wk: MatRef,
+        /// Value projection.
+        pub wv: MatRef,
+        /// Attention output projection.
+        pub wo: MatRef,
+        /// Query bias, when the model has one.
+        pub bq: Option<Vec<f32>>,
+        /// Key bias.
+        pub bk: Option<Vec<f32>>,
+        /// Value bias.
+        pub bv: Option<Vec<f32>>,
+        /// Per-head query norm weight, when the model has one.
+        pub q_norm: Option<Vec<f32>>,
+        /// Per-head key norm weight.
+        pub k_norm: Option<Vec<f32>>,
+        /// RMSNorm weight before the feed-forward block.
+        pub ffn_norm: Vec<f32>,
+        /// Feed-forward gate.
+        pub w_gate: MatRef,
+        /// Feed-forward up projection.
+        pub w_up: MatRef,
+        /// Feed-forward down projection.
+        pub w_down: MatRef,
+    }
+
+    /// A whole model as plain data (everything but Gemma 4), for a backend that runs layers.
+    #[derive(Debug, Clone)]
+    pub struct DevicePlan {
+        /// Hyper-parameters.
+        pub config: crate::Config,
+        /// The layers in order.
+        pub layers: Vec<DeviceLayer>,
+        /// RMSNorm weight before the output head.
+        pub output_norm: Vec<f32>,
+        /// The output head (logits).
+        pub output: MatRef,
+    }
+
+    /// Gives a backend the bytes of a matrix, once, so it can copy them to the device.
+    pub trait MatSource {
+        /// The packed bytes of `m`.
+        ///
+        /// # Errors
+        /// The file could not be read.
+        fn bytes(&self, m: &MatRef) -> Result<Vec<u8>, BackendError>;
+    }
+
+    /// A network running on a device. One call is one token.
+    pub trait Decoder: Send {
+        /// Runs the token whose embedding is `x` at position `pos`, appending its keys and values
+        /// to the device's cache (a position already there is overwritten, which is how a session
+        /// rewinds), and writes the logits.
+        ///
+        /// # Errors
+        /// The device failed, or `pos` is past the context given at setup.
+        fn forward(
+            &mut self,
+            x: &[f32],
+            pos: usize,
+            logits: &mut [f32],
+        ) -> Result<(), BackendError>;
+
+        /// Like [`Decoder::forward`] without the logits: for a prompt token whose next-token
+        /// guess nobody asks for, so the device need not finish the output head or send anything
+        /// back. May return before the device has finished; the next call comes after it.
+        ///
+        /// # Errors
+        /// As [`Decoder::forward`].
+        fn advance(&mut self, x: &[f32], pos: usize) -> Result<(), BackendError>;
     }
 
     /// The engine's own CPU kernels.
@@ -15413,6 +15522,72 @@ mod model {
             })
         }
 
+        /// The model as plain data for a backend that runs whole layers; `None` for Gemma 4.
+        pub fn device_plan(&self) -> Option<crate::backend::DevicePlan> {
+            use crate::backend::{DeviceLayer, DevicePlan, MatRef};
+            if self.cfg.gemma4.is_some() {
+                return None;
+            }
+            let r = |m: &Mat| MatRef {
+                key: m.start,
+                len: m.end - m.start,
+                ty: m.ty,
+                rows: m.rows,
+                cols: m.cols,
+            };
+            Some(DevicePlan {
+                config: self.cfg.clone(),
+                layers: self
+                    .layers
+                    .iter()
+                    .map(|l| DeviceLayer {
+                        attn_norm: l.attn_norm.clone(),
+                        wq: r(&l.wq),
+                        wk: r(&l.wk),
+                        wv: r(&l.wv),
+                        wo: r(&l.wo),
+                        bq: l.bq.clone(),
+                        bk: l.bk.clone(),
+                        bv: l.bv.clone(),
+                        q_norm: l.q_norm.clone(),
+                        k_norm: l.k_norm.clone(),
+                        ffn_norm: l.ffn_norm.clone(),
+                        w_gate: r(&l.w_gate),
+                        w_up: r(&l.w_up),
+                        w_down: r(&l.w_down),
+                    })
+                    .collect(),
+                output_norm: self.output_norm.clone(),
+                output: r(&self.output),
+            })
+        }
+
+        /// A device decoder for this model with room for `max_ctx` tokens, when the backend has
+        /// one for it (see [`crate::backend::Backend::decoder`]).
+        ///
+        /// # Errors
+        /// The device failed while setting up.
+        pub fn open_decoder(
+            &self,
+            max_ctx: usize,
+        ) -> Result<Option<Box<dyn crate::backend::Decoder>>, LlmError> {
+            use crate::backend::{BackendError, MatRef, MatSource};
+            struct Source<'a>(&'a Model);
+            impl MatSource for Source<'_> {
+                fn bytes(&self, m: &MatRef) -> Result<Vec<u8>, BackendError> {
+                    self.0
+                        .backing
+                        .fetch(m.key, m.key + m.len)
+                        .map(|b| b.to_vec())
+                        .map_err(|e| BackendError::Device(e.to_string()))
+                }
+            }
+            let Some(plan) = self.device_plan() else {
+                return Ok(None);
+            };
+            Ok(self.backend.decoder(&plan, &Source(self), max_ctx)?)
+        }
+
         /// The matrix as the backend sees it.
         fn weights_of<'a>(m: &Mat, bytes: &'a [u8]) -> crate::backend::Weights<'a> {
             crate::backend::Weights {
@@ -15770,6 +15945,8 @@ mod session {
         g4k: Vec<Vec<f32>>,
         g4v: Vec<Vec<f32>>,
         attention_min_work: usize,
+        /// The whole network on a device, when the backend has one; then `k` and `v` are unused.
+        dev: Option<Box<dyn crate::backend::Decoder>>,
     }
 
     /// Rotate the first `rope_dim` dimensions of every head (split-half pairing), dividing each
@@ -15847,6 +16024,26 @@ mod session {
     impl<'m> Session<'m> {
         /// A fresh session that can hold up to `max_ctx` tokens (`1..=` the trained context).
         pub fn new(model: &'m Model, max_ctx: usize) -> Result<Session<'m>, LlmError> {
+            Session::build(model, max_ctx, true)
+        }
+
+        /// Like [`Session::new`], but always on the CPU, even when the model's backend can run
+        /// the whole network on a device. For what only the CPU path does: [`Session::embedding`],
+        /// [`Session::forward_greedy`] and [`Session::forward_batch`].
+        pub fn new_cpu(model: &'m Model, max_ctx: usize) -> Result<Session<'m>, LlmError> {
+            Session::build(model, max_ctx, false)
+        }
+
+        /// Whether this session runs on a device (see [`crate::backend::Backend::decoder`]).
+        pub fn on_device(&self) -> bool {
+            self.dev.is_some()
+        }
+
+        fn build(
+            model: &'m Model,
+            max_ctx: usize,
+            allow_device: bool,
+        ) -> Result<Session<'m>, LlmError> {
             let c = model.config();
             if max_ctx == 0 || max_ctx > c.n_ctx {
                 return Err(LlmError::BadConfig(
@@ -15854,8 +16051,14 @@ mod session {
                 ));
             }
             let gemma = c.gemma4.as_ref();
-            // Gemma 4 sizes its caches per layer (head widths differ), below.
-            let cache = if gemma.is_some() {
+            let dev = if allow_device {
+                model.open_decoder(max_ctx)?
+            } else {
+                None
+            };
+            // Gemma 4 sizes its caches per layer (head widths differ), below. On a device the
+            // cache is there.
+            let cache = if gemma.is_some() || dev.is_some() {
                 0
             } else {
                 c.n_layer * c.n_head_kv * max_ctx * c.head_dim
@@ -15894,6 +16097,7 @@ mod session {
                 attention_min_work: ATTENTION_PARALLEL_MIN_WORK,
                 g4k,
                 g4v,
+                dev,
             })
         }
 
@@ -16382,6 +16586,20 @@ mod session {
             if self.pos >= self.limit {
                 return Err(LlmError::ContextFull);
             }
+            if let Some(d) = self.dev.as_mut() {
+                if obs.is_some() {
+                    return Err(LlmError::BadConfig(
+                        "an observer cannot watch a model that runs on a device",
+                    ));
+                }
+                m.embed(token, &mut self.x)?;
+                d.forward(&self.x, self.pos, &mut self.logits)?;
+                if self.logits.iter().any(|v| !v.is_finite()) {
+                    return Err(LlmError::NonFinite);
+                }
+                self.pos += 1;
+                return Ok(&self.logits);
+            }
             if c.gemma4.is_some() {
                 self.g4_forward(token, obs)?;
                 return Ok(&self.logits);
@@ -16526,6 +16744,24 @@ mod session {
             }
             if tokens.len() > self.remaining() {
                 return Err(LlmError::ContextFull);
+            }
+            if self.dev.is_some() {
+                let (last, head) = tokens
+                    .split_last()
+                    .ok_or(LlmError::BadConfig("no tokens"))?;
+                if obs.is_some() {
+                    return Err(LlmError::BadConfig(
+                        "an observer cannot watch a model that runs on a device",
+                    ));
+                }
+                for &t in head {
+                    self.model.embed(t, &mut self.x)?;
+                    if let Some(d) = self.dev.as_mut() {
+                        d.advance(&self.x, self.pos)?;
+                    }
+                    self.pos += 1;
+                }
+                return self.forward_inner(*last, obs);
             }
             if self.model.config().gemma4.is_some() {
                 if obs.is_some() {
@@ -16861,6 +17097,11 @@ mod session {
             if c.gemma4.is_some() {
                 return Err(LlmError::BadConfig("batched decoding is not for Gemma 4"));
             }
+            if sessions.iter().any(|s| s.dev.is_some()) {
+                return Err(LlmError::BadConfig(
+                    "batched decoding is not for a model that runs on a device",
+                ));
+            }
             if sessions.iter().any(|s| !std::ptr::eq(s.model, m)) {
                 return Err(LlmError::BadConfig("the sessions are for different models"));
             }
@@ -17015,9 +17256,9 @@ mod session {
         /// [`Session::truncate`] to drop the ones that turn out wrong. Not for Gemma 4 models
         /// (an error), and it needs at least two tokens.
         pub fn forward_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, LlmError> {
-            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() || self.dev.is_some() {
                 return Err(LlmError::BadConfig(
-                    "forward_greedy needs two tokens and a non-Gemma 4 model",
+                    "forward_greedy needs two tokens and a non-Gemma 4 model on the CPU",
                 ));
             }
             let mut picks = Vec::with_capacity(tokens.len());
@@ -17029,9 +17270,9 @@ mod session {
         /// model's final hidden states, normalised. Works on a fresh or reset session; the
         /// tokens use up cache space like any others. At least two tokens, and not for Gemma 4.
         pub fn embedding(&mut self, tokens: &[u32]) -> Result<Vec<f32>, LlmError> {
-            if tokens.len() < 2 || self.model.config().gemma4.is_some() {
+            if tokens.len() < 2 || self.model.config().gemma4.is_some() || self.dev.is_some() {
                 return Err(LlmError::BadConfig(
-                    "embedding needs two tokens and a non-Gemma 4 model",
+                    "embedding needs two tokens and a non-Gemma 4 model on the CPU",
                 ));
             }
             let mut v = Vec::new();

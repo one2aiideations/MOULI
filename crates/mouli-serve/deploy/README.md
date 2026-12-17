@@ -204,6 +204,29 @@ a file so it does not appear in the process list. A server that fails three time
 alone for 30 seconds (one quick error instead of a long wait). `--fallback NAME` runs a chat on
 upstream `NAME` when the local model fails before it has sent any text. Embeddings stay local.
 
+## Running on a GPU
+
+The default binary is static and runs on the CPU. A build with the `gpu` feature can run the whole model
+on a Vulkan device instead (`wgpu`; Metal and DirectX also work in principle but were not tried):
+
+```sh
+cargo build --release -p mouli-serve --features gpu     # dynamic, needs the Vulkan loader and your GPU's driver
+mouli-serve serve --models /var/lib/mouli-serve/models --keys /etc/mouli-serve/keys --gpu
+```
+
+At start the log says where each model runs ("llama1b runs on NVIDIA ..." or "runs on the CPU (the device
+cannot run this model whole)"). Weights are copied to the device once; each `--slots` slot has its own key/value
+cache there. What runs on the device: Llama and Qwen models whose matrices are Q4_K, Q6_K or Q8_0 (the usual
+`Q4_K_M` and `Q8_0` files; `Q5_K_M`, `Q4_0` and others are not yet). Everything else stays on the CPU, and so do
+embeddings (`/v1/embeddings`) and the greedy look-ahead, which only exist there. `--sandbox` works with it.
+
+**Measured, honestly.** Only an Intel UHD 620 laptop GPU, which shares memory with the CPU, was available:
+Llama-3.2-1B Q4_K_M takes about 210 ms per token there against about 80 ms on its CPU, so on that machine
+`--gpu` is slower and is not worth turning on. It matches the CPU's answers closely (a test compares the logits of
+four model shapes on the device and on the CPU, and rewind, replay and prefill) but not bit for bit. A discrete GPU
+reads its own memory several times faster than this machine's whole memory system, which is where this should
+pay off; that has not been measured, and no number is claimed for it.
+
 ## Will it fit? (`fit` and `/v1/fit`)
 
 `mouli-serve fit MODEL.gguf|FOLDER [--ram-gb N] [--gpu-gb N] [--gpu-gbps N] [--context N] [--stream]` reads each model's header and prints where it would live (RAM, GPU or streamed from disk), how much memory it needs at the server's default 4096-token cache, and a ceiling on tokens per second worked out from this machine's measured memory speed. It tells you why when a model does not fit. `GET /v1/fit` (API key required) answers the same for the models the server serves, as JSON. The speed is a ceiling for planning, not a promise: real kernels reach part of it, and the measurement varies a little with what else the machine is doing.

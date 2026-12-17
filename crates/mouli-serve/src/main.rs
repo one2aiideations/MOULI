@@ -217,6 +217,21 @@ fn watch_stop(set: nix::sys::signal::SigSet, stopping: Arc<AtomicBool>, bind: &s
     });
 }
 
+#[cfg(feature = "gpu")]
+fn open_gpu() -> Result<Arc<dyn mouli_llm::backend::Backend>, String> {
+    let gpu = mouli_gpu::Gpu::new()
+        .map_err(|e| format!("--gpu: {e}"))?
+        .decoder_only();
+    let i = gpu.info();
+    eprintln!("mouli-serve: GPU {} ({}, {})", i.name, i.api, i.kind);
+    Ok(Arc::new(gpu))
+}
+
+#[cfg(not(feature = "gpu"))]
+fn open_gpu() -> Result<Arc<dyn mouli_llm::backend::Backend>, String> {
+    Err("--gpu: this build has no GPU support (build with `--features gpu`)".into())
+}
+
 fn serve(args: &[String]) -> Result<(), String> {
     let expanded = mouli_serve::config::expand(args)?;
     let args = &expanded[..];
@@ -301,6 +316,9 @@ fn serve(args: &[String]) -> Result<(), String> {
             .filter(|n| (1..=16).contains(n))
             .ok_or("--slots must be a number from 1 to 16")?;
         engine.set_slots(n);
+    }
+    if args.iter().any(|a| a == "--gpu") {
+        engine.set_device(open_gpu()?);
     }
     let agent = args.iter().any(|a| a == "--agent");
     let listener = TcpListener::bind(&bind).map_err(|e| format!("binding {bind}: {e}"))?;
@@ -617,6 +635,7 @@ serve options:
   --ram-gb N             memory the engine may use; --context N  context length; --stream  read weights on demand
   --sandbox              Linux: after start, the server may write only in --files and --state (Landlock)
   --max-connections N    open connections at once (default 128); more get 503. A request must arrive within 30 s
+  --gpu                  run models on the GPU (Vulkan) when it can run them whole; needs a build with `--features gpu`
   --slots N              answer N requests at once (default 1); each has its own cache of --context tokens
   --agent [--files DIR] [--web-allow FILE] [--state DIR]   governed agent endpoints, tools and state
   --egress-log FILE      (with --web-allow) one line per outbound web request: time, tenant, method, host, result (no paths)
