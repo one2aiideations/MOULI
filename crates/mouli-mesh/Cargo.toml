@@ -1,0 +1,17 @@
+[package]
+name = "mouli-mesh"
+version = "0.1.0"
+description = "MOULI Mesh: what each machine can do, and how to split a model across machines to match"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mouli-meshd"
+path = "src/main.rs"
+
+[dependencies]
+mouli-crypto = { path = "../mouli-crypto" }
+
+[lints]
+workspace = true

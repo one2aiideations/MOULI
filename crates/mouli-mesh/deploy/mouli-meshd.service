@@ -1,0 +1,34 @@
+# /etc/systemd/system/mouli-meshd.service
+#
+# Announces this machine (memory, GPUs, measured speed) to the others on the local network so a
+# plan can be made: `mouli-meshd plan ...`. The shared secret goes in /etc/mouli-mesh/secret
+# (at least 16 characters, mode 0600, the same on every machine). Port 8092/udp must be open
+# between the machines; broadcasts do not cross routers.
+#
+# On the MOULI OS image the same command line is started by `moulid` (PID 1), not by systemd.
+[Unit]
+Description=MOULI Mesh: announce this machine to the cluster
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=secret:/etc/mouli-mesh/secret
+ExecStart=/usr/local/bin/mouli-meshd run --secret-file %d/secret --stage-port 8090 --bench
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+# NVIDIA cards are read with nvidia-smi, which needs /dev/nvidia*: PrivateDevices stays off.
