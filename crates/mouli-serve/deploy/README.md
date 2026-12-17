@@ -178,6 +178,10 @@ not limited by this.
 
 **Calling it from a web page.** Browsers refuse calls to another origin unless the server allows it. `--cors-origin https://app.example.com` (or `*`) adds `Access-Control-Allow-Origin` to every answer and replies to the browser's `OPTIONS` check under `/v1/`. It does not replace the key: the page still has to send `Authorization: Bearer ...`, and anyone who can read the page's code can read that key, so give such pages their own key with a small allowance (`--daily-tokens`).
 
+## Changing models without a restart
+
+The models folder is read again on every request. Add a model by copying it in under a name that does not end in `.gguf` and renaming it into place once it is complete (a half-copied file would be read as a broken model). Remove a model by deleting its file. Replace one by renaming a new file over the old one; the next request for it loads the new file. With `--sandbox` the folder is read-only to the server, so do these as the user that owns the folder; the server needs no signal and no restart.
+
 ## Getting a model (`pull`)
 
 ```
