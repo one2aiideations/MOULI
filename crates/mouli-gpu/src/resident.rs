@@ -80,7 +80,7 @@ impl Kernels {
                     label: Some(name),
                     layout: Some(&pl),
                     module: &module,
-                    entry_point: name,
+                    entry_point: Some(name),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     cache: None,
                 }),
@@ -167,6 +167,10 @@ enum Copy {
 #[derive(Clone, Copy)]
 enum Pipe {
     Matrix(GgmlType),
+    /// A matrix product reading the input as 8-bit blocks (see `int8.wgsl`).
+    Int8(GgmlType),
+    /// Turns a vector into those 8-bit blocks.
+    Quant,
     Step(&'static str),
 }
 
@@ -203,8 +207,17 @@ pub(crate) fn build(
     plan: &DevicePlan,
     source: &dyn MatSource,
     max_ctx: usize,
+    int8: bool,
 ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
-    build_range(core, plan, source, max_ctx, 0..plan.layers.len(), true)
+    build_range(
+        core,
+        plan,
+        source,
+        max_ctx,
+        0..plan.layers.len(),
+        true,
+        int8,
+    )
 }
 
 /// Builds a decoder for layers `layers` of the network, with the output head when `head`.
@@ -215,10 +228,12 @@ pub(crate) fn build_range(
     max_ctx: usize,
     layers: Range<usize>,
     head: bool,
+    int8: bool,
 ) -> Result<Option<Box<dyn Decoder>>, BackendError> {
     if !can_run_range(core, plan, max_ctx, layers.clone(), head) {
         return Ok(None);
     }
+    let int8 = int8 && core.int8().is_some();
     let c = &plan.config;
     let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
     let (qd, kvd) = (nh * hd, nkv * hd);
@@ -250,6 +265,17 @@ pub(crate) fn build_range(
     let gate = f32s(c.n_ff);
     let up = f32s(c.n_ff);
     let hidden = f32s(c.n_ff);
+    // The 8-bit copies of the three vectors that feed matrix products (12 words per 32 values).
+    let blocks = |n: usize| make(n.div_ceil(32) * 12 * 4, STORE);
+    let (xq_n, xq_a, xq_h) = if int8 {
+        (
+            Some(blocks(c.n_embd)),
+            Some(blocks(qd)),
+            Some(blocks(c.n_ff)),
+        )
+    } else {
+        (None, None, None)
+    };
     let logits = f32s(if head { c.n_vocab } else { 1 });
     let scores = f32s(nh * max_ctx);
     let rope_tab = f32s(c.rope_dim);
@@ -328,52 +354,98 @@ pub(crate) fn build_range(
             groups,
         }
     };
-    let matrix =
-        |m: &MatRef, input: &wgpu::Buffer, output: &wgpu::Buffer| -> Result<Op, BackendError> {
-            let weights = core.weights_cached(m, source)?;
-            let row_bytes = (m.len / m.rows) as u32;
-            let mut raw = Vec::with_capacity(16);
-            for v in [m.rows as u32, m.cols as u32, 1u32, row_bytes] {
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-            let params = make(
-                16,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            );
-            queue.write_buffer(&params, 0, &raw);
-            let group_ = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &core.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: weights.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: input.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: output.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: params.as_entire_binding(),
-                    },
-                ],
-            });
-            let rows = m.rows as u32;
-            Ok(Op {
-                pipe: Pipe::Matrix(m.ty),
-                group: group_,
-                groups: [
-                    rows.div_ceil(4).min(65535),
-                    1,
-                    rows.div_ceil(4).div_ceil(65535),
-                ],
-            })
-        };
+    let quant = |input: &wgpu::Buffer, xq: &Option<wgpu::Buffer>, n: usize| -> Option<Op> {
+        let xq = xq.as_ref()?;
+        let mut raw = Vec::with_capacity(16);
+        for v in [0u32, n as u32, 1, 0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let params = make(
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        queue.write_buffer(&params, 0, &raw);
+        let group_ = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &core.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: xq.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        Some(Op {
+            pipe: Pipe::Quant,
+            group: group_,
+            groups: [((n / 32) as u32).div_ceil(32), 1, 1],
+        })
+    };
+    let matrix = |m: &MatRef,
+                  input: &wgpu::Buffer,
+                  xq: &Option<wgpu::Buffer>,
+                  output: &wgpu::Buffer|
+     -> Result<Op, BackendError> {
+        let weights = core.weights_cached(m, source)?;
+        let row_bytes = (m.len / m.rows) as u32;
+        let mut raw = Vec::with_capacity(16);
+        for v in [m.rows as u32, m.cols as u32, 1u32, row_bytes] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let params = make(
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        queue.write_buffer(&params, 0, &raw);
+        let group_ = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &core.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: weights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: xq.as_ref().unwrap_or(input).as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let rows = m.rows as u32;
+        Ok(Op {
+            pipe: if xq.is_some() {
+                Pipe::Int8(m.ty)
+            } else {
+                Pipe::Matrix(m.ty)
+            },
+            group: group_,
+            groups: [
+                rows.div_ceil(4).min(65535),
+                1,
+                rows.div_ceil(4).div_ceil(65535),
+            ],
+        })
+    };
     let div = |n: usize| (n as u32).div_ceil(64);
     let add = |target: &wgpu::Buffer, other: &wgpu::Buffer, n: usize| {
         step(
@@ -402,9 +474,10 @@ pub(crate) fn build_range(
         );
         let attn_norm = floats(&l.attn_norm);
         body.push(norm(&x, &attn_norm, &xn));
-        body.push(matrix(&l.wq, &xn, &q)?);
-        body.push(matrix(&l.wk, &xn, &kb)?);
-        body.push(matrix(&l.wv, &xn, &vb)?);
+        body.extend(quant(&xn, &xq_n, c.n_embd));
+        body.push(matrix(&l.wq, &xn, &xq_n, &q)?);
+        body.push(matrix(&l.wk, &xn, &xq_n, &kb)?);
+        body.push(matrix(&l.wv, &xn, &xq_n, &vb)?);
         for (target, bias, n) in [(&q, &l.bq, qd), (&kb, &l.bk, kvd), (&vb, &l.bv, kvd)] {
             if let Some(b) = bias {
                 let b = floats(b);
@@ -446,12 +519,14 @@ pub(crate) fn build_range(
             [scale, 0.0, 0.0, 0.0],
             [nh as u32, 1, 1],
         ));
-        body.push(matrix(&l.wo, &attn, &xn)?);
+        body.extend(quant(&attn, &xq_a, qd));
+        body.push(matrix(&l.wo, &attn, &xq_a, &xn)?);
         body.push(add(&x, &xn, c.n_embd));
         let ffn_norm = floats(&l.ffn_norm);
         body.push(norm(&x, &ffn_norm, &xn));
-        body.push(matrix(&l.w_gate, &xn, &gate)?);
-        body.push(matrix(&l.w_up, &xn, &up)?);
+        body.extend(quant(&xn, &xq_n, c.n_embd));
+        body.push(matrix(&l.w_gate, &xn, &xq_n, &gate)?);
+        body.push(matrix(&l.w_up, &xn, &xq_n, &up)?);
         body.push(step(
             "swiglu",
             [Some(&hidden), Some(&gate), Some(&up), None, None],
@@ -459,15 +534,16 @@ pub(crate) fn build_range(
             [0.0; 4],
             [div(c.n_ff), 1, 1],
         ));
-        body.push(matrix(&l.w_down, &hidden, &xn)?);
+        body.extend(quant(&hidden, &xq_h, c.n_ff));
+        body.push(matrix(&l.w_down, &hidden, &xq_h, &xn)?);
         body.push(add(&x, &xn, c.n_embd));
     }
     let tail = if head {
         let out_norm = floats(&plan.output_norm);
-        vec![
-            norm(&x, &out_norm, &xn),
-            matrix(&plan.output, &xn, &logits)?,
-        ]
+        let mut ops = vec![norm(&x, &out_norm, &xn)];
+        ops.extend(quant(&xn, &xq_n, c.n_embd));
+        ops.push(matrix(&plan.output, &xn, &xq_n, &logits)?);
+        ops
     } else {
         Vec::new()
     };
@@ -505,6 +581,8 @@ impl Resident {
             for op in ops.iter().flat_map(|s| s.iter()) {
                 let pipe = match op.pipe {
                     Pipe::Matrix(ty) => &core.pipelines[&ty],
+                    Pipe::Int8(ty) => &core.int8().expect("checked when built").mats[&ty],
+                    Pipe::Quant => &core.int8().expect("checked when built").quant,
                     Pipe::Step(name) => &core.kernels.pipes[name],
                 };
                 pass.set_pipeline(pipe);
@@ -568,7 +646,7 @@ impl Decoder for Resident {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.core.device.poll(wgpu::Maintain::Wait);
+        let _ = self.core.device.poll(wgpu::PollType::Wait);
         rx.recv()
             .map_err(|_| dev("the device never answered"))?
             .map_err(dev)?;
@@ -588,7 +666,7 @@ impl Decoder for Resident {
         self.core.queue.submit(Some(cb));
         // Not waited for: the queue runs in order, and the next call (or the final `forward`)
         // comes after this work. Poll so finished work is released.
-        self.core.device.poll(wgpu::Maintain::Poll);
+        let _ = self.core.device.poll(wgpu::PollType::Poll);
         Ok(())
     }
 
@@ -615,7 +693,7 @@ impl Decoder for Resident {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.core.device.poll(wgpu::Maintain::Wait);
+        let _ = self.core.device.poll(wgpu::PollType::Wait);
         rx.recv()
             .map_err(|_| dev("the device never answered"))?
             .map_err(dev)?;

@@ -185,10 +185,14 @@ fn model(s: &Spec, seed: u64) -> Model {
 }
 
 fn gpu() -> Option<Gpu> {
+    gpu_with(false)
+}
+
+fn gpu_with(int8: bool) -> Option<Gpu> {
     match Gpu::new() {
         Ok(g) => {
-            eprintln!("testing on {:?}", g.info());
-            Some(g.decoder_only())
+            eprintln!("testing on {:?} (8-bit input: {int8})", g.info());
+            Some(g.decoder_only().with_int8(int8))
         }
         Err(GpuError::NoAdapter) => {
             eprintln!("skipped: no GPU adapter on this machine");
@@ -217,7 +221,11 @@ fn argmax(v: &[f32]) -> usize {
 
 /// CPU logits after each token, then the device's, which must stay close all the way.
 fn check(spec: &Spec, seed: u64) {
-    let Some(gpu) = gpu() else { return };
+    check_with(spec, seed, false);
+}
+
+fn check_with(spec: &Spec, seed: u64, int8: bool) {
+    let Some(gpu) = gpu_with(int8) else { return };
     let mut m = model(spec, seed);
     let mut cpu = Session::new(&m, 32).unwrap();
     let want: Vec<Vec<f32>> = TOKENS
@@ -230,12 +238,15 @@ fn check(spec: &Spec, seed: u64) {
     for (i, &t) in TOKENS.iter().enumerate() {
         let got = dev.forward(t).unwrap();
         let d = off_by(&want[i], got);
-        assert!(d < 0.05, "{} token {i}: logits differ by {d}", spec.arch);
+        // Eight-bit input is a small rounding of every vector: the tiny random network shows it
+        // more than a real one (the real model gives the same text, see `compare`).
+        let limit = if int8 { 0.25 } else { 0.05 };
+        assert!(d < limit, "{} token {i}: logits differ by {d}", spec.arch);
         if i + 1 == TOKENS.len() {
             // The strongest check: the same next token.
             let mut sorted = want[i].clone();
             sorted.sort_by(|a, b| b.total_cmp(a));
-            if sorted[0] - sorted[1] > 0.05 * sorted[0].abs() {
+            if !int8 && sorted[0] - sorted[1] > 0.05 * sorted[0].abs() {
                 assert_eq!(
                     argmax(&want[i]),
                     argmax(got),
@@ -250,6 +261,11 @@ fn check(spec: &Spec, seed: u64) {
 #[test]
 fn llama_on_the_device_matches_the_cpu() {
     check(&Spec::llama(), 11);
+}
+
+#[test]
+fn llama_with_8_bit_input_and_integer_dot_products_matches_the_cpu() {
+    check_with(&Spec::llama(), 11, true);
 }
 
 #[test]
