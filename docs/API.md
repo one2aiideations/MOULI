@@ -7,6 +7,8 @@ requests or the daily allowance used (`Retry-After` says when), 503 the model is
 500 the model failed (details are in the server log, never in the answer). The examples below were
 run against Llama-3.2-1B; see `examples/` for scripts.
 
+A machine-readable description of every call is in [`openapi.yaml`](openapi.yaml) (OpenAPI 3.0), for client generators and API tools; a test keeps it, this page and the server's routes in step.
+
 ## Models
 
 | Call | What it does |

@@ -1,0 +1,336 @@
+openapi: 3.0.3
+info:
+  title: mouli-serve
+  version: 0.1.0
+  description: >
+    A model server with an OpenAI-style API and a governed agent. Everything is JSON over HTTP/1.1.
+    Send `Authorization: Bearer KEY` (not needed with `--no-auth`). The prose version, with examples,
+    is docs/API.md; a test keeps the two lists of calls the same.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - bearer: []
+paths:
+  /health:
+    get:
+      summary: Is the server up (no key needed)
+      security: []
+      responses:
+        '200':
+          description: '{"status":"ok"}'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+  /metrics:
+    get:
+      summary: Prometheus text metrics (requests, tokens, queue wait, refusals)
+      responses:
+        '200':
+          description: Prometheus exposition text
+          content:
+            text/plain:
+              schema: {type: string}
+  /v1/models:
+    get:
+      summary: The model names this key may use
+      responses:
+        '200':
+          description: A list of models
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ModelList'}
+        '401': {$ref: '#/components/responses/Error'}
+  /v1/models/{id}:
+    get:
+      summary: One model, or 404
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: The model
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Model'}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/usage:
+    get:
+      summary: The calling key's tokens used today and its allowance
+      responses:
+        '200':
+          description: Usage
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: {type: string, example: usage}
+                  tokens_today: {type: integer}
+                  daily_limit: {type: integer, nullable: true}
+                  resets_in_seconds: {type: integer}
+  /v1/fit:
+    get:
+      summary: Which models fit this machine's memory, and the expected speed
+      responses:
+        '200':
+          description: The plan for each model
+          content:
+            application/json:
+              schema: {type: object}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/chat/completions:
+    post:
+      summary: Chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+      responses:
+        '200':
+          description: 'The answer, or lines of `data: {...}` ending in `data: [DONE]` when `stream` is true'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatResponse'}
+            text/event-stream:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/completions:
+    post:
+      summary: Plain text continuation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                model: {type: string}
+                prompt: {type: string}
+                max_tokens: {type: integer}
+                temperature: {type: number}
+                top_p: {type: number}
+                seed: {type: integer}
+                stop: {oneOf: [{type: string}, {type: array, items: {type: string}}]}
+                stream: {type: boolean}
+      responses:
+        '200':
+          description: 'A `text_completion`, or `data: {...}` lines when streaming'
+          content:
+            application/json:
+              schema: {type: object}
+        '400': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+  /v1/embeddings:
+    post:
+      summary: One vector per input (the mean of the model's final hidden states)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input]
+              properties:
+                model: {type: string}
+                input:
+                  oneOf:
+                    - {type: string}
+                    - {type: array, maxItems: 64, items: {type: string}}
+      responses:
+        '200':
+          description: The vectors
+          content:
+            application/json:
+              schema: {type: object}
+        '400': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+  /v1/agent/sessions:
+    post:
+      summary: Open an agent session (the key must act as a person)
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429':
+          description: Too many open sessions (32 per person)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v1/agent/sessions/{id}:
+    delete:
+      summary: Close a session you own (refused while an approval is pending)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/agent/sessions/{id}/messages:
+    post:
+      summary: Chat, or `/capability key=value ...` to call a tool
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/agent/sessions/{id}/history:
+    get:
+      summary: The conversation so far
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/agent/approvals/{id}/decision:
+    post:
+      summary: Approve or refuse a held action (an approver who is not the requester)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approve]
+              properties:
+                approve: {type: boolean}
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /v1/agent/jobs:
+    get:
+      summary: Your scheduled jobs
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+    post:
+      summary: Schedule a job that runs as you
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '400': {$ref: '#/components/responses/Error'}
+  /v1/agent/jobs/{id}:
+    delete:
+      summary: Remove a scheduled job
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/AgentEvents'}
+        '404': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: An error (400 invalid request, 401 no or wrong key, 403 not allowed, 404 unknown, 405 wrong method, 429 too many requests or allowance used with Retry-After, 503 busy with Retry-After, 500 the model failed)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    AgentEvents:
+      description: The gateway's events for this call
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              events:
+                type: array
+                items: {type: object}
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: {type: string}
+            type: {type: string}
+    Model:
+      type: object
+      properties:
+        id: {type: string}
+        object: {type: string, example: model}
+        owned_by: {type: string, example: mouli}
+    ModelList:
+      type: object
+      properties:
+        object: {type: string, example: list}
+        data:
+          type: array
+          items: {$ref: '#/components/schemas/Model'}
+    Message:
+      type: object
+      required: [role]
+      properties:
+        role: {type: string, enum: [system, user, assistant, tool]}
+        content:
+          oneOf:
+            - {type: string}
+            - type: array
+              items:
+                type: object
+                properties:
+                  type: {type: string, example: text}
+                  text: {type: string}
+        tool_calls: {type: array, items: {type: object}}
+        tool_call_id: {type: string}
+    ChatRequest:
+      type: object
+      required: [messages]
+      properties:
+        model: {type: string, description: "The server's first model when left out"}
+        messages:
+          type: array
+          items: {$ref: '#/components/schemas/Message'}
+        max_tokens: {type: integer}
+        temperature: {type: number}
+        top_p: {type: number}
+        seed: {type: integer}
+        stop: {oneOf: [{type: string}, {type: array, items: {type: string}}]}
+        stream: {type: boolean}
+        stream_options: {type: object}
+        tools: {type: array, items: {type: object}}
+        tool_choice: {}
+        response_format:
+          type: object
+          properties:
+            type: {type: string, enum: [text, json_object]}
+    ChatResponse:
+      type: object
+      properties:
+        id: {type: string}
+        object: {type: string, example: chat.completion}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index: {type: integer}
+              message: {$ref: '#/components/schemas/Message'}
+              finish_reason: {type: string, enum: [stop, length, tool_calls]}
+        usage:
+          type: object
+          properties:
+            prompt_tokens: {type: integer}
+            completion_tokens: {type: integer}
+            total_tokens: {type: integer}
