@@ -14,6 +14,8 @@ mod crm;
 #[cfg(feature = "office")]
 mod player;
 #[cfg(feature = "office")]
+pub mod project;
+#[cfg(feature = "office")]
 mod sheet;
 #[cfg(feature = "office")]
 mod store;
@@ -34,9 +36,11 @@ pub use crm::{Clock, CrmApp, SharedCrm};
 #[cfg(feature = "office")]
 pub use player::{PlayerApp, SharedPlayer};
 #[cfg(feature = "office")]
+pub use project::{ProjectApp, SharedProject};
+#[cfg(feature = "office")]
 pub use sheet::{range_text, SharedBook, SheetApp};
 #[cfg(feature = "office")]
-pub use store::{parse_workbook, workbook_text};
+pub use store::{parse_project, parse_workbook, project_text, workbook_text};
 #[cfg(feature = "office")]
 pub use studio::{doc_text, new_doc, SharedDoc, StudioApp};
 
@@ -48,6 +52,8 @@ pub struct Apps {
     pub book: SharedBook,
     /// The document the Studio application edits.
     pub doc: SharedDoc,
+    /// The projects the Project application edits.
+    pub project: SharedProject,
 }
 
 /// Creates the applications and registers them with `ws`.
@@ -59,9 +65,11 @@ pub fn register(ws: &mut Workspace) -> Result<Apps> {
     let apps = Apps {
         book: Rc::new(RefCell::new(crate::book::new_book())),
         doc: Rc::new(RefCell::new(crate::studio::new_doc())),
+        project: ProjectApp::new_store(),
     };
     ws.register_app(Box::new(SheetApp::new(apps.book.clone())))?;
     ws.register_app(Box::new(StudioApp::new(apps.doc.clone())))?;
+    ws.register_app(Box::new(ProjectApp::new(apps.project.clone())))?;
     Ok(apps)
 }
 
