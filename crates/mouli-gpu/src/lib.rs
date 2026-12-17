@@ -468,6 +468,88 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Measures how fast the device reads its own memory, in GB/s: a kernel adds up a 128 MB
+    /// buffer (the best of several runs). Token generation reads every weight once, so this is
+    /// what bounds its speed. `None` if the device refuses the buffer.
+    pub fn bandwidth_gbps(&self) -> Option<f64> {
+        let core = &self.core;
+        let bytes: u64 = (128u64 << 20).min(core.max_binding & !15);
+        if bytes < 1 << 20 {
+            return None;
+        }
+        let device = &core.device;
+        let buf = |size: u64, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let data = buf(
+            bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        core.queue
+            .write_buffer(&data, 0, &vec![1u8; bytes as usize]);
+        let groups = 1024u32;
+        let sums = buf(u64::from(groups) * 64 * 4, wgpu::BufferUsages::STORAGE);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mouli-bandwidth"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("bandwidth.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("read_all"),
+            layout: None,
+            module: &module,
+            entry_point: Some("read_all"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: sums.as_entire_binding(),
+                },
+            ],
+        });
+        if block_on(device.pop_error_scope()).is_some() {
+            return None;
+        }
+        let mut best = 0.0f64;
+        for round in 0..6 {
+            let mut enc =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            let t = std::time::Instant::now();
+            core.queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::Wait);
+            // The first run warms the device up.
+            if round > 0 {
+                best = best.max(bytes as f64 / t.elapsed().as_secs_f64().max(1e-9) / 1e9);
+            }
+        }
+        Some(best)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &str {
         &self.core.info.name

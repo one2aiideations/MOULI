@@ -12,6 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 mouli-crypto = { path = "../mouli-crypto" }
+mouli-gpu = { path = "../mouli-gpu", optional = true }
+
+[features]
+# `profile --bench` also measures the GPU's memory speed (needs a Vulkan device).
+gpu = ["dep:mouli-gpu"]
 
 [lints]
 workspace = true

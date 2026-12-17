@@ -12,7 +12,7 @@ const MAGIC: &[u8] = b"MOULIMESH1";
 pub const MAX_PACKET: usize = 1200;
 
 /// Compares two tags without stopping at the first difference.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -44,6 +44,32 @@ pub fn seal_at(secret: &[u8], profile: &Profile, ts: u64) -> Vec<u8> {
     let mac = hmac_sha256(secret, &out);
     out.extend_from_slice(&mac);
     out
+}
+
+const WHO: &[u8] = b"MOULIWHO1";
+
+/// A signed question "who is there?": every machine running `mouli-meshd run` answers it with its
+/// announcement, straight back to where it came from. The asker is not itself a machine.
+#[must_use]
+pub fn seal_who(secret: &[u8], ts: u64) -> Vec<u8> {
+    let mut out = WHO.to_vec();
+    out.extend_from_slice(&ts.to_le_bytes());
+    let mac = hmac_sha256(secret, &out);
+    out.extend_from_slice(&mac);
+    out
+}
+
+/// Whether `packet` is a question signed with `secret` within [`MAX_SKEW`] of `now`.
+#[must_use]
+pub fn is_who(secret: &[u8], packet: &[u8], now: u64) -> bool {
+    if packet.len() != WHO.len() + 8 + 32 || !packet.starts_with(WHO) {
+        return false;
+    }
+    let (body, mac) = packet.split_at(packet.len() - 32);
+    let Ok(ts) = <[u8; 8]>::try_from(&body[WHO.len()..]) else {
+        return false;
+    };
+    same(&hmac_sha256(secret, body), mac) && u64::from_le_bytes(ts).abs_diff(now) <= MAX_SKEW
 }
 
 /// The profile and time in a datagram, if it is well formed, signed with `secret` and within
@@ -127,6 +153,7 @@ mod tests {
             ram_free_mb: 5000,
             gpus: Vec::new(),
             mem_gbps: 20.0,
+            gpu_gbps: 0.0,
             gflops: 100.0,
             stage_port: 8090,
         }
@@ -165,6 +192,16 @@ mod tests {
         stale.ram_mb = 99999;
         assert!(!r.update_at(stale, 1000, ip, now));
         assert_eq!(r.live(now, Duration::from_secs(1))[0].0.ram_free_mb, 100);
+    }
+
+    #[test]
+    fn a_question_is_signed_and_fresh() {
+        let k = b"shared secret 123456";
+        let q = seal_who(k, 500);
+        assert!(is_who(k, &q, 500));
+        assert!(!is_who(b"another secret 12345", &q, 500));
+        assert!(!is_who(k, &q, 500 + MAX_SKEW + 1));
+        assert!(!is_who(k, &seal(k, &profile("aa")), 500));
     }
 
     #[test]

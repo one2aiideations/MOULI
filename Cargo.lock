@@ -2826,6 +2826,7 @@ name = "mouli-mesh"
 version = "0.1.0"
 dependencies = [
  "mouli-crypto",
+ "mouli-gpu",
 ]
 
 [[package]]

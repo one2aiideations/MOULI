@@ -18,10 +18,7 @@ mouli-meshd run  --secret-file F [--port 8092] [--interval 5] [--stage-port 8090
 mouli-meshd plan --secret-file F --layers N --layer-mb MB [--head-mb MB] [--listen 6]
 ```
 
-`plan` prints the `mouli-serve stage` command for each machine and the `serve --pipeline` line.
+`plan` prints the `mouli-serve stage` command for each machine and the `serve --pipeline` line. `up` does it: it sends each machine a signed assignment, and a machine running `run --stage-program mouli-serve --stage-cache DIR` starts that stage (fetching its weights from `--seeds`; see `mouli-serve seed`). `up --watch` plans again as machines come and go. `--peers HOST,...` reaches machines on other networks. Announcements carry a time; ones more than 30 s off are refused (keep clocks in sync), and an older one than already seen is ignored. A stage started by the agent stops when the agent does only if the service manager stops the whole group (`KillMode=control-group`, systemd's default).
 
-What it does not do yet: measure a GPU's own memory bandwidth (the planner weighs a GPU machine by
-its RAM bandwidth, which understates it), read layer sizes from a model file (give `--layer-mb`;
-`mouli-serve fit MODEL` shows sizes), cross routers (UDP broadcast stays on the local network), or
-start the stages itself. The announcements are signed but not encrypted, and a captured one can be
-replayed to keep a machine looking present for a while.
+What it does not do yet: read layer sizes from a model file (give `--layer-mb`;
+`mouli-serve fit MODEL` shows sizes), cross routers on its own (broadcast stays on the local network; use `--peers`), set up a tunnel between sites, or encrypt the announcements (they are signed, and carry a machine's memory and GPU names). Build with `--features gpu` for `profile --bench` to measure the GPU's memory speed.
