@@ -11,18 +11,33 @@ version or commit. We aim to answer within a week.
 
 ## What the server does today
 
-- API keys are kept only as SHA-256 hashes; a key is shown once when it is made.
+- API keys are kept only as SHA-256 hashes; a key is shown once when it is made. Keys can expire (`--days`), be
+  revoked while the server runs (`revoke`), and be limited to some models (`--models`). `list` shows who has a key
+  and never a key or hash.
 - Every request is checked for a key, rate-limited per key, and bounded in size and time. Requests that wait for
-  the model are queued fairly per key and refused with 503 when the queue is full.
+  the model are queued fairly per key and refused with 503 when the queue is full. Every answer carries an
+  `X-Request-Id`, and the optional request log (never message text) has the same id.
 - Agent actions run as the person the key stands for. Consequential actions need approval from a different person.
   Every action is written to a hash-chained audit log that can be signed and checked.
-- Tenants cannot see each other's sessions, files or approvals.
-- `web.fetch` is off until an operator lists the hosts a tenant may read; it refuses private, loopback,
-  link-local and cloud-metadata addresses and connects only to addresses it has checked.
+- Tenants cannot see each other's sessions, files or approvals. A person may have 32 open agent sessions.
+- `web.fetch` and the `browser.*` tools are off until an operator lists the hosts a tenant may read; they refuse
+  private, loopback, link-local and cloud-metadata addresses and connect only to addresses they have checked. The
+  agent sees a page as numbered data, never a real browser. Passwords and file fields are never filled by the
+  agent. `--egress-log` records every outbound request (host and result, never the path or body).
+- Secrets the agent uses (`--secrets`) are used by name; the agent never sees the value, it is removed from page
+  text, and it can only be sent in a second-person-approved POST to a host the secret is tied to.
+- `--sandbox` (Linux, Landlock): after start the server can write only in the folders it was given.
 - The server speaks plain HTTP. For the internet, put it behind a TLS proxy (see `crates/mouli-serve/deploy/`).
 - The server crate forbids `unsafe` Rust. The only `unsafe` in the model engine is the AVX2 kernel module.
 
 ## Not yet done
 
-- No TLS server side; no key revocation or expiry yet; no tool sandbox beyond the file store's own checks.
-- The engine has not been fuzzed against hostile model files.
+- No TLS in the server itself (use a proxy); the key file and secrets file are protected only by file permissions.
+- `--sandbox` limits where the server can write; it does not limit what it can read or which network addresses it
+  can reach.
+- The model-file reader and the HTTP and JSON parsers have unit tests but have not been fuzzed or put through a long
+  soak or load test.
+- The server has been run on a development laptop and in a container, not yet in production. There is no GPU path.
+
+Treat the first releases as a preview: run them behind a proxy, on a machine you can afford to rebuild, and tell us
+what you find.
