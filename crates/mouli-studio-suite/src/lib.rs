@@ -4657,6 +4657,8 @@ pub mod spreadsheet {
             Call(String, Vec<Expr>),
             /// A cell or range on another sheet: `Budget!A1`, `'My Sheet'!A1:B2`.
             Sheeted(String, Box<Expr>),
+            /// A named range (`rates`), looked up in the workbook.
+            Name(String),
         }
 
         #[derive(Clone, Debug, PartialEq)]
@@ -4979,7 +4981,7 @@ pub mod spreadsheet {
                         match name.as_str() {
                             "TRUE" => Ok(Expr::Bool(true)),
                             "FALSE" => Ok(Expr::Bool(false)),
-                            _ => Err(format!("unknown name {name}")),
+                            _ => Ok(Expr::Name(name)),
                         }
                     }
                     other => Err(format!("unexpected {other:?}")),
@@ -5008,6 +5010,18 @@ pub mod spreadsheet {
             fn value_in(&self, _sheet: &str, _row: u32, _col: u32) -> CellValue {
                 CellValue::error(err::REF)
             }
+            /// Where the named range `name` (upper case) is, if there is one.
+            fn name(&self, _name: &str) -> Option<NamedArea> {
+                None
+            }
+        }
+
+        /// A named range as the engine sees it: a sheet and 0-based corners.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct NamedArea {
+            pub sheet: String,
+            pub from: (u32, u32),
+            pub to: (u32, u32),
         }
 
         /// The same grid, read through another sheet's name.
@@ -5022,6 +5036,9 @@ pub mod spreadsheet {
             }
             fn value_in(&self, sheet: &str, row: u32, col: u32) -> CellValue {
                 self.g.value_in(sheet, row, col)
+            }
+            fn name(&self, name: &str) -> Option<NamedArea> {
+                self.g.name(name)
             }
         }
 
@@ -5041,6 +5058,19 @@ pub mod spreadsheet {
                         for c in x.col.min(y.col)..=x.col.max(y.col) {
                             match g.value(r, c) {
                                 CellValue::Number(n) => out.push(n),
+                                e @ CellValue::Error(_) => return Err(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Expr::Name(n) = a {
+                    let area = g
+                        .name(&n.to_uppercase())
+                        .ok_or_else(|| CellValue::error(err::NAME))?;
+                    for r in area.from.0..=area.to.0 {
+                        for c in area.from.1..=area.to.1 {
+                            match g.value_in(&area.sheet, r, c) {
+                                CellValue::Number(x) => out.push(x),
                                 e @ CellValue::Error(_) => return Err(e),
                                 _ => {}
                             }
@@ -5071,6 +5101,19 @@ pub mod spreadsheet {
                         for r in x.row.min(y.row)..=x.row.max(y.row) {
                             for c in x.col.min(y.col)..=x.col.max(y.col) {
                                 match g.value(r, c) {
+                                    e @ CellValue::Error(_) => return Err(e),
+                                    v => out.push(v),
+                                }
+                            }
+                        }
+                    }
+                    Expr::Name(n) => {
+                        let area = g
+                            .name(&n.to_uppercase())
+                            .ok_or_else(|| CellValue::error(err::NAME))?;
+                        for r in area.from.0..=area.to.0 {
+                            for c in area.from.1..=area.to.1 {
+                                match g.value_in(&area.sheet, r, c) {
                                     e @ CellValue::Error(_) => return Err(e),
                                     v => out.push(v),
                                 }
@@ -5249,6 +5292,18 @@ pub mod spreadsheet {
                     v => Ok(v),
                 },
                 Expr::Range(..) => Err(CellValue::error(err::VALUE)),
+                Expr::Name(n) => {
+                    let area = g
+                        .name(&n.to_uppercase())
+                        .ok_or_else(|| CellValue::error(err::NAME))?;
+                    if area.from != area.to {
+                        return Err(CellValue::error(err::VALUE));
+                    }
+                    match g.value_in(&area.sheet, area.from.0, area.from.1) {
+                        e @ CellValue::Error(_) => Err(e),
+                        v => Ok(v),
+                    }
+                }
                 Expr::Sheeted(s, inner) => match &**inner {
                     Expr::Ref(r) => match g.value_in(s, r.row, r.col) {
                         e @ CellValue::Error(_) => Err(e),
@@ -5362,6 +5417,26 @@ pub mod spreadsheet {
                 Self::Text(s) if s.eq_ignore_ascii_case("true") => Ok(true),
                 Self::Text(s) if s.eq_ignore_ascii_case("false") => Ok(false),
                 other => other.as_number().map(|n| n != 0.0),
+            }
+        }
+
+        /// Reads what a person typed as a literal: a number, TRUE/FALSE, or text.
+        pub fn from_input(raw: &str) -> Self {
+            let t = raw.trim();
+            if t.is_empty() {
+                Self::Empty
+            } else if let Ok(n) = t.parse::<f64>() {
+                if n.is_finite() {
+                    Self::Number(n)
+                } else {
+                    Self::Text(raw.to_owned())
+                }
+            } else if t.eq_ignore_ascii_case("true") {
+                Self::Bool(true)
+            } else if t.eq_ignore_ascii_case("false") {
+                Self::Bool(false)
+            } else {
+                Self::Text(raw.to_owned())
             }
         }
 
@@ -5519,11 +5594,105 @@ pub mod spreadsheet {
     #[derive(Debug, Clone, PartialEq)]
     pub struct Workbook {
         pub sheets: Vec<Sheet>,
+        /// The sheet the person is looking at.
+        pub active: usize,
+        /// Named ranges: upper-case name to (sheet index, 1-based top-left, 1-based bottom-right).
+        pub names: BTreeMap<String, NamedRange>,
     }
+
+    /// A named range: sheet index and the 1-based corners.
+    pub type NamedRange = (usize, (u32, u32), (u32, u32));
+
+    /// Most named ranges in a workbook.
+    const MAX_NAMES: usize = 1000;
 
     impl Workbook {
         pub fn new() -> Self {
-            Self { sheets: Vec::new() }
+            Self {
+                sheets: Vec::new(),
+                active: 0,
+                names: BTreeMap::new(),
+            }
+        }
+
+        /// The value of a cell (empty when there is none).
+        pub fn value(&self, sheet: usize, row: u32, col: u32) -> Value {
+            self.sheets
+                .get(sheet)
+                .map_or(Value::Empty, |s| s.get(row, col))
+        }
+
+        /// What was typed into a cell: its formula, or its value as text; `None` when empty.
+        pub fn raw(&self, sheet: usize, row: u32, col: u32) -> Option<String> {
+            let cell = self.sheets.get(sheet)?.cell(row, col)?;
+            if let Some(f) = &cell.formula {
+                return Some(f.clone());
+            }
+            match &cell.value {
+                Value::Empty => None,
+                Value::Number(_) | Value::Bool(_) | Value::Error(_) => Some(cell.value.display()),
+                Value::Text(s) => Some(s.clone()),
+            }
+        }
+
+        /// Sets a cell from what a person typed and recalculates: empty clears it, `=...` is a
+        /// formula, anything else is a number, TRUE/FALSE or text.
+        pub fn set_input(
+            &mut self,
+            sheet: usize,
+            row: u32,
+            col: u32,
+            raw: &str,
+        ) -> Result<(), StudioError> {
+            validate_coord(row, col)?;
+            let s = self
+                .sheets
+                .get_mut(sheet)
+                .ok_or_else(|| StudioError::InvalidInput("No such worksheet".into()))?;
+            if raw.trim().is_empty() {
+                s.cells.remove(&(row, col));
+            } else if raw.starts_with('=') {
+                s.set_formula(row, col, raw)?;
+            } else {
+                s.set(row, col, Value::from_input(raw))?;
+            }
+            self.recalculate()
+        }
+
+        /// Names a rectangle of cells (1-based corners) so formulas can say `SUM(rates)`.
+        pub fn define_name(
+            &mut self,
+            name: &str,
+            sheet: usize,
+            from: (u32, u32),
+            to: (u32, u32),
+        ) -> Result<(), StudioError> {
+            let plain = !name.is_empty()
+                && name.len() <= 64
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+            if !plain
+                || formula::parse_cellref(name).is_some()
+                || matches!(name.to_ascii_uppercase().as_str(), "TRUE" | "FALSE")
+            {
+                return Err(StudioError::InvalidInput("Invalid range name".into()));
+            }
+            if sheet >= self.sheets.len() {
+                return Err(StudioError::InvalidInput("No such worksheet".into()));
+            }
+            validate_coord(from.0, from.1)?;
+            validate_coord(to.0, to.1)?;
+            let key = name.to_ascii_uppercase();
+            if !self.names.contains_key(&key) && self.names.len() >= MAX_NAMES {
+                return Err(StudioError::LimitExceeded("Too many named ranges".into()));
+            }
+            let (top, bottom) = (from.0.min(to.0), from.0.max(to.0));
+            let (left, right) = (from.1.min(to.1), from.1.max(to.1));
+            self.names
+                .insert(key, (sheet, (top, left), (bottom, right)));
+            Ok(())
         }
         pub fn add_sheet(&mut self, name: &str) -> Result<usize, StudioError> {
             if self.sheets.len() >= 256 {
@@ -5649,6 +5818,15 @@ pub mod spreadsheet {
         fn value(&self, row: u32, col: u32) -> Value {
             self.calc
                 .cell(self.sheet, row.saturating_add(1), col.saturating_add(1))
+        }
+
+        fn name(&self, name: &str) -> Option<formula::NamedArea> {
+            let (si, from, to) = self.calc.book.names.get(name)?;
+            Some(formula::NamedArea {
+                sheet: self.calc.book.sheets.get(*si)?.name.clone(),
+                from: (from.0 - 1, from.1 - 1),
+                to: (to.0 - 1, to.1 - 1),
+            })
         }
 
         fn value_in(&self, sheet: &str, row: u32, col: u32) -> Value {
@@ -6108,6 +6286,68 @@ pub mod spreadsheet {
             ] {
                 assert!(matches!(calc(f), Value::Error(_)), "{f}");
             }
+        }
+
+        #[test]
+        fn typed_input_is_read_kept_and_recalculated() {
+            let mut wb = Workbook::new();
+            wb.add_sheet("Sheet1").unwrap();
+            wb.set_input(0, 1, 1, "1").unwrap();
+            wb.set_input(0, 2, 1, "2").unwrap();
+            wb.set_input(0, 3, 1, "=SUM(A1:A2)").unwrap();
+            wb.set_input(0, 4, 1, "=A3*10").unwrap();
+            assert_eq!(wb.value(0, 3, 1), Value::Number(3.0));
+            assert_eq!(wb.value(0, 4, 1), Value::Number(30.0));
+            wb.set_input(0, 1, 1, "5").unwrap();
+            assert_eq!(
+                wb.value(0, 4, 1),
+                Value::Number(70.0),
+                "the chain follows an edit"
+            );
+            assert_eq!(wb.raw(0, 3, 1).as_deref(), Some("=SUM(A1:A2)"));
+            assert_eq!(wb.raw(0, 1, 1).as_deref(), Some("5"));
+            wb.set_input(0, 1, 2, "TRUE").unwrap();
+            wb.set_input(0, 2, 2, "hello world").unwrap();
+            wb.set_input(0, 3, 2, "  ").unwrap();
+            assert_eq!(wb.value(0, 1, 2), Value::Bool(true));
+            assert_eq!(wb.raw(0, 2, 2).as_deref(), Some("hello world"));
+            assert_eq!(wb.raw(0, 3, 2), None);
+            wb.set_input(0, 1, 6, "=G1+1").unwrap();
+            wb.set_input(0, 1, 7, "41").unwrap();
+            assert_eq!(wb.value(0, 1, 6), Value::Number(42.0));
+            wb.set_input(0, 1, 7, "").unwrap();
+            assert_eq!(wb.raw(0, 1, 7), None);
+            assert!(wb.set_input(9, 1, 1, "1").is_err());
+            assert!(wb.set_input(0, 0, 1, "1").is_err());
+        }
+
+        #[test]
+        fn named_ranges_are_used_in_formulas() {
+            let mut wb = Workbook::new();
+            wb.add_sheet("Sheet1").unwrap();
+            wb.add_sheet("Other").unwrap();
+            for (i, n) in ["10", "20", "30"].into_iter().enumerate() {
+                wb.set_input(0, i as u32 + 1, 1, n).unwrap();
+            }
+            wb.set_input(1, 1, 1, "7").unwrap();
+            wb.define_name("rates", 0, (3, 1), (1, 1)).unwrap();
+            wb.define_name("seven", 1, (1, 1), (1, 1)).unwrap();
+            wb.set_input(0, 1, 3, "=SUM(rates)").unwrap();
+            wb.set_input(0, 2, 3, "=MAX(Rates)+seven").unwrap();
+            wb.set_input(0, 3, 3, "=rates").unwrap();
+            wb.set_input(0, 4, 3, "=nothing").unwrap();
+            wb.set_input(0, 5, 3, "=COUNT(rates)").unwrap();
+            assert_eq!(wb.value(0, 1, 3), Value::Number(60.0));
+            assert_eq!(wb.value(0, 2, 3), Value::Number(37.0));
+            assert_eq!(wb.value(0, 3, 3), Value::Error("#VALUE!".into()));
+            assert_eq!(wb.value(0, 4, 3), Value::Error("#NAME?".into()));
+            assert_eq!(wb.value(0, 5, 3), Value::Number(3.0));
+            let long = "x".repeat(65);
+            for bad in ["", "A1", "1abc", "TRUE", "has space", long.as_str()] {
+                assert!(wb.define_name(bad, 0, (1, 1), (2, 2)).is_err(), "{bad}");
+            }
+            assert!(wb.define_name("ok", 5, (1, 1), (2, 2)).is_err());
+            assert!(wb.define_name("ok", 0, (0, 1), (2, 2)).is_err());
         }
 
         #[test]
