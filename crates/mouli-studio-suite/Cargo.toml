@@ -15,6 +15,7 @@ name = "mouli-studio"
 path = "src/main.rs"
 
 [dependencies]
+mouli-interface = { path = "../mouli-interface" }
 miniz_oxide = { version = "0.8", default-features = false }
 png = { version = "0.17", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
