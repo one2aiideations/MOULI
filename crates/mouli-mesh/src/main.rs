@@ -112,23 +112,30 @@ fn listen(
 /// Where announcements go besides the local broadcast: `--peers HOST[:PORT],...` (machines on
 /// other networks, which broadcasts do not reach).
 fn peers(args: &[String], port: u16) -> Vec<String> {
-    flag(args, "--peers")
-        .map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(|p| {
-                    if p.rsplit_once(':')
-                        .is_some_and(|(_, n)| n.parse::<u16>().is_ok())
-                    {
-                        p.to_string()
-                    } else {
-                        format!("{p}:{port}")
-                    }
-                })
-                .collect()
+    // `--peers A,B` on the command line, and `--peers-file F` (one HOST[:PORT] per line, `#`
+    // comments), read again each time so a machine can be joined by adding a line.
+    let mut raw: Vec<String> = flag(args, "--peers")
+        .map(|v| v.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Some(text) = flag(args, "--peers-file").and_then(|f| std::fs::read_to_string(f).ok()) {
+        raw.extend(
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or("").to_string()),
+        );
+    }
+    raw.iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && p.len() <= 200 && !p.contains(char::is_whitespace))
+        .map(|p| {
+            if p.rsplit_once(':')
+                .is_some_and(|(_, n)| n.parse::<u16>().is_ok())
+            {
+                p.to_string()
+            } else {
+                format!("{p}:{port}")
+            }
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 fn send_all(sock: &UdpSocket, packet: &[u8], port: u16, extra: &[String]) {
