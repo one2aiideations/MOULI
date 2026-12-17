@@ -598,7 +598,11 @@ fn projects_and_tasks_are_added_and_moved_from_the_screen_through_the_gate() {
         .iter()
         .map(|t| t.status.clone())
         .collect();
-    assert_eq!(moved.iter().filter(|s| *s == "Todo").count(), 1, "{moved:?}");
+    assert_eq!(
+        moved.iter().filter(|s| *s == "Todo").count(),
+        1,
+        "{moved:?}"
+    );
     assert!(d
         .shell
         .audit
