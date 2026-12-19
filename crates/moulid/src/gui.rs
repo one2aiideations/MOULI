@@ -1996,6 +1996,36 @@ where
                         let _ = tx.send(Ev::NewInput(note));
                     });
                 }
+                Action::Send(text)
+                    if text.trim_start() == "/apps" || text.trim_start().starts_with("/apps ") =>
+                {
+                    // The app store (set up in apps/store.conf and apps/trust.keys on the data
+                    // disk): list, install, update, run in a sandbox, roll back, remove.
+                    device.shell.chat.push(Role::User, &text);
+                    let args = text.trim_start()["/apps".len()..].trim().to_string();
+                    device.record_event(
+                        "apps",
+                        if args.is_empty() { "-" } else { &args },
+                        "started",
+                    );
+                    device
+                        .shell
+                        .chat
+                        .push(Role::Notice, "Asking the app store...");
+                    let (tx, root) = (tx.clone(), data_root.clone());
+                    std::thread::spawn(move || {
+                        let note = match crate::fetch::HttpFetcher::system() {
+                            Ok(f) => crate::store::command(
+                                &f,
+                                root.as_deref(),
+                                i64::try_from(unix_now()).unwrap_or(0),
+                                &args,
+                            ),
+                            Err(e) => format!("The app store could not be reached: {e}."),
+                        };
+                        let _ = tx.send(Ev::NewInput(note));
+                    });
+                }
                 Action::Send(text) if text.trim_start().starts_with("/time.zone") => {
                     device.shell.chat.push(Role::User, &text);
                     let arg = text.trim_start()["/time.zone".len()..].to_string();

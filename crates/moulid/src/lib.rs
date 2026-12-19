@@ -50,6 +50,7 @@ pub mod reply;
 #[cfg(target_os = "linux")]
 pub mod shutdown;
 pub mod storage;
+pub mod store;
 pub mod sysinfo;
 pub mod textwrap;
 pub mod toolloop;
