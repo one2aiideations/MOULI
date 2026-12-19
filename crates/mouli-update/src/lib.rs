@@ -2060,6 +2060,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+fn app_failed(e: &apps::AppError) -> Result<i32, UpdateError> {
+    eprintln!("mouli-update: {e}");
+    Ok(1)
+}
+
 fn run_cli_inner(args: &[String]) -> Result<i32, UpdateError> {
     let arg = |i: usize| {
         args.get(i)
@@ -2133,6 +2138,77 @@ fn run_cli_inner(args: &[String]) -> Result<i32, UpdateError> {
             println!("key {} {}", key_id(&vk), hex_encode(&vk.to_bytes()));
             Ok(0)
         }
+        "app-entry" => {
+            // app-entry <program> <id> <version> <url> <name> <summary> [net hosts,] [caps,]
+            // Prints the program's list entry (size and SHA-256 measured).
+            let list_with = |app: apps::App| apps::List {
+                expires_at: 0,
+                apps: vec![app],
+                signed_by: String::new(),
+            };
+            let split = |i: usize| -> Vec<String> {
+                args.get(i)
+                    .map(|v| {
+                        v.split(',')
+                            .filter(|x| !x.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (sha256, size) = match apps::sha_of(std::path::Path::new(arg(1)?)) {
+                Ok(v) => v,
+                Err(e) => return app_failed(&e),
+            };
+            let app = apps::App {
+                id: arg(2)?.to_string(),
+                version: SemVer::parse(arg(3)?)?,
+                url: arg(4)?.to_string(),
+                name: arg(5)?.to_string(),
+                summary: arg(6)?.to_string(),
+                size,
+                sha256,
+                net: split(7),
+                caps: split(8),
+            };
+            // The same checks a device makes when it reads the list.
+            if let Err(e) = apps::List::parse_unsigned(&list_with(app.clone()).render()) {
+                return app_failed(&e);
+            }
+            print!("{}", app.render());
+            Ok(0)
+        }
+        "sign-apps" => {
+            // sign-apps <list-file> <seed-file (64 hex chars)>: sets signed_by, writes
+            // <list-file> and <list-file>.sig. The seed is never printed.
+            let text =
+                String::from_utf8(read_file(arg(1)?)?).map_err(|_| UpdateError::InvalidUtf8)?;
+            let seed_text =
+                String::from_utf8(read_file(arg(2)?)?).map_err(|_| UpdateError::InvalidUtf8)?;
+            let seed =
+                parse_hex_array::<32>(seed_text.trim()).ok_or(UpdateError::MalformedSignature)?;
+            let key = SigningKey::from_bytes(&seed);
+            let id = key_id(&key.verifying_key());
+            let body = text
+                .trim_end_matches('\n')
+                .rsplit_once('\n')
+                .filter(|(_, last)| last.starts_with("signed_by="))
+                .map(|(head, _)| head)
+                .ok_or(UpdateError::MalformedManifest)?;
+            let bytes = format!("{body}\nsigned_by={id}\n").into_bytes();
+            if let Err(e) = apps::List::parse_unsigned(&bytes) {
+                return app_failed(&e);
+            }
+            let sig = DetachedSig {
+                header: "MOULI-SIG-1".to_string(),
+                key_id: id.clone(),
+                sig_bytes: key.sign(&bytes).to_bytes(),
+            };
+            std::fs::write(arg(1)?, &bytes).map_err(io)?;
+            std::fs::write(format!("{}.sig", arg(1)?), sig.render()).map_err(io)?;
+            println!("signed by key {id}");
+            Ok(0)
+        }
         "status" | "confirm" | "rollback" | "verify-audit" => {
             let storage = StdStorage::new();
             let switcher = GrubEnvSwitcher::new(&storage, format!("{}/grubenv", UPDATE_DIR));
@@ -2153,7 +2229,7 @@ fn run_cli_inner(args: &[String]) -> Result<i32, UpdateError> {
             Ok(1)
         }
         _ => {
-            eprintln!("usage: mouli-update status|confirm|rollback|verify-audit|verify|make-manifest|sign|keyid");
+            eprintln!("usage: mouli-update status|confirm|rollback|verify-audit|verify|make-manifest|sign|keyid|app-entry|sign-apps");
             Ok(1)
         }
     }
@@ -2470,7 +2546,7 @@ pub mod apps {
         AppError(format!("{}: {e}", path.display()))
     }
 
-    fn sha_of(path: &Path) -> Result<([u8; 32], u64), AppError> {
+    pub(crate) fn sha_of(path: &Path) -> Result<([u8; 32], u64), AppError> {
         let mut f = std::fs::File::open(path).map_err(|e| io(path, e))?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
@@ -2743,6 +2819,46 @@ pub mod apps {
                 sig_bytes: key.sign(&bytes).to_bytes(),
             };
             (bytes, sig)
+        }
+
+        #[test]
+        fn sign_apps_signs_a_list_with_the_os_seed_file() {
+            let dir = tmp("signcli");
+            let seed = [5u8; 32];
+            let key = SigningKey::from_bytes(&seed);
+            let seed_path = dir.join("seed.hex");
+            std::fs::write(&seed_path, format!("{}\n", crate::hex_encode(&seed))).unwrap();
+            let unsigned = List {
+                expires_at: 2_000,
+                apps: vec![app("archive", "1.0.0", b"one")],
+                signed_by: String::new(),
+            };
+            let list_path = dir.join("apps");
+            std::fs::write(&list_path, unsigned.render()).unwrap();
+            let s = |p: &Path| p.to_string_lossy().into_owned();
+            assert_eq!(
+                crate::run_cli(&["sign-apps".into(), s(&list_path), s(&seed_path)]),
+                0
+            );
+            let bytes = std::fs::read(&list_path).unwrap();
+            let sig = DetachedSig::parse(&std::fs::read_to_string(dir.join("apps.sig")).unwrap())
+                .unwrap();
+            let mut trust = TrustStore::new(1);
+            trust.add_key("os", key.verifying_key());
+            let list = verify_list(&bytes, &[sig], &trust, 1_000).unwrap();
+            assert_eq!(list.signed_by, key_id(&key.verifying_key()));
+            assert!(!String::from_utf8(bytes)
+                .unwrap()
+                .contains(&crate::hex_encode(&seed)));
+            // A list that is not in canonical form is not signed.
+            std::fs::write(&list_path, "MOULI-APPS-1\nexpires_at=x\nsigned_by=\n").unwrap();
+            let _ = std::fs::remove_file(dir.join("apps.sig"));
+            assert_eq!(
+                crate::run_cli(&["sign-apps".into(), s(&list_path), s(&seed_path)]),
+                1
+            );
+            assert!(!dir.join("apps.sig").exists());
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]

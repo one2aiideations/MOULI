@@ -7,9 +7,11 @@
 //! (`mouli_update::apps::install`). A program may come from any HTTPS host, as the signed hash,
 //! not the host, is what is trusted. Apps then run in their own sandbox ([`crate::apprun`]).
 //!
-//! Nothing is built in: the owner puts two files on the data disk.
-//! - `apps/store.conf`: `url https://host/path` (the list is `<url>/apps`, its signature
-//!   `<url>/apps.sig`).
+//! The store lives on the `apps` release of the public release repository
+//! ([`DEFAULT_STORE_URL`]): the list is the asset `apps`, its signature `apps.sig`, and programs
+//! are further assets of that release. Two files on the data disk set it up:
+//! - `apps/store.conf` (optional): `url https://host/path` for another store (the list is then
+//!   `<url>/apps`, its signature `<url>/apps.sig`).
 //! - `updates/trust.keys`: the OS update trust file ([`crate::updatecheck`]), which also says
 //!   who may sign the app list.
 //!
@@ -23,6 +25,10 @@ use mouli_update::apps::{self, App, List, MAX_LIST_BYTES, MAX_PROGRAM_BYTES};
 use mouli_update::{DetachedSig, TrustStore};
 use std::io::{Read, Write};
 use std::path::Path;
+
+/// Where the store is when `apps/store.conf` names none: the `apps` release of the public
+/// release repository (`<url>/apps` and `<url>/apps.sig` are its assets).
+pub const DEFAULT_STORE_URL: &str = "https://github.com/yesmouli/MOULI/releases/download/apps";
 
 /// 2024-01-01: a clock before this has not been set, and an expired list would look fresh.
 const CLOCK_SET_AFTER: i64 = 1_704_067_200;
@@ -286,12 +292,10 @@ pub fn command<F: Fetcher>(f: &F, data: Option<&Path>, now: i64, args: &str) -> 
         if now < CLOCK_SET_AFTER {
             return Err("the clock is not set yet (connect to a network first)".to_string());
         }
-        let url = std::fs::read_to_string(root.join("store.conf"))
-            .map_err(|_| {
-                "put store.conf (a line \"url https://...\") in the apps folder of the data disk"
-                    .to_string()
-            })
-            .and_then(|t| parse_conf(&t))?;
+        let url = match std::fs::read_to_string(root.join("store.conf")) {
+            Ok(t) => parse_conf(&t)?,
+            Err(_) => DEFAULT_STORE_URL.to_string(),
+        };
         // The app list is signed with the OS update keys.
         let trust = std::fs::read_to_string(data.join("updates").join("trust.keys"))
             .map_err(|_| {
@@ -495,7 +499,7 @@ mod tests {
         let data = tmp("nosetup");
         let f = Fake(HashMap::new());
         let msg = command(&f, Some(&data), NOW, "");
-        assert!(msg.contains("store.conf"), "{msg}");
+        assert!(msg.contains("updates/trust.keys"), "{msg}");
         assert!(command(&f, Some(&data), 0, "").contains("clock is not set"));
         assert!(command(&f, None, NOW, "").contains("No data disk"));
         std::fs::create_dir_all(data.join("apps")).unwrap();
@@ -548,6 +552,14 @@ mod tests {
             "archive 1.0.0 installed."
         );
         assert!(data.join("apps/archive/1.0.0/archive").is_file());
+        // Without store.conf the public release store is asked.
+        std::fs::remove_file(data.join("apps/store.conf")).unwrap();
+        let mut g = HashMap::new();
+        for (k, v) in &f.0 {
+            g.insert(k.replace(URL, DEFAULT_STORE_URL), v.clone());
+        }
+        let g = Fake(g);
+        assert!(command(&g, Some(&data), NOW, "").contains("archive 1.0.0 - Model Archive"));
         let _ = std::fs::remove_dir_all(&data);
     }
 }
