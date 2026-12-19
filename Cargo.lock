@@ -2985,6 +2985,7 @@ dependencies = [
  "mouli-interface",
  "mouli-llm",
  "mouli-pki",
+ "mouli-sandbox",
  "mouli-screen",
  "mouli-systems",
  "mouli-update",

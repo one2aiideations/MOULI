@@ -25,7 +25,10 @@ const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: libc::c_int = 1;
 
 // Access rights, by the bit the kernel gives each.
+const EXECUTE: u64 = 1 << 0;
 const WRITE_FILE: u64 = 1 << 1;
+const READ_FILE: u64 = 1 << 2;
+const READ_DIR: u64 = 1 << 3;
 const REMOVE_DIR: u64 = 1 << 4;
 const REMOVE_FILE: u64 = 1 << 5;
 const MAKE_CHAR: u64 = 1 << 6;
@@ -39,16 +42,57 @@ const MAKE_SYM: u64 = 1 << 12;
 const REFER: u64 = 1 << 13;
 /// Cutting a file short (from ABI 3).
 const TRUNCATE: u64 = 1 << 14;
+/// The rights that make sense on a single file rather than a folder.
+const FILE_RIGHTS: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE;
+/// Network rights (from ABI 4): listening on and connecting to TCP ports.
+const NET_BIND_TCP: u64 = 1 << 0;
+const NET_CONNECT_TCP: u64 = 1 << 1;
+/// Scopes (from ABI 6): abstract Unix sockets and signals outside the sandbox.
+const SCOPE_ABSTRACT_UNIX: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
 
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
 struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: i32,
+}
+
+/// What a confined process may do. Built with [`Policy::writes_only`] or by hand.
+#[derive(Debug, Clone, Copy)]
+pub struct Policy<'a> {
+    /// Folders where files may be made, changed, renamed and removed (they must exist).
+    /// Writing them also allows reading them.
+    pub write: &'a [&'a Path],
+    /// When set, reading and running programs is limited to these folders and files plus
+    /// `write`; ones that do not exist are passed over. When `None`, reading is free.
+    pub read: Option<&'a [&'a Path]>,
+    /// May it connect to or listen on TCP ports? Refusing needs Landlock 4 (Linux 6.7); on an
+    /// older kernel [`confine`] fails rather than leave the door open. UDP is not covered.
+    pub tcp: bool,
+    /// Keep it from signalling processes outside the sandbox and from reaching abstract Unix
+    /// sockets made outside it. Applied where the kernel has Landlock 6 (Linux 6.12), passed
+    /// over on older ones.
+    pub scoped: bool,
+}
+
+impl<'a> Policy<'a> {
+    /// Writes limited to `write`; reading, network and signals left as they are.
+    #[must_use]
+    pub fn writes_only(write: &'a [&'a Path]) -> Self {
+        Self {
+            write,
+            read: None,
+            tcp: true,
+            scoped: false,
+        }
+    }
 }
 
 /// What the kernel gave us.
@@ -110,20 +154,52 @@ fn writes_for(abi: u32) -> u64 {
 /// A message when the kernel has no Landlock or a folder cannot be opened; then nothing has
 /// been restricted.
 pub fn restrict_writes(allowed: &[&Path]) -> Result<Applied, String> {
+    confine(&Policy::writes_only(allowed))
+}
+
+/// Applies `policy` to this process and everything it starts, for good. `/dev/null` may always
+/// be written. Only threads started after this call, and this one, are limited: call it before
+/// starting others (or in a fresh process just before it runs the confined program).
+///
+/// # Errors
+/// A message when the kernel has no Landlock, is too old to refuse TCP when `tcp` is false, or
+/// a writable folder cannot be opened; then nothing has been restricted.
+pub fn confine(policy: &Policy<'_>) -> Result<Applied, String> {
     let abi = abi()?;
-    let handled = writes_for(abi);
+    let writes = writes_for(abi);
+    let reads = if policy.read.is_some() {
+        EXECUTE | READ_FILE | READ_DIR
+    } else {
+        0
+    };
+    let handled = writes | reads;
+    let net = if policy.tcp {
+        0
+    } else if abi >= 4 {
+        NET_BIND_TCP | NET_CONNECT_TCP
+    } else {
+        return Err(format!(
+            "this kernel's Landlock ({abi}) cannot refuse network access (needs 4, Linux 6.7)"
+        ));
+    };
+    let scoped = if policy.scoped && abi >= 6 {
+        SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL
+    } else {
+        0
+    };
     let attr = RulesetAttr {
         handled_access_fs: handled,
+        handled_access_net: net,
+        scoped,
     };
-    // SAFETY: `attr` lives through the call and its size is passed.
-    let fd = unsafe {
-        libc::syscall(
-            SYS_CREATE_RULESET,
-            std::ptr::addr_of!(attr),
-            std::mem::size_of::<RulesetAttr>(),
-            0u32,
-        )
+    // An older kernel knows only the leading fields; pass just those it knows.
+    let size = match abi {
+        0..=3 => 8usize,
+        4 | 5 => 16,
+        _ => std::mem::size_of::<RulesetAttr>(),
     };
+    // SAFETY: `attr` lives through the call and `size` is at most its size.
+    let fd = unsafe { libc::syscall(SYS_CREATE_RULESET, std::ptr::addr_of!(attr), size, 0u32) };
     if fd < 0 {
         return Err(format!(
             "creating the Landlock ruleset: {}",
@@ -132,14 +208,19 @@ pub fn restrict_writes(allowed: &[&Path]) -> Result<Applied, String> {
     }
     let ruleset = i32::try_from(fd).map_err(|_| "odd ruleset descriptor".to_string())?;
     let result = (|| {
-        let null = Path::new("/dev/null");
-        for (path, rights) in allowed
-            .iter()
-            .map(|p| (*p, handled))
-            .chain(std::iter::once((null, WRITE_FILE | TRUNCATE & handled)))
-        {
-            add(ruleset, path, rights & handled)?;
+        for path in policy.write {
+            add(ruleset, path, handled)?;
         }
+        for path in policy.read.unwrap_or(&[]) {
+            if path.exists() {
+                add(ruleset, path, reads)?;
+            }
+        }
+        add(
+            ruleset,
+            Path::new("/dev/null"),
+            (WRITE_FILE | TRUNCATE | READ_FILE) & handled,
+        )?;
         // Without this the kernel refuses a restriction from a process that could gain rights.
         // SAFETY: plain flag-setting call with constant arguments.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -170,6 +251,17 @@ fn add(ruleset: i32, path: &Path, rights: u64) -> Result<(), String> {
             path.display(),
             std::io::Error::last_os_error()
         ));
+    }
+    // A single file takes only the rights that apply to files.
+    let rights = if path.is_dir() {
+        rights
+    } else {
+        rights & FILE_RIGHTS
+    };
+    if rights == 0 {
+        // SAFETY: closing the descriptor opened above, once.
+        unsafe { libc::close(fd) };
+        return Ok(());
     }
     let rule = PathBeneathAttr {
         allowed_access: rights,
@@ -248,6 +340,62 @@ mod tests {
         let st = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::child_helper", "--nocapture"])
             .env("MOULI_SANDBOX_CHILD", &dir)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(st.success());
+    }
+
+    /// The child half of the confinement test: reads limited, TCP refused, signals scoped.
+    #[test]
+    fn confine_child_helper() {
+        let Ok(dir) = std::env::var("MOULI_CONFINE_CHILD") else {
+            return;
+        };
+        let (inside, outside) = (Path::new(&dir).join("in"), Path::new(&dir).join("out"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        let shared = Path::new(&dir).join("shared");
+        std::fs::write(&shared, "r").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let abi = abi().unwrap();
+        confine(&Policy {
+            write: &[&inside],
+            read: Some(&[&shared, Path::new("/does/not/exist")]),
+            tcp: false,
+            scoped: true,
+        })
+        .unwrap();
+        std::fs::write(inside.join("a"), "1").unwrap();
+        assert_eq!(std::fs::read_to_string(inside.join("a")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "r");
+        assert!(std::fs::read_to_string(outside.join("secret")).is_err());
+        assert!(std::fs::read_dir(&outside).is_err());
+        assert!(std::fs::read_to_string("/etc/hostname").is_err());
+        std::fs::write("/dev/null", "gone").unwrap();
+        if abi >= 4 {
+            assert!(std::net::TcpStream::connect(addr).is_err());
+            assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+        }
+    }
+
+    #[test]
+    fn a_confined_process_reads_and_connects_only_where_allowed() {
+        match abi() {
+            Ok(v) if v >= 4 => {}
+            _ => {
+                eprintln!("skipped: needs Landlock 4");
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("mouli-confine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::confine_child_helper", "--nocapture"])
+            .env("MOULI_CONFINE_CHILD", &dir)
             .status()
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -21,9 +21,10 @@ mouli-desk = { path = "../mouli-desk" }
 mouli-device = { path = "../mouli-device" }
 mouli-apps = { path = "../mouli-apps", default-features = false }
 mouli-update = { path = "../mouli-update" }
+mouli-sandbox = { path = "../mouli-sandbox" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.29", features = ["mount", "reboot", "hostname", "fs", "term", "signal"] }
+nix = { version = "0.29", features = ["mount", "reboot", "hostname", "fs", "term", "signal", "user"] }
 
 [dev-dependencies]
 mouli-pki = { path = "../mouli-pki" }

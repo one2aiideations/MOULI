@@ -585,6 +585,17 @@ fn open_store(pid1: bool) -> Option<Store> {
 }
 
 fn main() -> ExitCode {
+    // `moulid app-run [--root DIR] ID ARGS...` becomes a store app in its sandbox; it must be
+    // the first thing done, while this process has one thread and no signals blocked.
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("app-run") {
+        let (root, rest) = match all.get(1).map(String::as_str) {
+            Some("--root") if all.len() > 2 => (PathBuf::from(&all[2]), &all[3..]),
+            _ => (PathBuf::from(mouli_update::apps::APPS_DIR), &all[1..]),
+        };
+        eprintln!("moulid app-run: {}", moulid::apprun::run(&root, rest));
+        return ExitCode::from(126);
+    }
     // Before any thread exists, so SIGTERM and SIGHUP can be handled instead of killing us.
     #[cfg(target_os = "linux")]
     let _ = moulid::shutdown::block_stop_signals();
