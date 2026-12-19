@@ -27,6 +27,7 @@ pub use mouli_utility::{
     bluetooth, civil_time, clocksync, fslabel, hwprobe, hwreport, known_networks, net,
     partition_table, procparse, sntp, system, wifi, wifi_saved,
 };
+pub mod apprun;
 pub mod args;
 pub mod backoff;
 pub mod banner;
