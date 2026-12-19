@@ -3,6 +3,10 @@
 // ones it does not need are bound to unused buffers); `p` says what to do and `ctl[0]` is the
 // position of the token being processed.
 //
+// The same steps also run on a batch of consecutive prompt tokens at once (see `advance_many`):
+// the second dispatch dimension is then the token's row in the batch, its position is
+// `ctl[0] + row`, and each buffer holds one row per token. With one row they are the plain steps.
+//
 // Keys and values are kept as pairs of binary16 in 32-bit words, laid out
 // [kv_head][position][head_dim / 2], one buffer per layer for keys and one for values.
 
@@ -55,17 +59,18 @@ fn reduce_max(lane: u32, v: f32) -> f32 {
     return r;
 }
 
-// o = i1 * inv_rms(i1) * i2 over p.n values; p.f0 is epsilon. One workgroup.
+// o = i1 * inv_rms(i1) * i2 over p.n values; p.f0 is epsilon. One workgroup per row.
 @compute @workgroup_size(256)
-fn rmsnorm(@builtin(local_invocation_index) lane: u32) {
+fn rmsnorm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let base = wid.y * p.n;
     var ss = 0.0;
     for (var i = lane; i < p.n; i = i + 256u) {
-        ss = ss + i1[i] * i1[i];
+        ss = ss + i1[base + i] * i1[base + i];
     }
     let total = reduce_sum(lane, ss);
     let inv = 1.0 / sqrt(total / f32(p.n) + p.f0);
     for (var i = lane; i < p.n; i = i + 256u) {
-        o[i] = i1[i] * inv * i2[i];
+        o[base + i] = i1[base + i] * inv * i2[i];
     }
 }
 
@@ -74,6 +79,14 @@ fn rmsnorm(@builtin(local_invocation_index) lane: u32) {
 fn add_vec(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x < p.n) {
         o[g.x] = o[g.x] + i1[g.x];
+    }
+}
+
+// o += i1 repeated every p.a values (a bias added to each row), over p.n values.
+@compute @workgroup_size(64)
+fn add_rows(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x < p.n) {
+        o[g.x] = o[g.x] + i1[g.x % p.a];
     }
 }
 
@@ -112,9 +125,9 @@ fn rope(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let h = g.x / half_rot;
     let i = g.x % half_rot;
-    let c = i1[2u * i];
-    let s = i1[2u * i + 1u];
-    let base = h * p.a;
+    let c = i1[g.y * p.b + 2u * i];
+    let s = i1[g.y * p.b + 2u * i + 1u];
+    let base = (g.y * p.n + h) * p.a;
     var ia = base + 2u * i;
     var ib = base + 2u * i + 1u;
     if (p.c == 1u) {
@@ -141,24 +154,30 @@ fn kv_store(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let h = g.x / half_hd;
     let j = g.x % half_hd;
-    let src = h * p.a + 2u * j;
-    let dst = (h * p.b + ctl[0]) * half_hd + j;
+    let src = (g.y * p.n + h) * p.a + 2u * j;
+    let dst = (h * p.b + ctl[0] + g.y) * half_hd + j;
     kc[dst] = pack2x16float(vec2<f32>(clamp_half(i1[src]), clamp_half(i1[src + 1u])));
     vc[dst] = pack2x16float(vec2<f32>(clamp_half(i2[src]), clamp_half(i2[src + 1u])));
 }
 
-// Attention for one query head per workgroup. Queries i1 (p.a per head); scores go to i2
-// (p.b per head, which is the context size); the answer goes to o. p.c query heads share a kv
+// Attention for one query head per workgroup (and one row per second dimension: a row sees the
+// positions up to its own). Queries i1 (p.a per head); scores go to i2 (p.b per head, which is the
+// context size); the answer goes to o. p.c query heads share a kv
 // head; p.f0 scales the scores.
 @compute @workgroup_size(256)
-fn attention(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+fn attention(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
     let h = wid.x;
     let hd = p.a;
     let half_hd = hd / 2u;
     let kvh = h / p.c;
-    let len = ctl[0] + 1u;
-    let qb = h * hd;
-    let sb = h * p.b;
+    let len = ctl[0] + wid.y + 1u;
+    let row_head = wid.y * nwg.x + h;
+    let qb = row_head * hd;
+    let sb = row_head * p.b;
     let cache = kvh * p.b * half_hd;
 
     var m = -3.0e38;

@@ -364,3 +364,63 @@ fn what_the_device_cannot_run_goes_to_the_cpu() {
     let mut s = Session::new(&m, 16).unwrap();
     assert_eq!(s.forward(5).unwrap(), &want[..]);
 }
+
+/// A long prompt runs in batches on the device (several whole batches and a remainder that goes
+/// one token at a time): the logits after it, and the next token after that, must match the CPU's.
+fn check_batched(spec: &Spec, seed: u64) {
+    let Some(gpu) = gpu() else { return };
+    let spec = Spec {
+        n_ctx: 128,
+        ..spec.clone()
+    };
+    let prompt: Vec<u32> = (0..100u32)
+        .map(|i| (i * 7 + 3) % spec.n_vocab as u32)
+        .collect();
+    let mut m = model(&spec, seed);
+    let mut cpu = Session::new(&m, 128).unwrap();
+    let want = cpu.prefill(&prompt).unwrap().to_vec();
+    let want_next = cpu.forward(5).unwrap().to_vec();
+    drop(cpu);
+    m.set_backend(Arc::new(gpu));
+    let mut dev = Session::new(&m, 128).unwrap();
+    let got = dev.prefill(&prompt).unwrap().to_vec();
+    let d = off_by(&want, &got);
+    assert!(
+        d < 0.05,
+        "{}: logits after a batched prompt differ by {d}",
+        spec.arch
+    );
+    let next = dev.forward(5).unwrap().to_vec();
+    let d = off_by(&want_next, &next);
+    assert!(
+        d < 0.05,
+        "{}: the token after a batched prompt differs by {d}",
+        spec.arch
+    );
+}
+
+#[test]
+fn a_long_prompt_in_batches_matches_the_cpu() {
+    check_batched(&Spec::llama(), 31);
+    check_batched(
+        &Spec {
+            arch: "qwen2",
+            ..Spec::llama()
+        },
+        32,
+    );
+    check_batched(
+        &Spec {
+            arch: "qwen3",
+            ..Spec::llama()
+        },
+        33,
+    );
+    check_batched(
+        &Spec {
+            rope_dim: Some(8),
+            ..Spec::llama()
+        },
+        34,
+    );
+}
