@@ -527,15 +527,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     res == 0
 }
 
-/// Verifies a manifest: signatures first, then expiry, then structure and the signer.
-pub fn verify_manifest(
+/// Checks that enough trusted, unrevoked keys signed `bytes`, including `signer`.
+fn verify_manifest_bytes(
     bytes: &[u8],
+    signer: &str,
     signatures: &[DetachedSig],
     trust: &TrustStore,
-    now: i64,
-) -> Result<Manifest, UpdateError> {
-    let manifest = Manifest::parse_raw(bytes)?;
-
+) -> Result<(), UpdateError> {
     let mut valid_keys: Vec<&str> = Vec::new();
     for sig in signatures {
         if trust.revoked_ids.contains(&sig.key_id) {
@@ -555,12 +553,21 @@ pub fn verify_manifest(
             valid_keys.push(sig.key_id.as_str());
         }
     }
-
-    if valid_keys.len() < trust.threshold.max(1)
-        || !valid_keys.contains(&manifest.signed_by.as_str())
-    {
+    if valid_keys.len() < trust.threshold.max(1) || !valid_keys.contains(&signer) {
         return Err(UpdateError::BadSignature);
     }
+    Ok(())
+}
+
+/// Verifies a manifest: signatures first, then expiry, then structure and the signer.
+pub fn verify_manifest(
+    bytes: &[u8],
+    signatures: &[DetachedSig],
+    trust: &TrustStore,
+    now: i64,
+) -> Result<Manifest, UpdateError> {
+    let manifest = Manifest::parse_raw(bytes)?;
+    verify_manifest_bytes(bytes, &manifest.signed_by, signatures, trust)?;
     if now >= manifest.expires_at {
         return Err(UpdateError::ManifestExpired);
     }
@@ -2148,6 +2155,728 @@ fn run_cli_inner(args: &[String]) -> Result<i32, UpdateError> {
         _ => {
             eprintln!("usage: mouli-update status|confirm|rollback|verify-audit|verify|make-manifest|sign|keyid");
             Ok(1)
+        }
+    }
+}
+
+// ==== MODULE: apps ====
+
+/// The app store: signed app lists, installing, switching and removing apps.
+///
+/// An app is one static program that runs as its own process, apart from the OS. The store list is
+/// a signed text file (the same `MOULI-SIG-1` signatures and trust file as OS updates) naming each
+/// app, its version, the SHA-256 and size of its program, where to fetch it, and what it asks for:
+/// network hosts and OS capabilities. Nothing in the list is trusted until its signature checks.
+///
+/// On the data disk an app lives in `ROOT/ID/`:
+///
+/// ```text
+/// ROOT/ID/VERSION/ID        the program (checked against the list before it is placed)
+/// ROOT/ID/VERSION/app.txt   its entry from the list, as installed
+/// ROOT/ID/current           a link to the version in use, switched in one rename
+/// ROOT/ID/data/             the only folder the app may write
+/// ```
+///
+/// Installing never touches the version in use until the new one is complete, and the previous
+/// version stays, so [`apps::rollback`] can go back. [`apps::launch_plan`] says how the OS starts an
+/// app: its own data folder as home and the only writable place (enforced by `mouli-sandbox`), a
+/// cleared environment, and the network hosts and capabilities its entry declares, which the OS's
+/// gate checks.
+pub mod apps {
+    use super::{
+        hex_encode, parse_hex_sha256, verify_manifest_bytes, DetachedSig, SemVer, TrustStore,
+    };
+    use sha2::{Digest, Sha256};
+    use std::fmt;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+
+    /// Where apps are kept on the data partition.
+    pub const APPS_DIR: &str = "/mouli/data/apps";
+    /// The largest list accepted.
+    pub const MAX_LIST_BYTES: usize = 256 * 1024;
+    /// The most apps a list may name.
+    pub const MAX_APPS: usize = 500;
+    /// The largest program accepted: 512 MiB.
+    pub const MAX_PROGRAM_BYTES: u64 = 512 << 20;
+
+    /// What went wrong.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AppError(pub String);
+
+    impl fmt::Display for AppError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for AppError {}
+
+    fn err<T>(msg: impl Into<String>) -> Result<T, AppError> {
+        Err(AppError(msg.into()))
+    }
+
+    /// One app of the store list.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct App {
+        /// Short id: lower-case letters, digits and `-`, the name of its folder and program.
+        pub id: String,
+        /// Its version.
+        pub version: SemVer,
+        /// What people call it.
+        pub name: String,
+        /// One line about what it does.
+        pub summary: String,
+        /// The program's size in bytes.
+        pub size: u64,
+        /// The program's SHA-256.
+        pub sha256: [u8; 32],
+        /// Where to fetch the program (`https://`).
+        pub url: String,
+        /// Network hosts it may reach (none: no network).
+        pub net: Vec<String>,
+        /// OS capabilities it asks for, such as `models.read`.
+        pub caps: Vec<String>,
+    }
+
+    /// A checked store list.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct List {
+        /// The list stops being accepted at this time (seconds since 1970).
+        pub expires_at: i64,
+        /// The apps, in the list's order.
+        pub apps: Vec<App>,
+        /// The id of the key that signed it.
+        pub signed_by: String,
+    }
+
+    /// Whether `id` is a usable app id.
+    #[must_use]
+    pub fn valid_id(id: &str) -> bool {
+        (2..=40).contains(&id.len())
+            && id.starts_with(|c: char| c.is_ascii_lowercase())
+            && !id.ends_with('-')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !matches!(id, "current" | "data")
+    }
+
+    fn valid_host(h: &str) -> bool {
+        !h.is_empty()
+            && h.len() <= 253
+            && h.split('.').count() >= 2
+            && h.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+    }
+
+    fn valid_cap(c: &str) -> bool {
+        (1..=64).contains(&c.len())
+            && c.split('.').all(|p| {
+                !p.is_empty()
+                    && p.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+    }
+
+    fn plain_text(s: &str, max: usize) -> bool {
+        !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+    }
+
+    fn list_of(v: &str, ok: fn(&str) -> bool) -> Result<Vec<String>, AppError> {
+        if v.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items: Vec<String> = v.split(',').map(str::to_string).collect();
+        if items.len() > 32 || !items.iter().all(|i| ok(i)) {
+            return err(format!("not a usable list: {v}"));
+        }
+        Ok(items)
+    }
+
+    const APP_KEYS: [&str; 8] = [
+        "version", "name", "summary", "size", "sha256", "url", "net", "caps",
+    ];
+
+    impl App {
+        /// The entry as list lines, from `app=` to `end`.
+        #[must_use]
+        pub fn render(&self) -> String {
+            format!(
+                "app={}\nversion={}\nname={}\nsummary={}\nsize={}\nsha256={}\nurl={}\nnet={}\ncaps={}\nend\n",
+                self.id,
+                self.version.render(),
+                self.name,
+                self.summary,
+                self.size,
+                hex_encode(&self.sha256),
+                self.url,
+                self.net.join(","),
+                self.caps.join(",")
+            )
+        }
+
+        /// Reads one entry from its lines after `app=ID` (strict order, as [`App::render`]
+        /// writes them).
+        fn parse(id: &str, lines: &mut std::str::Lines<'_>) -> Result<App, AppError> {
+            if !valid_id(id) {
+                return err(format!("not a usable app id: {id:?}"));
+            }
+            let mut v: Vec<&str> = Vec::with_capacity(APP_KEYS.len());
+            for want in APP_KEYS {
+                let line = lines.next().unwrap_or("");
+                match line.split_once('=') {
+                    Some((k, val)) if k == want => v.push(val),
+                    _ => return err(format!("{id}: expected {want}=")),
+                }
+            }
+            if lines.next() != Some("end") {
+                return err(format!("{id}: expected end"));
+            }
+            let [version, name, summary, size, sha, url, net, caps] = v.as_slice() else {
+                return err("unreachable");
+            };
+            let version =
+                SemVer::parse(version).map_err(|e| AppError(format!("{id}: version: {e}")))?;
+            if !plain_text(name, 60) || !plain_text(summary, 200) {
+                return err(format!(
+                    "{id}: name or summary is empty, too long or has control characters"
+                ));
+            }
+            let size: u64 = super::canonical_int(size)
+                .filter(|n| (1..=MAX_PROGRAM_BYTES).contains(n))
+                .ok_or_else(|| AppError(format!("{id}: size")))?;
+            let sha256 = parse_hex_sha256(sha).map_err(|_| AppError(format!("{id}: sha256")))?;
+            if !url.starts_with("https://")
+                || url.len() > 400
+                || url.chars().any(|c| c.is_control() || c == ' ')
+            {
+                return err(format!("{id}: the address must be https"));
+            }
+            Ok(App {
+                id: id.to_string(),
+                version,
+                name: (*name).to_string(),
+                summary: (*summary).to_string(),
+                size,
+                sha256,
+                url: (*url).to_string(),
+                net: list_of(net, valid_host)?,
+                caps: list_of(caps, valid_cap)?,
+            })
+        }
+    }
+
+    impl List {
+        /// The list in its canonical form: the bytes that are signed.
+        #[must_use]
+        pub fn render(&self) -> Vec<u8> {
+            let mut s = format!("MOULI-APPS-1\nexpires_at={}\n", self.expires_at);
+            for a in &self.apps {
+                s.push_str(&a.render());
+            }
+            s.push_str(&format!("signed_by={}\n", self.signed_by));
+            s.into_bytes()
+        }
+
+        /// Parses a list without checking its signature (use [`verify_list`] for that).
+        ///
+        /// # Errors
+        /// When it is not exactly in the canonical form: unknown or misplaced lines, CRLF, an id
+        /// given twice, or a field that is not usable.
+        pub fn parse_unsigned(bytes: &[u8]) -> Result<List, AppError> {
+            if bytes.len() > MAX_LIST_BYTES {
+                return err("the list is too large");
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| AppError("not UTF-8".into()))?;
+            if text.contains('\r') || !text.ends_with('\n') {
+                return err("the list is not in canonical form");
+            }
+            let mut lines = text.lines();
+            if lines.next() != Some("MOULI-APPS-1") {
+                return err("not an app list");
+            }
+            let expires_at = lines
+                .next()
+                .and_then(|l| l.strip_prefix("expires_at="))
+                .and_then(super::canonical_int::<i64>)
+                .ok_or_else(|| AppError("expected expires_at=".into()))?;
+            let mut apps: Vec<App> = Vec::new();
+            loop {
+                let line = lines
+                    .next()
+                    .ok_or_else(|| AppError("expected signed_by=".into()))?;
+                if let Some(id) = line.strip_prefix("app=") {
+                    if apps.len() >= MAX_APPS {
+                        return err("too many apps");
+                    }
+                    if apps.iter().any(|a| a.id == id) {
+                        return err(format!("{id} is listed twice"));
+                    }
+                    apps.push(App::parse(id, &mut lines)?);
+                } else if let Some(k) = line.strip_prefix("signed_by=") {
+                    if lines.next().is_some() {
+                        return err("lines after signed_by=");
+                    }
+                    let list = List {
+                        expires_at,
+                        apps,
+                        signed_by: k.to_string(),
+                    };
+                    if list.render() != bytes {
+                        return err("the list is not in canonical form");
+                    }
+                    return Ok(list);
+                } else {
+                    return err(format!("unexpected line: {line}"));
+                }
+            }
+        }
+
+        /// The app with this id.
+        #[must_use]
+        pub fn get(&self, id: &str) -> Option<&App> {
+            self.apps.iter().find(|a| a.id == id)
+        }
+    }
+
+    /// Checks a list's signatures against the trust file, then its expiry, then its form.
+    ///
+    /// # Errors
+    /// When too few trusted keys signed it, the signer named in it did not sign it, it has expired,
+    /// or it is malformed.
+    pub fn verify_list(
+        bytes: &[u8],
+        sigs: &[DetachedSig],
+        trust: &TrustStore,
+        now: i64,
+    ) -> Result<List, AppError> {
+        let list = List::parse_unsigned(bytes)?;
+        verify_manifest_bytes(bytes, &list.signed_by, sigs, trust)
+            .map_err(|_| AppError("the list's signature does not check".into()))?;
+        if now >= list.expires_at {
+            return err("the list has expired");
+        }
+        Ok(list)
+    }
+
+    fn io(path: &Path, e: std::io::Error) -> AppError {
+        AppError(format!("{}: {e}", path.display()))
+    }
+
+    fn sha_of(path: &Path) -> Result<([u8; 32], u64), AppError> {
+        let mut f = std::fs::File::open(path).map_err(|e| io(path, e))?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut n_total = 0u64;
+        loop {
+            let n = f.read(&mut buf).map_err(|e| io(path, e))?;
+            if n == 0 {
+                break;
+            }
+            n_total += n as u64;
+            h.update(&buf[..n]);
+        }
+        Ok((h.finalize().into(), n_total))
+    }
+
+    /// The versions of `id` installed under `root`, newest first.
+    #[must_use]
+    pub fn installed(root: &Path, id: &str) -> Vec<SemVer> {
+        let mut v: Vec<SemVer> = std::fs::read_dir(root.join(id))
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().join(id).is_file())
+                    .filter_map(|e| SemVer::parse(&e.file_name().to_string_lossy()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by(|a, b| b.cmp(a));
+        v
+    }
+
+    /// The version of `id` in use.
+    #[must_use]
+    pub fn current(root: &Path, id: &str) -> Option<SemVer> {
+        let target = std::fs::read_link(root.join(id).join("current")).ok()?;
+        SemVer::parse(&target.to_string_lossy()).ok()
+    }
+
+    /// Points `current` at `version` in one rename, so a reader sees the old or the new one.
+    fn switch(root: &Path, id: &str, version: &SemVer) -> Result<(), AppError> {
+        let dir = root.join(id);
+        let tmp = dir.join(".current.new");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(version.render(), &tmp).map_err(|e| io(&tmp, e))?;
+        std::fs::rename(&tmp, dir.join("current")).map_err(|e| io(&dir, e))
+    }
+
+    /// Installs `app` from a downloaded program file and makes it the version in use.
+    ///
+    /// The program must have the size and SHA-256 the list states. A version older than the one
+    /// in use is refused unless `allow_older`. The file at `program` is copied, not moved.
+    ///
+    /// # Errors
+    /// When the file does not match, the version is older, or the disk refuses.
+    pub fn install(
+        root: &Path,
+        app: &App,
+        program: &Path,
+        allow_older: bool,
+    ) -> Result<(), AppError> {
+        if !valid_id(&app.id) {
+            return err("not a usable app id");
+        }
+        if let Some(cur) = current(root, &app.id) {
+            if app.version < cur && !allow_older {
+                return err(format!(
+                    "{} {} is older than the {} in use",
+                    app.id,
+                    app.version.render(),
+                    cur.render()
+                ));
+            }
+        }
+        let (sha, size) = sha_of(program)?;
+        if size != app.size || sha != app.sha256 {
+            return err(format!(
+                "{}: the program does not match the store list (size or SHA-256)",
+                app.id
+            ));
+        }
+        let dir = root.join(&app.id);
+        let vdir = dir.join(app.version.render());
+        let staging = dir.join(format!(".{}.new", app.version.render()));
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging).map_err(|e| io(&staging, e))?;
+        std::fs::create_dir_all(dir.join("data")).map_err(|e| io(&dir, e))?;
+        let bin = staging.join(&app.id);
+        std::fs::copy(program, &bin).map_err(|e| io(&bin, e))?;
+        // Check the copy too: the source could have changed while it was read.
+        if sha_of(&bin)?.0 != app.sha256 {
+            let _ = std::fs::remove_dir_all(&staging);
+            return err(format!(
+                "{}: the program changed while it was copied",
+                app.id
+            ));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555))
+            .map_err(|e| io(&bin, e))?;
+        let entry = staging.join("app.txt");
+        let mut f = std::fs::File::create(&entry).map_err(|e| io(&entry, e))?;
+        f.write_all(app.render().as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| io(&entry, e))?;
+        if vdir.exists() {
+            if current(root, &app.id).as_ref() == Some(&app.version) {
+                // Re-installing the version in use: step aside first.
+                let tmp_back = dir.join(format!(".{}.old", app.version.render()));
+                let _ = std::fs::remove_dir_all(&tmp_back);
+                std::fs::rename(&vdir, &tmp_back).map_err(|e| io(&vdir, e))?;
+                std::fs::rename(&staging, &vdir).map_err(|e| io(&vdir, e))?;
+                let _ = std::fs::remove_dir_all(&tmp_back);
+                return Ok(());
+            }
+            std::fs::remove_dir_all(&vdir).map_err(|e| io(&vdir, e))?;
+        }
+        std::fs::rename(&staging, &vdir).map_err(|e| io(&vdir, e))?;
+        switch(root, &app.id, &app.version)
+    }
+
+    /// Goes back to the newest installed version older than the one in use. Gives that version.
+    ///
+    /// # Errors
+    /// When nothing is in use or no older version is installed.
+    pub fn rollback(root: &Path, id: &str) -> Result<SemVer, AppError> {
+        let cur = current(root, id).ok_or_else(|| AppError(format!("{id} is not installed")))?;
+        let prev = installed(root, id)
+            .into_iter()
+            .find(|v| *v < cur)
+            .ok_or_else(|| AppError(format!("{id} has no older version to go back to")))?;
+        switch(root, id, &prev)?;
+        Ok(prev)
+    }
+
+    /// Removes every version of `id` except the one in use and the one before it.
+    ///
+    /// # Errors
+    /// When a folder cannot be removed.
+    pub fn prune(root: &Path, id: &str) -> Result<usize, AppError> {
+        let Some(cur) = current(root, id) else {
+            return Ok(0);
+        };
+        let mut kept_older = false;
+        let mut removed = 0;
+        for v in installed(root, id) {
+            if v == cur {
+                continue;
+            }
+            if v < cur && !kept_older {
+                kept_older = true;
+                continue;
+            }
+            let d = root.join(id).join(v.render());
+            std::fs::remove_dir_all(&d).map_err(|e| io(&d, e))?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    /// Removes an app. Its `data` folder is kept unless `purge`.
+    ///
+    /// # Errors
+    /// When a folder cannot be removed.
+    pub fn remove(root: &Path, id: &str, purge: bool) -> Result<(), AppError> {
+        if !valid_id(id) {
+            return err("not a usable app id");
+        }
+        let dir = root.join(id);
+        if purge {
+            return match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(&dir, e)),
+                _ => Ok(()),
+            };
+        }
+        let _ = std::fs::remove_file(dir.join("current"));
+        for v in installed(root, id) {
+            let d = dir.join(v.render());
+            std::fs::remove_dir_all(&d).map_err(|e| io(&d, e))?;
+        }
+        Ok(())
+    }
+
+    /// How the OS starts an installed app.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LaunchPlan {
+        /// The program.
+        pub program: PathBuf,
+        /// Its working folder, home, and the only folder it may write.
+        pub data: PathBuf,
+        /// The whole environment it gets.
+        pub env: Vec<(String, String)>,
+        /// Network hosts it may reach.
+        pub net: Vec<String>,
+        /// OS capabilities it may ask for.
+        pub caps: Vec<String>,
+    }
+
+    /// The plan for starting `id` at the version in use. The entry is read back from the app's
+    /// own folder and the program is checked against it again, so a program changed on the disk
+    /// after installing does not start.
+    ///
+    /// # Errors
+    /// When it is not installed, its entry is unreadable, or the program no longer matches.
+    pub fn launch_plan(root: &Path, id: &str) -> Result<LaunchPlan, AppError> {
+        let cur = current(root, id).ok_or_else(|| AppError(format!("{id} is not installed")))?;
+        let vdir = root.join(id).join(cur.render());
+        let entry_path = vdir.join("app.txt");
+        let text = std::fs::read_to_string(&entry_path).map_err(|e| io(&entry_path, e))?;
+        let mut lines = text.lines();
+        let first = lines.next().and_then(|l| l.strip_prefix("app="));
+        if first != Some(id) {
+            return err(format!("{}: not the entry of {id}", entry_path.display()));
+        }
+        let app = App::parse(id, &mut lines)?;
+        let program = vdir.join(id);
+        let (sha, size) = sha_of(&program)?;
+        if sha != app.sha256 || size != app.size {
+            return err(format!(
+                "{id}: the program on the disk no longer matches its entry"
+            ));
+        }
+        let data = root.join(id).join("data");
+        let d = data.to_string_lossy().into_owned();
+        Ok(LaunchPlan {
+            program,
+            env: vec![
+                ("HOME".into(), d.clone()),
+                ("TMPDIR".into(), d),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("MOULI_APP".into(), id.to_string()),
+                ("MOULI_APP_VERSION".into(), cur.render()),
+            ],
+            data,
+            net: app.net,
+            caps: app.caps,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{key_id, SemVer};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        fn tmp(tag: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("mouli-apps-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        fn app(id: &str, version: &str, program: &[u8]) -> App {
+            App {
+                id: id.into(),
+                version: SemVer::parse(version).unwrap(),
+                name: "Model Archive".into(),
+                summary: "Keeps model repositories offline".into(),
+                size: program.len() as u64,
+                sha256: Sha256::digest(program).into(),
+                url: format!("https://apps.example.org/{id}-{version}"),
+                net: vec!["huggingface.co".into()],
+                caps: vec!["models.write".into()],
+            }
+        }
+
+        fn signed(list: &List, key: &SigningKey) -> (Vec<u8>, DetachedSig) {
+            let bytes = list.render();
+            let sig = DetachedSig {
+                header: "MOULI-SIG-1".into(),
+                key_id: key_id(&key.verifying_key()),
+                sig_bytes: key.sign(&bytes).to_bytes(),
+            };
+            (bytes, sig)
+        }
+
+        #[test]
+        fn a_signed_list_checks_and_any_change_is_refused() {
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let mut trust = TrustStore::new(1);
+            trust.add_key("store", key.verifying_key());
+            let list = List {
+                expires_at: 2_000,
+                apps: vec![
+                    app("archive", "1.0.0", b"one"),
+                    app("player", "0.3.1", b"two"),
+                ],
+                signed_by: key_id(&key.verifying_key()),
+            };
+            let (bytes, sig) = signed(&list, &key);
+            let got = verify_list(&bytes, std::slice::from_ref(&sig), &trust, 1_000).unwrap();
+            assert_eq!(got, list);
+            assert_eq!(got.get("player").unwrap().version.render(), "0.3.1");
+            // Expired.
+            assert!(verify_list(&bytes, std::slice::from_ref(&sig), &trust, 2_000).is_err());
+            // One byte changed after signing.
+            let mut bad = bytes.clone();
+            let at = bad.windows(4).position(|w| w == b"one ").unwrap_or(40);
+            bad[at] ^= 1;
+            assert!(verify_list(&bad, std::slice::from_ref(&sig), &trust, 1_000).is_err());
+            // Signed by a key the device does not trust.
+            let other = SigningKey::from_bytes(&[9; 32]);
+            let (b2, s2) = signed(&list, &other);
+            assert!(verify_list(&b2, &[s2], &trust, 1_000).is_err());
+            // A revoked key.
+            trust.revoke_key(&key_id(&key.verifying_key()));
+            assert!(verify_list(&bytes, &[sig], &trust, 1_000).is_err());
+        }
+
+        #[test]
+        fn lists_are_strict_about_their_form() {
+            let good = List {
+                expires_at: 5,
+                apps: vec![app("archive", "1.0.0", b"x")],
+                signed_by: "00".repeat(8),
+            };
+            let text = String::from_utf8(good.render()).unwrap();
+            assert_eq!(List::parse_unsigned(text.as_bytes()).unwrap(), good);
+            let cases = [
+                text.replace('\n', "\r\n"),
+                text.replace("app=archive", "app=Archive"),
+                text.replace("app=archive", "app=../x"),
+                text.replace("url=https", "url=http"),
+                text.replace("net=huggingface.co", "net=huggingface.co,bad host"),
+                text.replace("caps=models.write", "caps=Models"),
+                text.replace("size=1", "size=01"),
+                text.replace("name=Model Archive", "name="),
+                text.replace("version=1.0.0\nname", "name"),
+                text.replace("end\n", "end\nextra=1\n"),
+                text.replace("signed_by", "signed_by=x\nsigned_by"),
+                format!("{}{}", text, "more\n"),
+            ];
+            for (i, c) in cases.iter().enumerate() {
+                assert!(List::parse_unsigned(c.as_bytes()).is_err(), "case {i}: {c}");
+            }
+            let twice = text.replace(
+                "signed_by",
+                &format!("{}signed_by", app("archive", "1.0.1", b"y").render()),
+            );
+            assert!(List::parse_unsigned(twice.as_bytes()).is_err());
+            for bad in ["a", "-ab", "ab-", "current", "data", "Ab", "a_b"] {
+                assert!(!valid_id(bad), "{bad}");
+            }
+            assert!(valid_id("model-archive2"));
+        }
+
+        #[test]
+        fn install_switch_rollback_prune_and_remove() {
+            let root = tmp("life");
+            let src = root.join("download");
+            std::fs::write(&src, b"program v1").unwrap();
+            let v1 = app("archive", "1.0.0", b"program v1");
+            install(&root, &v1, &src, false).unwrap();
+            assert_eq!(current(&root, "archive").unwrap().render(), "1.0.0");
+            std::fs::write(root.join("archive/data/state"), b"kept").unwrap();
+
+            // A wrong file is refused and changes nothing.
+            std::fs::write(&src, b"tampered!!").unwrap();
+            let v2 = app("archive", "1.1.0", b"program v2");
+            assert!(install(&root, &v2, &src, false).is_err());
+            assert_eq!(current(&root, "archive").unwrap().render(), "1.0.0");
+
+            std::fs::write(&src, b"program v2").unwrap();
+            install(&root, &v2, &src, false).unwrap();
+            let v3 = app("archive", "1.2.0", b"program v3");
+            std::fs::write(&src, b"program v3").unwrap();
+            install(&root, &v3, &src, false).unwrap();
+            assert_eq!(installed(&root, "archive").len(), 3);
+
+            // Older than the one in use: refused unless asked for.
+            std::fs::write(&src, b"program v1").unwrap();
+            assert!(install(&root, &v1, &src, false).is_err());
+
+            let plan = launch_plan(&root, "archive").unwrap();
+            assert!(plan.program.ends_with("archive/1.2.0/archive"));
+            assert!(plan
+                .env
+                .iter()
+                .any(|(k, v)| k == "MOULI_APP_VERSION" && v == "1.2.0"));
+            assert_eq!(plan.net, ["huggingface.co"]);
+            assert_eq!(plan.caps, ["models.write"]);
+
+            assert_eq!(rollback(&root, "archive").unwrap().render(), "1.1.0");
+            assert_eq!(prune(&root, "archive").unwrap(), 1); // 1.2.0 goes, 1.0.0 stays as the one before
+            assert_eq!(
+                installed(&root, "archive")
+                    .iter()
+                    .map(SemVer::render)
+                    .collect::<Vec<_>>(),
+                ["1.1.0", "1.0.0"]
+            );
+
+            // A program changed on the disk after installing does not start.
+            let p = root.join("archive/1.1.0/archive");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(&p, b"evil").unwrap();
+            assert!(launch_plan(&root, "archive").is_err());
+
+            remove(&root, "archive", false).unwrap();
+            assert!(current(&root, "archive").is_none());
+            assert_eq!(
+                std::fs::read(root.join("archive/data/state")).unwrap(),
+                b"kept"
+            );
+            remove(&root, "archive", true).unwrap();
+            assert!(!root.join("archive").exists());
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
