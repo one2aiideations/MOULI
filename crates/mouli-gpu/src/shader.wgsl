@@ -268,3 +268,128 @@ fn q8_0(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         out[tok * p.rows + row] = total;
     }
 }
+
+// Prompt batches: a matrix times many vectors (p.t tokens). A workgroup computes a tile of
+// GR rows x GT tokens: each step it unpacks GK columns of its rows into workgroup memory as floats,
+// copies the same columns of its tokens next to them, and each of its 256 threads adds up 2 rows x
+// 8 tokens from there. A weight is unpacked once per GT tokens, and an input value is read from
+// memory once per GR rows instead of once per row. The tiles are stored column by column, so a
+// thread reads its two rows as one vec2 and its tokens as two vec4. They take exactly the 16 KB
+// every device offers.
+const GR: u32 = 64u;
+const GT: u32 = 64u;
+const GK: u32 = 32u;
+var<workgroup> wt: array<array<vec2<f32>, 32>, 32>;
+var<workgroup> xt: array<array<vec4<f32>, 16>, 32>;
+
+// Value `k` of row `row` of a Q4_K matrix, for 8 consecutive values starting at `k` (one 32-value
+// run, so one scale and minimum).
+fn q4_k_eight(row: u32, k: u32, out: ptr<function, array<f32, 8>>) {
+    let b = k / 256u;
+    let base = row * p.row_bytes + b * 144u;
+    let j = (k % 256u) / 32u;
+    let d = half_at(base) * f32(scale_of(base + 4u, j));
+    let m = half_at(base + 2u) * f32(min_of(base + 4u, j));
+    let at = base + 16u + (j / 2u) * 32u + (k % 32u);
+    let sh = (j % 2u) * 4u;
+    let w0 = u32_at(at);
+    let w1 = u32_at(at + 4u);
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        (*out)[i] = d * f32((w0 >> (8u * i + sh)) & 15u) - m;
+        (*out)[i + 4u] = d * f32((w1 >> (8u * i + sh)) & 15u) - m;
+    }
+}
+
+// The same for Q6_K (8 values starting at `k` share one 16-value scale).
+fn q6_k_eight(row: u32, k: u32, out: ptr<function, array<f32, 8>>) {
+    let b = k / 256u;
+    let base = row * p.row_bytes + b * 210u;
+    let i0 = k % 256u;
+    let hf = i0 / 128u;
+    let r = i0 % 128u;
+    let q = r / 32u;
+    let l = r % 32u;
+    let d = half_at(base + 208u) * f32(signed_byte_at(base + 192u + hf * 8u + l / 16u + 2u * q));
+    let ql_at = base + hf * 64u + l + (q & 1u) * 32u;
+    let qh_at = base + 128u + hf * 32u + l;
+    let ql_sh = (q >> 1u) * 4u;
+    let qh_sh = 2u * q;
+    let l0 = u32_at(ql_at);
+    let l1 = u32_at(ql_at + 4u);
+    let h0 = u32_at(qh_at);
+    let h1 = u32_at(qh_at + 4u);
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let a = ((l0 >> (8u * i + ql_sh)) & 15u) | (((h0 >> (8u * i + qh_sh)) & 3u) << 4u);
+        let c = ((l1 >> (8u * i + ql_sh)) & 15u) | (((h1 >> (8u * i + qh_sh)) & 3u) << 4u);
+        (*out)[i] = d * f32(i32(a) - 32);
+        (*out)[i + 4u] = d * f32(i32(c) - 32);
+    }
+}
+
+fn tiled(wid: vec3<u32>, lane: u32, six_bit: bool) {
+    let first = (wid.x + wid.z * 65535u) * GR;
+    let t0 = wid.y * GT;
+    // This thread's block of the answer: rows 2*tr, 2*tr+1 and tokens 8*tt .. 8*tt+7.
+    let tr = lane % 32u;
+    let tt = lane / 32u;
+    var acc: array<vec4<f32>, 4>;
+    // What it unpacks: 8 values of one row, and 8 values of one token.
+    let wr = lane / 4u;
+    let wc = (lane % 4u) * 8u;
+    let xr = lane / 4u;
+    let xc = (lane % 4u) * 8u;
+    for (var k0 = 0u; k0 < p.cols; k0 = k0 + GK) {
+        var v: array<f32, 8>;
+        if (first + wr < p.rows) {
+            if (six_bit) {
+                q6_k_eight(first + wr, k0 + wc, &v);
+            } else {
+                q4_k_eight(first + wr, k0 + wc, &v);
+            }
+        }
+        for (var i = 0u; i < 8u; i = i + 1u) {
+            wt[wc + i][wr / 2u][wr % 2u] = v[i];
+        }
+        var xa = vec4<f32>(0.0);
+        var xb = vec4<f32>(0.0);
+        if (t0 + xr < p.t) {
+            let at = ((t0 + xr) * p.cols + k0 + xc) >> 2u;
+            xa = x4[at];
+            xb = x4[at + 1u];
+        }
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            xt[xc + i][xr / 4u][xr % 4u] = xa[i];
+            xt[xc + 4u + i][xr / 4u][xr % 4u] = xb[i];
+        }
+        workgroupBarrier();
+        for (var kk = 0u; kk < GK; kk = kk + 1u) {
+            let a = wt[kk][tr];
+            let b0 = xt[kk][2u * tt];
+            let b1 = xt[kk][2u * tt + 1u];
+            acc[0] = acc[0] + a.x * b0;
+            acc[1] = acc[1] + a.x * b1;
+            acc[2] = acc[2] + a.y * b0;
+            acc[3] = acc[3] + a.y * b1;
+        }
+        workgroupBarrier();
+    }
+    for (var r = 0u; r < 2u; r = r + 1u) {
+        let row = first + 2u * tr + r;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            let tok = t0 + 8u * tt + j;
+            if (row < p.rows && tok < p.t) {
+                out[tok * p.rows + row] = acc[2u * r + j / 4u][j % 4u];
+            }
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn q4_k_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    tiled(wid, lane, false);
+}
+
+@compute @workgroup_size(256)
+fn q6_k_b(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    tiled(wid, lane, true);
+}

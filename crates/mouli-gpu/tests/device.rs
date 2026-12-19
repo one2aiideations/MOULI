@@ -98,11 +98,15 @@ fn products_match_the_cpu_dequantisation() {
     for ty in [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q8_0] {
         check(&g, ty, 40, 512, 1);
         check(&g, ty, 33, 1024, 5);
+        // A batch smaller than a tile.
+        check(&g, ty, 21, 512, 19);
+        // More than one tile of 64 rows and of 64 tokens, both partly filled.
+        check(&g, ty, 130, 512, 70);
     }
 }
 
 #[test]
-fn single_vector_equals_the_first_row_of_a_batch() {
+fn single_vector_agrees_with_the_first_row_of_a_batch() {
     let Some(g) = gpu() else { return };
     let bytes = random_matrix(GgmlType::Q4_K, 16, 512, 3);
     let mut r = Rng(9);
@@ -118,7 +122,10 @@ fn single_vector_equals_the_first_row_of_a_batch() {
     g.matmat(&w, &xs, 3, &mut batch).unwrap();
     let mut one = vec![0.0f32; 16];
     g.matvec(&w, &xs[..512], &mut one).unwrap();
-    assert_eq!(&batch[..16], &one[..]);
+    // A batch adds up in tiles, so in another order than one vector: close, not identical.
+    for (b, o) in batch[..16].iter().zip(&one) {
+        assert!((b - o).abs() <= 1e-4 * o.abs().max(1.0), "{b} vs {o}");
+    }
 }
 
 #[test]

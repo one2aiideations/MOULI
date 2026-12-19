@@ -76,6 +76,8 @@ struct Core {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipelines: HashMap<GgmlType, wgpu::ComputePipeline>,
+    /// The same products for a batch of prompt tokens (`q4_k_b`, `q6_k_b` in `shader.wgsl`).
+    batched: HashMap<GgmlType, wgpu::ComputePipeline>,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     resident: Mutex<HashMap<usize, (usize, Arc<wgpu::Buffer>)>>,
@@ -170,6 +172,18 @@ impl Core {
             });
             pipelines.insert(ty, pipeline);
         }
+        let mut batched = HashMap::new();
+        for (ty, entry_point) in [(GgmlType::Q4_K, "q4_k_b"), (GgmlType::Q6_K, "q6_k_b")] {
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+            batched.insert(ty, pipeline);
+        }
         let info = GpuInfo {
             name: ai.name.clone(),
             api: format!("{:?}", ai.backend),
@@ -187,6 +201,7 @@ impl Core {
             device,
             queue,
             pipelines,
+            batched,
             layout,
             pipeline_layout,
             resident: Mutex::new(HashMap::new()),
@@ -285,9 +300,12 @@ impl Core {
         t: usize,
         out: &mut [f32],
     ) -> Result<(), BackendError> {
-        let Some(pipeline) = self.pipelines.get(&w.ty) else {
+        let Some(one) = self.pipelines.get(&w.ty) else {
             return Err(BackendError::Unsupported);
         };
+        // Several vectors go in tiles of 64 rows x 64 tokens where the format has that kernel.
+        let batched = self.batched.get(&w.ty).filter(|_| t > 1);
+        let pipeline = batched.unwrap_or(one);
         let block = if w.ty == GgmlType::Q8_0 { 32 } else { 256 };
         if w.cols == 0 || !w.cols.is_multiple_of(block) || t == 0 || t > 65535 {
             return Err(BackendError::Unsupported);
@@ -365,7 +383,7 @@ impl Core {
         });
         // A dispatch dimension holds at most 65535 groups: rows beyond that go in z.
         let rows = w.rows as u32;
-        let groups = rows.div_ceil(4);
+        let groups = rows.div_ceil(if batched.is_some() { 64 } else { 4 });
         let (gx, gz) = (groups.min(65535), groups.div_ceil(65535));
         let mut enc = self
             .device
@@ -377,7 +395,12 @@ impl Core {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(gx, t as u32, gz);
+            let gy = if batched.is_some() {
+                (t as u32).div_ceil(64)
+            } else {
+                t as u32
+            };
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         enc.copy_buffer_to_buffer(&o_buf, 0, &read_buf, 0, ob);
         self.queue.submit(Some(enc.finish()));
