@@ -189,6 +189,225 @@ fn pull_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `archive list|get ...`: an offline copy of whole model repositories (see `mouli_serve::archive`).
+fn archive_command(args: &[String]) -> Result<(), String> {
+    use mouli_serve::archive::{self, Model, Options, Tier};
+    let values = |name: &str| -> Vec<String> {
+        args.iter()
+            .enumerate()
+            .filter(|(_, a)| *a == name)
+            .filter_map(|(i, _)| args.get(i + 1).cloned())
+            .collect()
+    };
+    let tiers: Vec<Tier> = values("--tier")
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(|t| Tier::parse(t).ok_or(format!("--tier {t}: use small, medium, large or huge")))
+        .collect::<Result<_, _>>()?;
+    let in_tiers = |m: &Model| tiers.is_empty() || tiers.contains(&Tier::of(m.est_gb));
+    let list = archive::built_in();
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let mut last = None;
+            for m in list.iter().filter(|m| in_tiers(m)) {
+                let t = Tier::of(m.est_gb);
+                if last != Some(t) {
+                    println!("{}:", t.label());
+                    last = Some(t);
+                }
+                let filter = if m.pattern.is_empty() {
+                    "all files"
+                } else {
+                    &m.pattern
+                };
+                println!(
+                    "  {:<52} ~{:>6.1} GB  {} [{filter}]",
+                    m.name, m.est_gb, m.repo
+                );
+            }
+            Ok(())
+        }
+        Some("get") => {
+            let skip = [
+                "--pattern",
+                "--dir",
+                "--streams",
+                "--tier",
+                "--queue",
+                "--token-file",
+            ];
+            let mut names = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if skip.contains(&args[i].as_str()) {
+                    i += 2;
+                } else {
+                    names.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let pattern = flag(args, "--pattern");
+            let mut dir = flag(args, "--dir");
+            let mut chosen: Vec<Model> = Vec::new();
+            if let Some(q) = flag(args, "--queue") {
+                let text = std::fs::read_to_string(&q).map_err(|e| format!("{q}: {e}"))?;
+                let (qdir, models) = archive::parse_queue(&text).map_err(|e| format!("{q}: {e}"))?;
+                dir = dir.or(qdir);
+                chosen.extend(
+                    models
+                        .into_iter()
+                        .filter(|(m, ticked)| *ticked && in_tiers(m))
+                        .map(|(m, _)| m),
+                );
+            }
+            for n in &names {
+                if n == "all" {
+                    chosen.extend(list.iter().filter(|m| in_tiers(m)).cloned());
+                    continue;
+                }
+                let found: Vec<&Model> = list
+                    .iter()
+                    .filter(|m| m.repo.eq_ignore_ascii_case(n) || m.name.eq_ignore_ascii_case(n))
+                    .collect();
+                if found.is_empty() {
+                    if !archive::valid_repo(n) {
+                        return Err(format!(
+                            "{n:?} is not in the list (see `archive list`) and not OWNER/REPO"
+                        ));
+                    }
+                    chosen.push(Model {
+                        name: n.clone(),
+                        repo: n.clone(),
+                        est_gb: 0.0,
+                        pattern: String::new(),
+                    });
+                } else {
+                    chosen.extend(found.into_iter().cloned());
+                }
+            }
+            if let Some(p) = &pattern {
+                for m in &mut chosen {
+                    if &m.pattern != p {
+                        m.pattern.clone_from(p);
+                        // The estimate was for the list's own choice of files.
+                        m.est_gb = 0.0;
+                    }
+                }
+            }
+            // The same repository and files named twice (a repository with two list entries
+            // and one --pattern, or a name given twice) is fetched once.
+            let mut seen = std::collections::HashSet::new();
+            chosen.retain(|m| seen.insert((m.repo.to_ascii_lowercase(), m.pattern.clone())));
+            if chosen.is_empty() {
+                return Err("archive get needs NAME, OWNER/REPO, all or --queue FILE".into());
+            }
+            let token = match flag(args, "--token-file") {
+                Some(f) => Some(
+                    std::fs::read_to_string(&f)
+                        .map_err(|e| format!("{f}: {e}"))?
+                        .trim()
+                        .to_string(),
+                ),
+                None => std::env::var("HF_TOKEN").ok(),
+            }
+            .filter(|t| !t.is_empty());
+            let dir = PathBuf::from(dir.unwrap_or_else(|| {
+                std::env::var("HOME").map_or("offline_models".into(), |h| format!("{h}/offline_models"))
+            }));
+            let streams = match flag(args, "--streams") {
+                Some(s) => s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or("--streams takes 1 to 16")?,
+                None => archive::STREAMS,
+            };
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let client = mouli_http::Client::system()
+                .map_err(|e| format!("cannot read the system certificates: {e:?}"))?;
+            // Ctrl-C or SIGTERM pauses: files stay as .part and the next run resumes them.
+            static STOP: AtomicBool = AtomicBool::new(false);
+            if let Some(set) = block_stop_signals() {
+                std::thread::spawn(move || {
+                    if set.wait().is_ok() {
+                        STOP.store(true, Ordering::SeqCst);
+                        eprintln!("\nPausing; run the same command to resume.");
+                    }
+                });
+            }
+            let mut opts = Options::new(token, &STOP);
+            opts.streams = streams;
+            let est: f64 = chosen.iter().map(|m| m.est_gb).sum();
+            eprintln!(
+                "{} model(s), about {est:.1} GB, into {}",
+                chosen.len(),
+                dir.display()
+            );
+            let mut failed = 0;
+            for m in &chosen {
+                eprintln!("{} ({})", m.name, m.repo);
+                let started = std::time::Instant::now();
+                let mut last = (std::time::Instant::now(), 0u64, 0.0f64, String::new());
+                let r = archive::archive(&client, m, &dir, &opts, &mut |p| {
+                    if p.file != last.3 {
+                        last = (std::time::Instant::now(), 0, 0.0, p.file.to_string());
+                    }
+                    let dt = last.0.elapsed().as_secs_f64();
+                    if p.done == last.1 || (dt < 2.0 && p.total != Some(p.done)) {
+                        return;
+                    }
+                    let inst = (p.done.saturating_sub(last.1)) as f64 / dt.max(1e-3);
+                    let speed = if last.2 == 0.0 { inst } else { 0.7 * last.2 + 0.3 * inst };
+                    let (pct, left) = match p.total {
+                        Some(t) if t > 0 => (
+                            p.done as f64 * 100.0 / t as f64,
+                            t.saturating_sub(p.done) as f64,
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    let gb = |b: u64| b as f64 / f64::from(1u32 << 30);
+                    eprintln!(
+                        "  [{}/{}] {} {pct:.1}% ({:.2}/{:.2} GB) {:.1} MB/s x{} ETA {}",
+                        p.index,
+                        p.count,
+                        p.file,
+                        gb(p.done),
+                        gb(p.total.unwrap_or(0)),
+                        speed / f64::from(1u32 << 20),
+                        p.streams,
+                        archive::eta(if speed > 0.0 { left / speed } else { 0.0 })
+                    );
+                    last = (std::time::Instant::now(), p.done, speed, last.3.clone());
+                });
+                match r {
+                    Ok(s) if s.complete => eprintln!(
+                        "  done: {} fetched, {} already there ({:.0} s)",
+                        s.fetched,
+                        s.skipped,
+                        started.elapsed().as_secs_f64()
+                    ),
+                    Ok(s) => {
+                        eprintln!("  paused after {} of {} files", s.fetched + s.skipped, s.files);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("  failed: {e}");
+                        failed += 1;
+                    }
+                }
+                if STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            if failed > 0 {
+                return Err(format!("{failed} model(s) failed; run again to retry"));
+            }
+            Ok(())
+        }
+        _ => Err("usage: mouli-serve archive list [--tier T] | archive get NAME|OWNER/REPO|all ... [--pattern P] [--dir DIR] [--streams N] [--tier T] [--queue FILE] [--token-file FILE]".into()),
+    }
+}
+
 /// How long a stop request waits for answers in progress before the process leaves.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
@@ -834,6 +1053,7 @@ fn main() {
         },
         Some("fit") => fit_command(&args[1..]),
         Some("pull") => pull_command(&args[1..]),
+        Some("archive") => archive_command(&args[1..]),
         Some("healthcheck") => {
             let addr = args.get(1).map_or("127.0.0.1:8080", String::as_str);
             match mouli_serve::health::check(addr) {
@@ -870,6 +1090,9 @@ commands:
   list KEYFILE                                                 who has a key, which models, when it expires
   revoke NAME KEYFILE                                          remove a key
   pull OWNER/REPO/FILE.gguf | https://ADDRESS/FILE.gguf [--models DIR]   download a model
+  archive list [--tier small,medium,large,huge]               the built-in list of models to keep offline
+  archive get NAME|OWNER/REPO|all ... [--pattern P] [--dir DIR] [--streams N] [--tier T] [--queue FILE]
+                                                               keep whole repositories offline (resumable; HF_TOKEN for gated ones)
   fit MODEL-OR-FOLDER [--ram-gb N] [--gpu-gb N] [--context N] [--slots N] [--stream]   will it fit, how fast?
   healthcheck [ADDR]                                           exit 0 if the server at ADDR answers /health
   config-check FILE                                            check a --config file and show the options it gives
