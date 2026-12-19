@@ -68,6 +68,7 @@ impl Kernels {
         for name in [
             "rmsnorm",
             "add_vec",
+            "add_rows",
             "swiglu",
             "head_norm",
             "rope",
@@ -157,6 +158,38 @@ pub(crate) fn can_run_range(
     }) && (!head || mat_ok(core, &plan.output))
 }
 
+/// Prompt tokens run together by [`Decoder::advance_many`]: each matrix is then read once for the
+/// whole batch instead of once per token.
+const BATCH: usize = 64;
+
+/// The activations of one pass: one row per token (one row for the plain path).
+struct Acts {
+    x: wgpu::Buffer,
+    xn: wgpu::Buffer,
+    q: wgpu::Buffer,
+    kb: wgpu::Buffer,
+    vb: wgpu::Buffer,
+    attn: wgpu::Buffer,
+    gate: wgpu::Buffer,
+    up: wgpu::Buffer,
+    hidden: wgpu::Buffer,
+    scores: wgpu::Buffer,
+    rope_tab: wgpu::Buffer,
+}
+
+/// What a layer keeps on the device besides its matrices: its cache and its small vectors.
+struct LayerWeights {
+    kc: wgpu::Buffer,
+    vc: wgpu::Buffer,
+    attn_norm: wgpu::Buffer,
+    ffn_norm: wgpu::Buffer,
+    bq: Option<wgpu::Buffer>,
+    bk: Option<wgpu::Buffer>,
+    bv: Option<wgpu::Buffer>,
+    q_norm: Option<wgpu::Buffer>,
+    k_norm: Option<wgpu::Buffer>,
+}
+
 /// What to copy into the read-back buffer after a step.
 enum Copy {
     Nothing,
@@ -169,6 +202,8 @@ enum Pipe {
     Matrix(GgmlType),
     /// A matrix product reading the input as 8-bit blocks (see `int8.wgsl`).
     Int8(GgmlType),
+    /// A matrix product over a batch of tokens, in tiles of rows and tokens (see `shader.wgsl`).
+    Batched(GgmlType),
     /// Turns a vector into those 8-bit blocks.
     Quant,
     Step(&'static str),
@@ -196,6 +231,12 @@ struct Resident {
     read: wgpu::Buffer,
     body: Vec<Op>,
     tail: Vec<Op>,
+    /// Tokens in a batch (0 when batches do not fit the device), and the batch's input, rotation
+    /// table and steps (no output head: a batch is only ever prompt tokens).
+    batch: usize,
+    bx: Option<wgpu::Buffer>,
+    brope: Option<wgpu::Buffer>,
+    bbody: Vec<Op>,
 }
 
 fn dev(e: impl std::fmt::Display) -> BackendError {
@@ -256,15 +297,28 @@ pub(crate) fn build_range(
     };
     let f32s = |n: usize| make(n * 4, STORE);
 
-    let x = f32s(c.n_embd);
-    let xn = f32s(c.n_embd);
-    let q = f32s(qd);
-    let kb = f32s(kvd);
-    let vb = f32s(kvd);
-    let attn = f32s(qd);
-    let gate = f32s(c.n_ff);
-    let up = f32s(c.n_ff);
-    let hidden = f32s(c.n_ff);
+    let acts = |rows: usize| Acts {
+        x: f32s(rows * c.n_embd),
+        xn: f32s(rows * c.n_embd),
+        q: f32s(rows * qd),
+        kb: f32s(rows * kvd),
+        vb: f32s(rows * kvd),
+        attn: f32s(rows * qd),
+        gate: f32s(rows * c.n_ff),
+        up: f32s(rows * c.n_ff),
+        hidden: f32s(rows * c.n_ff),
+        scores: f32s(rows * nh * max_ctx),
+        rope_tab: f32s(rows * c.rope_dim),
+    };
+    let one = acts(1);
+    // A batch needs its scores (tokens x heads x context) in one binding.
+    let limit = core.max_binding.min(core.info.max_buffer).min(256 << 20);
+    let batch = if ((BATCH * nh * max_ctx * 4) as u64) <= limit {
+        BATCH
+    } else {
+        0
+    };
+    let many = (batch > 0).then(|| acts(batch));
     // The 8-bit copies of the three vectors that feed matrix products (12 words per 32 values).
     let blocks = |n: usize| make(n.div_ceil(32) * 12 * 4, STORE);
     let (xq_n, xq_a, xq_h) = if int8 {
@@ -277,8 +331,6 @@ pub(crate) fn build_range(
         (None, None, None)
     };
     let logits = f32s(if head { c.n_vocab } else { 1 });
-    let scores = f32s(nh * max_ctx);
-    let rope_tab = f32s(c.rope_dim);
     let ctl = make(16, STORE);
     let read = make(
         c.n_vocab.max(c.n_embd) * 4,
@@ -396,12 +448,16 @@ pub(crate) fn build_range(
     let matrix = |m: &MatRef,
                   input: &wgpu::Buffer,
                   xq: &Option<wgpu::Buffer>,
-                  output: &wgpu::Buffer|
+                  output: &wgpu::Buffer,
+                  tokens: usize|
      -> Result<Op, BackendError> {
         let weights = core.weights_cached(m, source)?;
         let row_bytes = (m.len / m.rows) as u32;
         let mut raw = Vec::with_capacity(16);
-        for v in [m.rows as u32, m.cols as u32, 1u32, row_bytes] {
+        // A batch's kernel works on tiles of rows and tokens; Q8_0 has none and goes one
+        // workgroup per token.
+        let batched = tokens > 1 && xq.is_none() && core.batched.contains_key(&m.ty);
+        for v in [m.rows as u32, m.cols as u32, tokens as u32, row_bytes] {
             raw.extend_from_slice(&v.to_le_bytes());
         }
         let params = make(
@@ -435,15 +491,24 @@ pub(crate) fn build_range(
         Ok(Op {
             pipe: if xq.is_some() {
                 Pipe::Int8(m.ty)
+            } else if batched {
+                Pipe::Batched(m.ty)
             } else {
                 Pipe::Matrix(m.ty)
             },
             group: group_,
-            groups: [
-                rows.div_ceil(4).min(65535),
-                1,
-                rows.div_ceil(4).div_ceil(65535),
-            ],
+            // The batch kernel answers 64 rows x 64 tokens per workgroup; the others 4 rows of one.
+            groups: if batched {
+                let g = rows.div_ceil(64);
+                [
+                    g.min(65535),
+                    (tokens as u32).div_ceil(64),
+                    g.div_ceil(65535),
+                ]
+            } else {
+                let g = rows.div_ceil(4);
+                [g.min(65535), tokens as u32, g.div_ceil(65535)]
+            },
         })
     };
     let div = |n: usize| (n as u32).div_ceil(64);
@@ -456,93 +521,148 @@ pub(crate) fn build_range(
             [div(n), 1, 1],
         )
     };
-    let norm = |input: &wgpu::Buffer, weight: &wgpu::Buffer, out: &wgpu::Buffer| {
+    let norm = |input: &wgpu::Buffer, weight: &wgpu::Buffer, out: &wgpu::Buffer, rows: usize| {
         step(
             "rmsnorm",
             [Some(out), Some(input), Some(weight), None, None],
             [c.n_embd as u32, 0, 0, 0],
             [c.rms_eps, 0.0, 0.0, 0.0],
-            [1, 1, 1],
+            [1, rows as u32, 1],
         )
     };
+    let no_int8: Option<wgpu::Buffer> = None;
 
-    let mut body = Vec::new();
-    for l in &plan.layers[layers] {
-        let (kc, vc) = (
-            make(nkv * max_ctx * hd / 2 * 4, STORE),
-            make(nkv * max_ctx * hd / 2 * 4, STORE),
-        );
-        let attn_norm = floats(&l.attn_norm);
-        body.push(norm(&x, &attn_norm, &xn));
-        body.extend(quant(&xn, &xq_n, c.n_embd));
-        body.push(matrix(&l.wq, &xn, &xq_n, &q)?);
-        body.push(matrix(&l.wk, &xn, &xq_n, &kb)?);
-        body.push(matrix(&l.wv, &xn, &xq_n, &vb)?);
-        for (target, bias, n) in [(&q, &l.bq, qd), (&kb, &l.bk, kvd), (&vb, &l.bv, kvd)] {
+    // The steps of one layer over `rows` tokens held in `a`, with these 8-bit input copies.
+    let layer = |l: &mouli_llm::backend::DeviceLayer,
+                 weights: &LayerWeights,
+                 a: &Acts,
+                 rows: usize,
+                 (xq_n, xq_a, xq_h): (
+        &Option<wgpu::Buffer>,
+        &Option<wgpu::Buffer>,
+        &Option<wgpu::Buffer>,
+    )|
+     -> Result<Vec<Op>, BackendError> {
+        let r = rows as u32;
+        let mut ops = Vec::new();
+        ops.push(norm(&a.x, &weights.attn_norm, &a.xn, rows));
+        ops.extend(quant(&a.xn, xq_n, c.n_embd));
+        ops.push(matrix(&l.wq, &a.xn, xq_n, &a.q, rows)?);
+        ops.push(matrix(&l.wk, &a.xn, xq_n, &a.kb, rows)?);
+        ops.push(matrix(&l.wv, &a.xn, xq_n, &a.vb, rows)?);
+        for (target, bias, n) in [
+            (&a.q, &weights.bq, qd),
+            (&a.kb, &weights.bk, kvd),
+            (&a.vb, &weights.bv, kvd),
+        ] {
             if let Some(b) = bias {
-                let b = floats(b);
-                body.push(add(target, &b, n));
-            }
-        }
-        if let (Some(qn), Some(kn)) = (&l.q_norm, &l.k_norm) {
-            for (target, w, heads) in [(&q, qn, nh), (&kb, kn, nkv)] {
-                let w = floats(w);
-                body.push(step(
-                    "head_norm",
-                    [Some(target), None, Some(&w), None, None],
-                    [heads as u32, hd as u32, 0, 0],
-                    [c.rms_eps, 0.0, 0.0, 0.0],
-                    [heads as u32, 1, 1],
+                ops.push(step(
+                    "add_rows",
+                    [Some(target), Some(b), None, None, None],
+                    [(n * rows) as u32, n as u32, 0, 0],
+                    [0.0; 4],
+                    [div(n * rows), 1, 1],
                 ));
             }
         }
-        for (target, heads) in [(&q, nh), (&kb, nkv)] {
-            body.push(step(
+        if let (Some(qn), Some(kn)) = (&weights.q_norm, &weights.k_norm) {
+            for (target, w, heads) in [(&a.q, qn, nh), (&a.kb, kn, nkv)] {
+                ops.push(step(
+                    "head_norm",
+                    [Some(target), None, Some(w), None, None],
+                    [heads as u32, hd as u32, 0, 0],
+                    [c.rms_eps, 0.0, 0.0, 0.0],
+                    [(heads * rows) as u32, 1, 1],
+                ));
+            }
+        }
+        for (target, heads) in [(&a.q, nh), (&a.kb, nkv)] {
+            ops.push(step(
                 "rope",
-                [Some(target), Some(&rope_tab), None, None, None],
+                [Some(target), Some(&a.rope_tab), None, None, None],
                 [heads as u32, hd as u32, c.rope_dim as u32, style],
                 [0.0; 4],
-                [div(heads * c.rope_dim / 2), 1, 1],
+                [div(heads * c.rope_dim / 2), r, 1],
             ));
         }
-        body.push(step(
+        ops.push(step(
             "kv_store",
-            [None, Some(&kb), Some(&vb), Some(&kc), Some(&vc)],
+            [
+                None,
+                Some(&a.kb),
+                Some(&a.vb),
+                Some(&weights.kc),
+                Some(&weights.vc),
+            ],
             [nkv as u32, hd as u32, max_ctx as u32, 0],
             [0.0; 4],
-            [div(nkv * hd / 2), 1, 1],
+            [div(nkv * hd / 2), r, 1],
         ));
-        body.push(step(
+        ops.push(step(
             "attention",
-            [Some(&attn), Some(&q), Some(&scores), Some(&kc), Some(&vc)],
+            [
+                Some(&a.attn),
+                Some(&a.q),
+                Some(&a.scores),
+                Some(&weights.kc),
+                Some(&weights.vc),
+            ],
             [nh as u32, hd as u32, max_ctx as u32, group as u32],
             [scale, 0.0, 0.0, 0.0],
-            [nh as u32, 1, 1],
+            [nh as u32, r, 1],
         ));
-        body.extend(quant(&attn, &xq_a, qd));
-        body.push(matrix(&l.wo, &attn, &xq_a, &xn)?);
-        body.push(add(&x, &xn, c.n_embd));
-        let ffn_norm = floats(&l.ffn_norm);
-        body.push(norm(&x, &ffn_norm, &xn));
-        body.extend(quant(&xn, &xq_n, c.n_embd));
-        body.push(matrix(&l.w_gate, &xn, &xq_n, &gate)?);
-        body.push(matrix(&l.w_up, &xn, &xq_n, &up)?);
-        body.push(step(
+        ops.extend(quant(&a.attn, xq_a, qd));
+        ops.push(matrix(&l.wo, &a.attn, xq_a, &a.xn, rows)?);
+        ops.push(add(&a.x, &a.xn, c.n_embd * rows));
+        ops.push(norm(&a.x, &weights.ffn_norm, &a.xn, rows));
+        ops.extend(quant(&a.xn, xq_n, c.n_embd));
+        ops.push(matrix(&l.w_gate, &a.xn, xq_n, &a.gate, rows)?);
+        ops.push(matrix(&l.w_up, &a.xn, xq_n, &a.up, rows)?);
+        ops.push(step(
             "swiglu",
-            [Some(&hidden), Some(&gate), Some(&up), None, None],
-            [c.n_ff as u32, 0, 0, 0],
+            [Some(&a.hidden), Some(&a.gate), Some(&a.up), None, None],
+            [(c.n_ff * rows) as u32, 0, 0, 0],
             [0.0; 4],
-            [div(c.n_ff), 1, 1],
+            [div(c.n_ff * rows), 1, 1],
         ));
-        body.extend(quant(&hidden, &xq_h, c.n_ff));
-        body.push(matrix(&l.w_down, &hidden, &xq_h, &xn)?);
-        body.push(add(&x, &xn, c.n_embd));
+        ops.extend(quant(&a.hidden, xq_h, c.n_ff));
+        ops.push(matrix(&l.w_down, &a.hidden, xq_h, &a.xn, rows)?);
+        ops.push(add(&a.x, &a.xn, c.n_embd * rows));
+        Ok(ops)
+    };
+
+    let mut body = Vec::new();
+    let mut bbody = Vec::new();
+    for l in &plan.layers[layers] {
+        // The cache is shared by both paths: a batch writes the positions the next token reads.
+        let weights = LayerWeights {
+            kc: make(nkv * max_ctx * hd / 2 * 4, STORE),
+            vc: make(nkv * max_ctx * hd / 2 * 4, STORE),
+            attn_norm: floats(&l.attn_norm),
+            ffn_norm: floats(&l.ffn_norm),
+            bq: l.bq.as_deref().map(floats),
+            bk: l.bk.as_deref().map(floats),
+            bv: l.bv.as_deref().map(floats),
+            q_norm: l.q_norm.as_deref().map(floats),
+            k_norm: l.k_norm.as_deref().map(floats),
+        };
+        body.extend(layer(l, &weights, &one, 1, (&xq_n, &xq_a, &xq_h))?);
+        if let Some(m) = &many {
+            // The 8-bit path quantises one vector; a batch reads its input as floats.
+            bbody.extend(layer(
+                l,
+                &weights,
+                m,
+                batch,
+                (&no_int8, &no_int8, &no_int8),
+            )?);
+        }
     }
     let tail = if head {
         let out_norm = floats(&plan.output_norm);
-        let mut ops = vec![norm(&x, &out_norm, &xn)];
-        ops.extend(quant(&xn, &xq_n, c.n_embd));
-        ops.push(matrix(&plan.output, &xn, &xq_n, &logits)?);
+        let mut ops = vec![norm(&one.x, &out_norm, &one.xn, 1)];
+        ops.extend(quant(&one.xn, &xq_n, c.n_embd));
+        ops.push(matrix(&plan.output, &one.xn, &xq_n, &logits, 1)?);
         ops
     } else {
         Vec::new()
@@ -557,13 +677,17 @@ pub(crate) fn build_range(
         n_vocab: c.n_vocab,
         head,
         freqs,
-        x,
+        x: one.x,
         ctl,
-        rope_tab,
+        rope_tab: one.rope_tab,
         logits,
         read,
         body,
         tail,
+        batch,
+        bx: many.as_ref().map(|m| m.x.clone()),
+        brope: many.as_ref().map(|m| m.rope_tab.clone()),
+        bbody,
     })))
 }
 
@@ -581,6 +705,7 @@ impl Resident {
             for op in ops.iter().flat_map(|s| s.iter()) {
                 let pipe = match op.pipe {
                     Pipe::Matrix(ty) => &core.pipelines[&ty],
+                    Pipe::Batched(ty) => &core.batched[&ty],
                     Pipe::Int8(ty) => &core.int8().expect("checked when built").mats[&ty],
                     Pipe::Quant => &core.int8().expect("checked when built").quant,
                     Pipe::Step(name) => &core.kernels.pipes[name],
@@ -610,25 +735,39 @@ impl Resident {
 
     /// Uploads what changes from token to token.
     fn feed(&self, x: &[f32], pos: usize) -> Result<(), BackendError> {
-        if x.len() != self.n_embd {
+        self.feed_rows(x, pos, 1, &self.x, &self.rope_tab)
+    }
+
+    /// Uploads `rows` consecutive tokens starting at `pos` into `xb`, with their rotation table.
+    fn feed_rows(
+        &self,
+        x: &[f32],
+        pos: usize,
+        rows: usize,
+        xb: &wgpu::Buffer,
+        tab_b: &wgpu::Buffer,
+    ) -> Result<(), BackendError> {
+        if x.len() != self.n_embd * rows {
             return Err(dev("the embedding has the wrong length"));
         }
-        if pos >= self.max_ctx {
+        if pos + rows > self.max_ctx {
             return Err(dev(
                 "the position is past the context this decoder was made for",
             ));
         }
         let q = &self.core.queue;
         let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
-        q.write_buffer(&self.x, 0, &raw);
+        q.write_buffer(xb, 0, &raw);
         q.write_buffer(&self.ctl, 0, &(pos as u32).to_le_bytes());
-        let mut tab = Vec::with_capacity(self.freqs.len() * 8);
-        for f in &self.freqs {
-            let (s, c) = (pos as f32 * f).sin_cos();
-            tab.extend_from_slice(&c.to_le_bytes());
-            tab.extend_from_slice(&s.to_le_bytes());
+        let mut tab = Vec::with_capacity(rows * self.freqs.len() * 8);
+        for r in 0..rows {
+            for f in &self.freqs {
+                let (s, c) = ((pos + r) as f32 * f).sin_cos();
+                tab.extend_from_slice(&c.to_le_bytes());
+                tab.extend_from_slice(&s.to_le_bytes());
+            }
         }
-        q.write_buffer(&self.rope_tab, 0, &tab);
+        q.write_buffer(tab_b, 0, &tab);
         Ok(())
     }
 }
@@ -667,6 +806,35 @@ impl Decoder for Resident {
         // Not waited for: the queue runs in order, and the next call (or the final `forward`)
         // comes after this work. Poll so finished work is released.
         let _ = self.core.device.poll(wgpu::PollType::Poll);
+        Ok(())
+    }
+
+    fn advance_many(&mut self, xs: &[f32], pos0: usize, n: usize) -> Result<(), BackendError> {
+        if n == 0 || xs.len() != n * self.n_embd {
+            return Err(dev("the embeddings do not split into equal parts"));
+        }
+        let w = self.n_embd;
+        let mut done = 0;
+        if let (Some(bx), Some(brope)) = (&self.bx, &self.brope) {
+            while n - done >= self.batch {
+                let rows = self.batch;
+                self.feed_rows(
+                    &xs[done * w..(done + rows) * w],
+                    pos0 + done,
+                    rows,
+                    bx,
+                    brope,
+                )?;
+                let cb = self.encode(&[&self.bbody], Copy::Nothing);
+                self.core.queue.submit(Some(cb));
+                let _ = self.core.device.poll(wgpu::PollType::Poll);
+                done += rows;
+            }
+        }
+        // What is left (fewer than a batch) goes one token at a time.
+        for i in done..n {
+            self.advance(&xs[i * w..(i + 1) * w], pos0 + i)?;
+        }
         Ok(())
     }
 

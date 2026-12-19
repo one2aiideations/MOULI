@@ -224,14 +224,17 @@ cache there. What runs on the device: Llama and Qwen models whose matrices are Q
 `Q4_K_M` and `Q8_0` files; `Q5_K_M`, `Q4_0` and others are not yet). Everything else stays on the CPU, and so do
 embeddings (`/v1/embeddings`) and the greedy look-ahead, which only exist there. `--sandbox` works with it.
 
-**Measured, honestly.** Only an Intel UHD 620 laptop GPU, which shares memory with the CPU, was available:
-Llama-3.2-1B Q4_K_M takes about 210 ms per token there against about 80 ms on its CPU, so on that machine
-`--gpu` is slower and is not worth turning on. It matches the CPU's answers closely (a test compares the logits of
-four model shapes on the device and on the CPU, and rewind, replay and prefill) but not bit for bit. A discrete GPU
-reads its own memory several times faster than this machine's whole memory system, which is where this should
-pay off; that has not been measured, and no number is claimed for it.
+**Measured, honestly.** On a discrete NVIDIA GeForce RTX 3070 (8 GB, Vulkan through the NVIDIA driver) with
+Qwen3-8B Q4_K_M (5.0 GB): about 19.5 ms per token (51 tokens/s) against 190 ms on that machine's CPU, about ten
+times faster; the card reads its memory at about 350 GB/s (`examples/bench` in `mouli-gpu` prints both). A prompt
+runs in batches of 64 tokens, at about 150 tokens/s there: a 1,092-token request took 6.2 s end to end (23 s
+before batching). That is still far below what the card could do, so long prompts are the weak spot. On an
+Intel UHD 620 laptop GPU, which shares memory with the CPU, Llama-3.2-1B Q4_K_M takes about 210 ms per token
+against about 80 ms on its CPU, so there `--gpu` is slower and not worth turning on. The answers match the CPU's
+closely (tests compare the logits of four model shapes on the device and on the CPU, including after a batched
+prompt, and rewind, replay and prefill) but not bit for bit.
 
-On a discrete GPU the server also reads each input vector as 8-bit blocks and adds up with the integer dot product, as llama.cpp does on CUDA; on an integrated GPU it uses plain floats (an Intel UHD 620 has no such instruction and was the same speed either way). `MOULI_GPU_INT8=1` or `0` forces it on or off (with `docker run`, `-e MOULI_GPU_INT8=1`). The answers differ from the float path by the rounding of the input, as the CPU's 8-bit path does; the speed on a discrete card is not measured yet.
+On a discrete GPU the server also reads each input vector as 8-bit blocks and adds up with the integer dot product, as llama.cpp does on CUDA; on an integrated GPU it uses plain floats (an Intel UHD 620 has no such instruction and was the same speed either way). `MOULI_GPU_INT8=1` or `0` forces it on or off (with `docker run`, `-e MOULI_GPU_INT8=1`). The answers differ from the float path by the rounding of the input, as the CPU's 8-bit path does. Prompt batches always use floats.
 
 ## Stages with no model file (`seed` and `--fetch-from`)
 
