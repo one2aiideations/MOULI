@@ -1,7 +1,8 @@
 //! `/apps`: the app store on the device.
 //!
-//! The list of apps is fetched over HTTPS with its signature and checked against the keys the
-//! owner trusts for apps (`mouli_update::apps::verify_list`); a program is downloaded only from
+//! The list of apps is fetched over HTTPS with its signature and checked against the same keys
+//! that sign OS updates (`mouli_update::apps::verify_list`): whoever may change the system may
+//! choose its apps, and no one else; a program is downloaded only from
 //! a checked list, and installed only when its size and SHA-256 match the list
 //! (`mouli_update::apps::install`). A program may come from any HTTPS host, as the signed hash,
 //! not the host, is what is trusted. Apps then run in their own sandbox ([`crate::apprun`]).
@@ -9,7 +10,8 @@
 //! Nothing is built in: the owner puts two files on the data disk.
 //! - `apps/store.conf`: `url https://host/path` (the list is `<url>/apps`, its signature
 //!   `<url>/apps.sig`).
-//! - `apps/trust.keys`: who may sign the list, in the `mouli-update` trust file format.
+//! - `updates/trust.keys`: the OS update trust file ([`crate::updatecheck`]), which also says
+//!   who may sign the app list.
 //!
 //! Commands: `/apps` (what the store offers and what is installed), `/apps install ID`,
 //! `/apps update` (every installed app with a newer version on the list), `/apps run ID [ARGS]`
@@ -285,13 +287,20 @@ pub fn command<F: Fetcher>(f: &F, data: Option<&Path>, now: i64, args: &str) -> 
             return Err("the clock is not set yet (connect to a network first)".to_string());
         }
         let url = std::fs::read_to_string(root.join("store.conf"))
-            .map_err(|_| "put store.conf (a line \"url https://...\") and trust.keys in the apps folder of the data disk".to_string())
+            .map_err(|_| {
+                "put store.conf (a line \"url https://...\") in the apps folder of the data disk"
+                    .to_string()
+            })
             .and_then(|t| parse_conf(&t))?;
-        let trust = std::fs::read_to_string(root.join("trust.keys"))
-            .map_err(|_| "trust.keys is missing from the apps folder".to_string())
-            .and_then(|t| TrustStore::parse_file(&t).map_err(|e| format!("trust.keys: {e}")))?;
+        // The app list is signed with the OS update keys.
+        let trust = std::fs::read_to_string(data.join("updates").join("trust.keys"))
+            .map_err(|_| {
+                "the OS update keys (updates/trust.keys) are missing, and they also sign the app list"
+                    .to_string()
+            })
+            .and_then(|t| TrustStore::parse_file(&t).map_err(|e| format!("updates/trust.keys: {e}")))?;
         if trust.keys.is_empty() {
-            return Err("trust.keys has no usable key".into());
+            return Err("updates/trust.keys has no usable key".into());
         }
         fetch_list(f, &url, &trust, now, &policy)
     };
@@ -489,6 +498,56 @@ mod tests {
         assert!(msg.contains("store.conf"), "{msg}");
         assert!(command(&f, Some(&data), 0, "").contains("clock is not set"));
         assert!(command(&f, None, NOW, "").contains("No data disk"));
+        std::fs::create_dir_all(data.join("apps")).unwrap();
+        std::fs::write(data.join("apps/store.conf"), format!("url {URL}\n")).unwrap();
+        let msg = command(&f, Some(&data), NOW, "");
+        assert!(msg.contains("updates/trust.keys"), "{msg}");
+        // A key in apps/trust.keys is not looked at: only the OS update keys count.
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let hex: String = key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(data.join("apps/trust.keys"), format!("key store {hex}\n")).unwrap();
+        assert!(command(&f, Some(&data), NOW, "").contains("updates/trust.keys"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_list_is_checked_against_the_os_update_keys() {
+        let data = tmp("oskeys");
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let v1 = b"#!/bin/sh\necho one\n".to_vec();
+        let (f, _) = store(&key, &[(app("1.0.0", &v1), v1.clone())]);
+        std::fs::create_dir_all(data.join("apps")).unwrap();
+        std::fs::create_dir_all(data.join("updates")).unwrap();
+        std::fs::write(data.join("apps/store.conf"), format!("url {URL}\n")).unwrap();
+        let hex = |k: &SigningKey| -> String {
+            k.verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let other = SigningKey::from_bytes(&[9; 32]);
+        std::fs::write(
+            data.join("updates/trust.keys"),
+            format!("key os {}\n", hex(&other)),
+        )
+        .unwrap();
+        assert!(command(&f, Some(&data), NOW, "").contains("was refused"));
+        std::fs::write(
+            data.join("updates/trust.keys"),
+            format!("key os {}\n", hex(&key)),
+        )
+        .unwrap();
+        assert_eq!(
+            command(&f, Some(&data), NOW, "install archive"),
+            "archive 1.0.0 installed."
+        );
+        assert!(data.join("apps/archive/1.0.0/archive").is_file());
         let _ = std::fs::remove_dir_all(&data);
     }
 }
