@@ -9,6 +9,7 @@ Numbers in brackets are pull requests.
 - An App store screen (MOULI menu): lists the signed app list, installs, updates, runs and removes. The store now says that an app naming network hosts can reach any address.
 
 ### Init (`moulid`)
+- Server role: stopping now asks each program to finish (15 seconds) before killing it; `os/tools/servertest.py` boot-tests the role (not yet run by CI).
 - Programs that `moulid` starts (model server, server-role services, network daemons, store apps) no longer inherit SIGTERM and SIGHUP blocked, so they can be asked to stop.
 - As PID 1, `moulid` now clears away finished processes that nobody waits for (they stayed in the process table until power off).
 

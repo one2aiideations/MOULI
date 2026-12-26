@@ -220,11 +220,39 @@ pub fn supervise(
         }
         std::thread::sleep(tick);
     }
-    for (r, _) in &mut run {
-        if let Some(mut c) = r.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+    let children = run.iter_mut().filter_map(|(r, _)| r.child.take()).collect();
+    stop_all(children, STOP_GRACE);
+}
+
+/// How long a service has to finish what it is doing before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(15);
+
+/// Asks every program to stop (SIGTERM; `mouli-serve` then finishes the requests in hand),
+/// waits up to `grace` for all of them together, and kills the ones still running.
+fn stop_all(mut children: Vec<Child>, grace: Duration) {
+    #[cfg(target_os = "linux")]
+    for c in &mut children {
+        use nix::sys::signal::{kill, Signal};
+        // Only a child not yet collected: its process id cannot belong to another program.
+        if matches!(c.try_wait(), Ok(None)) {
+            if let Ok(pid) = i32::try_from(c.id()) {
+                let _ = kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM);
+            }
         }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let grace = Duration::ZERO;
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline
+        && children
+            .iter_mut()
+            .any(|c| matches!(c.try_wait(), Ok(None)))
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for c in &mut children {
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -322,6 +350,37 @@ mod tests {
             Duration::from_millis(50),
         );
         assert!(lines[0].contains("cannot start"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_lets_a_program_finish_and_kills_one_that_will_not() {
+        let dir = scratch("stop");
+        let start = |script: String| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script]);
+            mouli_utility::child::spawn(&mut command).unwrap()
+        };
+        let (ready, finished) = (dir.join("ready"), dir.join("finished"));
+        let polite = start(format!(
+            "trap 'echo > {}; exit 0' TERM; echo > {}; while true; do sleep 0.05; done",
+            finished.display(),
+            ready.display()
+        ));
+        let stubborn_ready = dir.join("stubborn");
+        let stubborn = start(format!(
+            "trap '' TERM; echo > {}; while true; do sleep 0.05; done",
+            stubborn_ready.display()
+        ));
+        let began = Instant::now();
+        while !(ready.exists() && stubborn_ready.exists()) {
+            assert!(began.elapsed() < Duration::from_secs(10), "not started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let began = Instant::now();
+        stop_all(vec![polite, stubborn], Duration::from_millis(600));
+        assert!(finished.exists(), "asked to stop, not killed");
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
