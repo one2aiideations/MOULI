@@ -21,6 +21,7 @@
 //! `/apps remove ID`, `/apps purge ID` (also its data).
 
 use crate::fetch::{self, Fetcher};
+use mouli_screen::screens::{StoreRow, StoreState};
 use mouli_update::apps::{self, App, List, MAX_LIST_BYTES, MAX_PROGRAM_BYTES};
 use mouli_update::{DetachedSig, TrustStore};
 use std::io::{Read, Write};
@@ -200,7 +201,8 @@ fn describe(list: &List, root: &Path) -> String {
         let net = if a.net.is_empty() {
             "no network".to_string()
         } else {
-            format!("network: {}", a.net.join(", "))
+            // The sandbox can only allow or refuse the network, not choose hosts.
+            format!("network: any address (names {})", a.net.join(", "))
         };
         out.push_str(&format!(
             "{} {} - {}: {} ({} MB, {net}; {state})\n",
@@ -233,7 +235,14 @@ pub fn run_command<F: Fetcher>(
         ["install", id] => match list() {
             Ok(l) => match find(&l, id) {
                 Some(a) => match download_and_install(f, root, &a, policy) {
-                    Ok(()) => format!("{} {} installed.", a.id, a.version.render()),
+                    Ok(()) => {
+                        let note = if a.net.is_empty() {
+                            ""
+                        } else {
+                            " It can reach any address on the network."
+                        };
+                        format!("{} {} installed.{note}", a.id, a.version.render())
+                    }
                     Err(e) => format!("{id} was not installed: {e}."),
                 },
                 None => format!("The store has no app called {id}."),
@@ -288,27 +297,66 @@ pub fn command<F: Fetcher>(f: &F, data: Option<&Path>, now: i64, args: &str) -> 
     let root = data.join("apps");
     let words: Vec<&str> = args.split_whitespace().collect();
     let policy = policy();
-    let list = || {
-        if now < CLOCK_SET_AFTER {
-            return Err("the clock is not set yet (connect to a network first)".to_string());
-        }
-        let url = match std::fs::read_to_string(root.join("store.conf")) {
-            Ok(t) => parse_conf(&t)?,
-            Err(_) => DEFAULT_STORE_URL.to_string(),
-        };
-        // The app list is signed with the OS update keys.
-        let trust = std::fs::read_to_string(data.join("updates").join("trust.keys"))
-            .map_err(|_| {
-                "the OS update keys (updates/trust.keys) are missing, and they also sign the app list"
-                    .to_string()
-            })
-            .and_then(|t| TrustStore::parse_file(&t).map_err(|e| format!("updates/trust.keys: {e}")))?;
-        if trust.keys.is_empty() {
-            return Err("updates/trust.keys has no usable key".into());
-        }
-        fetch_list(f, &url, &trust, now, &policy)
-    };
+    let list = || checked_list(f, data, now, &policy);
     run_command(f, &root, &words, list, &policy)
+}
+
+/// The store's list, fetched and checked against the keys on the data disk.
+fn checked_list<F: Fetcher>(
+    f: &F,
+    data: &Path,
+    now: i64,
+    policy: &fetch::Policy,
+) -> Result<List, String> {
+    let root = data.join("apps");
+    if now < CLOCK_SET_AFTER {
+        return Err("the clock is not set yet (connect to a network first)".to_string());
+    }
+    let url = match std::fs::read_to_string(root.join("store.conf")) {
+        Ok(t) => parse_conf(&t)?,
+        Err(_) => DEFAULT_STORE_URL.to_string(),
+    };
+    // The app list is signed with the OS update keys.
+    let trust = std::fs::read_to_string(data.join("updates").join("trust.keys"))
+        .map_err(|_| {
+            "the OS update keys (updates/trust.keys) are missing, and they also sign the app list"
+                .to_string()
+        })
+        .and_then(|t| TrustStore::parse_file(&t).map_err(|e| format!("updates/trust.keys: {e}")))?;
+    if trust.keys.is_empty() {
+        return Err("updates/trust.keys has no usable key".into());
+    }
+    fetch_list(f, &url, &trust, now, policy)
+}
+
+/// The rows of the Store screen: the checked list, with what is installed under `data`.
+///
+/// # Errors
+/// A message when there is no data disk or the list cannot be read.
+pub fn rows<F: Fetcher>(f: &F, data: Option<&Path>, now: i64) -> Result<Vec<StoreRow>, String> {
+    let data = data.ok_or("No data disk, so there is nowhere to keep apps.")?;
+    let list = checked_list(f, data, now, &policy())
+        .map_err(|e| format!("The store could not be read: {e}."))?;
+    Ok(rows_of(&list, &data.join("apps")))
+}
+
+fn rows_of(list: &List, root: &Path) -> Vec<StoreRow> {
+    list.apps
+        .iter()
+        .map(|a| StoreRow {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            version: a.version.render(),
+            summary: a.summary.clone(),
+            size_mb: a.size.div_ceil(1 << 20),
+            network: !a.net.is_empty(),
+            state: match apps::current(root, &a.id) {
+                Some(v) if v < a.version => StoreState::Update,
+                Some(_) => StoreState::Installed,
+                None => StoreState::Available,
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -427,12 +475,12 @@ mod tests {
             "{listing}"
         );
         assert!(
-            listing.contains("network: huggingface.co; not installed"),
+            listing.contains("network: any address (names huggingface.co); not installed"),
             "{listing}"
         );
         assert_eq!(
             cmd(&f, &root, &trust, &["install", "archive"]),
-            "archive 1.0.0 installed."
+            "archive 1.0.0 installed. It can reach any address on the network."
         );
         assert_eq!(
             std::fs::read(root.join("archive/1.0.0/archive")).unwrap(),
@@ -549,8 +597,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             command(&f, Some(&data), NOW, "install archive"),
-            "archive 1.0.0 installed."
+            "archive 1.0.0 installed. It can reach any address on the network."
         );
+        let shown = rows(&f, Some(&data), NOW).unwrap();
+        assert_eq!(
+            (shown[0].id.as_str(), shown[0].state, shown[0].network),
+            ("archive", StoreState::Installed, true)
+        );
+        assert!(rows(&f, None, NOW).is_err());
         assert!(data.join("apps/archive/1.0.0/archive").is_file());
         // Without store.conf the public release store is asked.
         std::fs::remove_file(data.join("apps/store.conf")).unwrap();

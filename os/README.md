@@ -89,12 +89,21 @@ attaches an `MOULI-DATA` disk and reads the saved setting and chat log back on t
 done: anything on a physical PC, and speed or memory behaviour with a real model.
 
 Known limits of this stage:
-- Text interface on the console. There is no graphical chat window yet.
+- The desktop needs a 32-bit framebuffer and a keyboard; without them (or with `mouli.text=1` on the kernel command line) MOULI uses the text chat on the console.
 - CPU inference only, and the engine needs an AVX2 CPU (2013 or newer); moulid warns otherwise.
 - Wired Ethernet and Wi-Fi (WPA/WPA2 personal and open networks), no GPU acceleration, no Secure Boot, no installer: it runs from the stick
   and keeps nothing between boots unless an `MOULI-DATA` partition is present (see above).
 - Keyboards: USB, PS/2 and I2C-HID are built in; layout is US.
-- moulid has no SIGTERM handling and does not reap orphaned processes.
+- Store apps that name network hosts can reach any address: the sandbox can refuse the network but not choose hosts.
+
+## Desktop and app store
+
+On a PC with a screen and a keyboard MOULI shows its desktop: chat, models, storage, code and browser
+windows, and settings; the text chat below is the fallback. Extra programs come from the app store:
+**MOULI menu, App store** lists what it offers (Enter installs, updates or runs; Delete removes;
+`/apps` does the same from the chat). The list must be signed with the OS update keys
+(`updates/trust.keys` on the MOULI-DATA partition), each program is checked against the list, and
+each app runs in its own sandbox. No list is published yet.
 
 ## Hosted models (optional, online)
 

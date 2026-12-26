@@ -6,7 +6,8 @@ use crate::screen::{Action, Screen, Tab};
 use crate::screens::{
     Approvals, AppsScreen, Audit, BrowserScreen, CalculatorScreen, Chat, EditorScreen, ModelPicker,
     NotesScreen, PlayerScreen, PreviewScreen, ProjectScreen, Review, SecurityScreen,
-    SettingsScreen, SheetScreen, StorageScreen, StudioScreen, TimerScreen, TodoScreen, WifiScreen,
+    SettingsScreen, SheetScreen, StorageScreen, StoreScreen, StudioScreen, TimerScreen, TodoScreen,
+    WifiScreen,
 };
 
 /// The whole interface.
@@ -44,6 +45,8 @@ pub struct Shell {
     pub wifi: WifiScreen,
     /// Everything MOULI has.
     pub apps: AppsScreen,
+    /// The app store screen.
+    pub store: StoreScreen,
     /// Sums.
     pub calculator: CalculatorScreen,
     /// Stopwatch and countdown.
@@ -81,6 +84,7 @@ impl Default for Shell {
             settings: SettingsScreen::default(),
             wifi: WifiScreen::default(),
             apps: AppsScreen::default(),
+            store: StoreScreen::default(),
             calculator: CalculatorScreen::default(),
             timer: TimerScreen::default(),
             notes: NotesScreen::default(),
@@ -123,6 +127,7 @@ impl Shell {
             Tab::Notes => &self.notes,
             Tab::Todo => &self.todo,
             Tab::Project => &self.project,
+            Tab::Store => &self.store,
         }
     }
 
@@ -150,6 +155,7 @@ impl Shell {
             Tab::Notes => &mut self.notes,
             Tab::Todo => &mut self.todo,
             Tab::Project => &mut self.project,
+            Tab::Store => &mut self.store,
         }
     }
 
