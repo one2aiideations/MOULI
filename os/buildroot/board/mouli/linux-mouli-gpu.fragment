@@ -1,0 +1,14 @@
+# Kernel options for the GPU image (MOULI_GPU=1), after linux-mouli.fragment: the open graphics
+# drivers built in (the image has no module loader). Later lines win over the "is not set" lines
+# in the base fragment.
+CONFIG_DRM_AMDGPU=y
+CONFIG_DRM_AMDGPU_SI=y
+CONFIG_DRM_AMDGPU_CIK=y
+CONFIG_DRM_AMD_DC=y
+CONFIG_DRM_I915=y
+CONFIG_DRM_NOUVEAU=y
+CONFIG_PCI=y
+CONFIG_AGP=y
+CONFIG_FW_LOADER=y
+CONFIG_FW_LOADER_USER_HELPER=n
+CONFIG_PREVENT_FIRMWARE_BUILD=n

@@ -1,0 +1,21 @@
+# Added on top of mouli_x86_64.fragment when os/build.sh runs with MOULI_GPU=1: the Vulkan stack
+# `mouli-serve-gpu` needs, with the open drivers for AMD (radv), Intel (anv) and NVIDIA (NVK, on
+# nouveau). NVIDIA's proprietary driver is not included: it needs kernel modules and ships under
+# its own licence, so it would be a separate image.
+BR2_PACKAGE_LIBDRM=y
+BR2_PACKAGE_LIBDRM_AMDGPU=y
+BR2_PACKAGE_LIBDRM_INTEL=y
+BR2_PACKAGE_LIBDRM_NOUVEAU=y
+BR2_PACKAGE_MESA3D=y
+BR2_PACKAGE_MESA3D_LLVM=y
+BR2_PACKAGE_MESA3D_VULKAN_DRIVER_AMD=y
+BR2_PACKAGE_MESA3D_VULKAN_DRIVER_INTEL=y
+BR2_PACKAGE_MESA3D_VULKAN_DRIVER_NOUVEAU=y
+BR2_PACKAGE_VULKAN_HEADERS=y
+BR2_PACKAGE_VULKAN_LOADER=y
+# Firmware the GPU drivers load (built-in drivers read it from /lib/firmware once the root
+# filesystem is up).
+BR2_PACKAGE_LINUX_FIRMWARE_AMDGPU=y
+BR2_PACKAGE_LINUX_FIRMWARE_I915=y
+BR2_PACKAGE_LINUX_FIRMWARE_NVIDIA_GSP=y
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_MOULI_PATH)/board/mouli/linux-mouli.fragment $(BR2_EXTERNAL_MOULI_PATH)/board/mouli/linux-mouli-gpu.fragment"

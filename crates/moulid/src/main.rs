@@ -696,11 +696,48 @@ fn main() -> ExitCode {
             }
         }
     }
+    if cmdline_has(&system::kernel_cmdline(), "mouli.role=server") {
+        return server_role(pid1, store.as_ref());
+    }
     if args.selftest {
         selftest(&args, &plan, pid1, store.as_ref())
     } else {
         interactive(&args, &plan, pid1, store.as_ref())
     }
+}
+
+/// `mouli.role=server`: run the server programs headless and keep them running (see
+/// `moulid::server_role`). Stops on a stop signal and powers off when PID 1.
+fn server_role(pid1: bool, store: Option<&Store>) -> ExitCode {
+    let Some(store) = store else {
+        say("MOULI server: no data partition (a filesystem labelled MOULI-DATA); the server role keeps its keys, models and settings there");
+        return finish(pid1, 1);
+    };
+    let (services, notes) = moulid::server_role::services(store.root(), Path::new("/usr/bin"));
+    for n in &notes {
+        say(&format!("MOULI server: {n}"));
+    }
+    say(&format!(
+        "MOULI server: running {} service(s): {}",
+        services.len(),
+        services
+            .iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stopped);
+    let _ = moulid::shutdown::on_stop_signal(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    moulid::server_role::supervise(
+        services,
+        &mut || stopped.load(std::sync::atomic::Ordering::SeqCst),
+        &mut |l| say(l),
+        Duration::from_secs(1),
+    );
+    finish(pid1, 0)
 }
 
 #[cfg(test)]

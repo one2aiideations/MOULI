@@ -6,6 +6,8 @@ built by `os/build.sh`); Buildroot builds the kernel, libc and llama.cpp. On boo
 context size, starts `llama-server` on 127.0.0.1, prints `MOULI ready` and offers a chat on the
 console. With `mouli.selftest=1` it sends one prompt, prints the reply and powers off; CI uses this.
 
+**Server role.** With `mouli.role=server` on the kernel command line, `moulid` runs no chat or screen UI: once the network is up and the `MOULI-DATA` partition is mounted it keeps the server programs running (restarting any that stop, 1 to 30 seconds apart) and powers off on a stop signal. It reads everything from `server/` on the data partition: `keys` (API keys; without it nothing listens on the network), `mouli-serve.conf` (optional), `secret` (shared secret, 16+ characters, for stages, seeds and the mesh) and optional `stage.args`, `seed.args`, `mesh.args` (one argument per line, for `mouli-serve stage`, `mouli-serve seed` and `mouli-meshd run`; a file that exists starts that service). Models are read from `models/`. The API listens on `0.0.0.0:8080`: put HTTPS in front of it (see `crates/mouli-serve/deploy/Caddyfile.example`) if it is reachable from outside. This role is only unit-tested so far (the service list and the restart logic); it has not been booted yet.
+
 With `mouli.engine=mouli` on the kernel command line, moulid starts MOULI's own server (`/usr/bin/mouli-serve`, no key, 127.0.0.1 only) instead of `llama-server`, and prints `MOULI engine: mouli-serve`. CI boots the tiny test model that way too. llama.cpp stays the default until the own engine is as fast.
 
 ## Put it on a USB stick and boot a PC
