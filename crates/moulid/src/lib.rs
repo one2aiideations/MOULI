@@ -46,6 +46,7 @@ pub mod layout;
 pub mod lineedit;
 pub mod models;
 pub mod persist;
+pub mod reaper;
 pub mod reply;
 pub mod server_role;
 #[cfg(target_os = "linux")]

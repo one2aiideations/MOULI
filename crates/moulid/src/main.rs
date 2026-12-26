@@ -72,16 +72,18 @@ fn start_server(a: &Args, model: &Path, plan: &Plan, pid1: bool) -> std::io::Res
     let log = std::fs::File::create(log_path(pid1))?;
     if is_mouli_serve(&a.server) {
         // Only this computer can reach it, and no key is needed: the console is the one client.
-        return Command::new(&a.server)
+        let mut command = Command::new(&a.server);
+        command
             .arg("serve")
             .arg("--models")
             .arg(single_model_dir(model)?)
             .args(["--no-auth", "--bind", &format!("127.0.0.1:{}", a.port)])
             .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn();
+            .stderr(Stdio::from(log));
+        return mouli_utility::child::spawn(&mut command);
     }
-    Command::new(&a.server)
+    let mut command = Command::new(&a.server);
+    command
         .args(["-m"])
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &a.port.to_string()])
@@ -93,8 +95,8 @@ fn start_server(a: &Args, model: &Path, plan: &Plan, pid1: bool) -> std::io::Res
             "--no-webui",
         ])
         .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()
+        .stderr(Stdio::from(log));
+    mouli_utility::child::spawn(&mut command)
 }
 
 fn wait_healthy(port: u16, child: &mut Child, seconds: u32) -> bool {
@@ -610,6 +612,12 @@ fn main() -> ExitCode {
     if pid1 {
         for w in system::early_setup() {
             say(&format!("moulid: {w}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = moulid::reaper::start() {
+            say(&format!(
+                "moulid: cannot clear away finished processes: {e}"
+            ));
         }
     }
     if cmdline_has(&system::kernel_cmdline(), "mouli.selftest=1") {

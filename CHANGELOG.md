@@ -5,6 +5,10 @@ Numbers in brackets are pull requests.
 
 ## Unreleased
 
+### Init (`moulid`)
+- Programs that `moulid` starts (model server, server-role services, network daemons, store apps) no longer inherit SIGTERM and SIGHUP blocked, so they can be asked to stop.
+- As PID 1, `moulid` now clears away finished processes that nobody waits for (they stayed in the process table until power off).
+
 ### Studio suite
 - A Project screen (F18): tasks listed under their kanban column with the critical path starred, a line to add a task (`+ name` makes a project), Up/Down to choose, Left/Right to move a task between columns, PgUp/PgDn to change project. Every change goes through the governed `project.*` capabilities. Like Sheet, Studio and Player it is in the code but moved out of this desktop version.
 - Projects are kept with the other application data: `project.json` is saved atomically beside `sheet.mouli` and `document.docx`, loaded back with checks (too large, a dependency into another project, or a loop of dependencies is refused and nothing is half-loaded), and the device saves it when it changes. The Project application is part of `register`, and the Catalog's Project entry owns `project.*`.

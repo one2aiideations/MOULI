@@ -196,11 +196,9 @@ pub fn supervise(
             if Instant::now() < r.next {
                 continue;
             }
-            match Command::new(&r.service.program)
-                .args(&r.service.args)
-                .stdin(Stdio::null())
-                .spawn()
-            {
+            let mut command = Command::new(&r.service.program);
+            command.args(&r.service.args).stdin(Stdio::null());
+            match mouli_utility::child::spawn(&mut command) {
                 Ok(c) => {
                     say(&format!(
                         "MOULI server: {} started (pid {})",

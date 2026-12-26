@@ -103,7 +103,7 @@ pub fn run(root: &Path, args: &[String]) -> String {
     if let Err(e) = mouli_sandbox::confine(&policy) {
         return format!("{id}: not started without its sandbox: {e}");
     }
-    exec(&plan, rest)
+    mouli_utility::child::with_stop_signals(|| exec(&plan, rest))
 }
 
 #[cfg(unix)]
