@@ -333,7 +333,7 @@ pub fn subresources(html: &str, base: &str) -> (Vec<String>, Vec<String>) {
             if let Some(a) = dom
                 .attr(n, "href")
                 .and_then(|h| resolve(base, h))
-                .filter(&allowed)
+                .filter(allowed)
             {
                 let u = a.without_fragment();
                 if !css.contains(&u) && css.len() < MAX_SUBRESOURCES {
@@ -346,7 +346,7 @@ pub fn subresources(html: &str, base: &str) -> (Vec<String>, Vec<String>) {
         if let Some(a) = dom
             .attr(n, "src")
             .and_then(|h| resolve(base, h))
-            .filter(&allowed)
+            .filter(allowed)
         {
             let u = a.without_fragment();
             if !js.contains(&u) && js.len() < MAX_SUBRESOURCES {
