@@ -15,6 +15,9 @@ User=mouli-serve
 Group=mouli-serve
 StateDirectory=mouli-serve
 StateDirectoryMode=0700
+# Keeps the C library's allocator to two memory pools. Without it memory grew about 1.5 MB a minute
+# under constant load (943 to 1211 MB in 3 hours); with it, flat for 25 minutes of the same load.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/mouli-serve serve \
   --models /var/lib/mouli-serve/models \
   --keys /etc/mouli-serve/keys \

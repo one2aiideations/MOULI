@@ -436,6 +436,13 @@ pub enum Ev {
     WifiScanned(Result<Vec<mouli_screen::screens::WifiRow>, String>),
     /// Joining a Wi-Fi network finished: a summary of the link, or why not.
     WifiJoined(Result<String, String>),
+    /// The app store finished: what it did (may be empty) and the list as it is now.
+    Store {
+        /// What the command said.
+        note: String,
+        /// The apps on the list, or why it could not be read.
+        list: Result<Vec<mouli_screen::screens::StoreRow>, String>,
+    },
     /// The system asked the desktop to stop (SIGTERM or SIGHUP).
     Terminate,
     /// The browser finished loading an address (or failed).
@@ -997,6 +1004,33 @@ fn wifi_join_network(
         }
     }
     Ok(text)
+}
+
+/// Runs one app store command (none: only reads the list), then reads the list again, away from
+/// the screen's thread.
+fn spawn_store(tx: &Sender<Ev>, root: Option<PathBuf>, args: String) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let now = i64::try_from(unix_now()).unwrap_or(0);
+        let event = match crate::fetch::HttpFetcher::system() {
+            Ok(f) => {
+                let note = if args.is_empty() {
+                    String::new()
+                } else {
+                    crate::store::command(&f, root.as_deref(), now, &args)
+                };
+                Ev::Store {
+                    note,
+                    list: crate::store::rows(&f, root.as_deref(), now),
+                }
+            }
+            Err(e) => Ev::Store {
+                note: String::new(),
+                list: Err(format!("The app store could not be reached: {e}.")),
+            },
+        };
+        let _ = tx.send(event);
+    });
 }
 
 /// Scans on its own thread so the desktop stays alive (a scan takes seconds).
@@ -1890,6 +1924,10 @@ where
                     Action::None
                 }
                 Ev::Terminate => return Ok(End::Quit),
+                Ev::Store { note, list } => {
+                    device.shell.store.loaded(note, list);
+                    Action::None
+                }
                 Ev::WifiScanned(result) => {
                     device.shell.wifi.scanned(result);
                     Action::None
@@ -1922,6 +1960,15 @@ where
                     if tab == Tab::Wifi && device.shell.wifi.wants_first_scan() {
                         spawn_wifi_scan(&tx);
                     }
+                    if tab == Tab::Store && device.shell.store.wants_first_load() {
+                        spawn_store(&tx, data_root.clone(), String::new());
+                    }
+                }
+                Action::Store(args) => {
+                    if !args.is_empty() {
+                        device.record_event("apps", &args, "started");
+                    }
+                    spawn_store(&tx, data_root.clone(), args);
                 }
                 Action::Wifi => {
                     desktop.open(&mut device.shell, Tab::Wifi);
@@ -1992,6 +2039,36 @@ where
                                 "mouli",
                             ),
                             Err(e) => format!("Update check failed: {e}."),
+                        };
+                        let _ = tx.send(Ev::NewInput(note));
+                    });
+                }
+                Action::Send(text)
+                    if text.trim_start() == "/apps" || text.trim_start().starts_with("/apps ") =>
+                {
+                    // The app store (set up in apps/store.conf and apps/trust.keys on the data
+                    // disk): list, install, update, run in a sandbox, roll back, remove.
+                    device.shell.chat.push(Role::User, &text);
+                    let args = text.trim_start()["/apps".len()..].trim().to_string();
+                    device.record_event(
+                        "apps",
+                        if args.is_empty() { "-" } else { &args },
+                        "started",
+                    );
+                    device
+                        .shell
+                        .chat
+                        .push(Role::Notice, "Asking the app store...");
+                    let (tx, root) = (tx.clone(), data_root.clone());
+                    std::thread::spawn(move || {
+                        let note = match crate::fetch::HttpFetcher::system() {
+                            Ok(f) => crate::store::command(
+                                &f,
+                                root.as_deref(),
+                                i64::try_from(unix_now()).unwrap_or(0),
+                                &args,
+                            ),
+                            Err(e) => format!("The app store could not be reached: {e}."),
                         };
                         let _ = tx.send(Ev::NewInput(note));
                     });

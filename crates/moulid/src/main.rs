@@ -72,16 +72,18 @@ fn start_server(a: &Args, model: &Path, plan: &Plan, pid1: bool) -> std::io::Res
     let log = std::fs::File::create(log_path(pid1))?;
     if is_mouli_serve(&a.server) {
         // Only this computer can reach it, and no key is needed: the console is the one client.
-        return Command::new(&a.server)
+        let mut command = Command::new(&a.server);
+        command
             .arg("serve")
             .arg("--models")
             .arg(single_model_dir(model)?)
             .args(["--no-auth", "--bind", &format!("127.0.0.1:{}", a.port)])
             .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn();
+            .stderr(Stdio::from(log));
+        return mouli_utility::child::spawn(&mut command);
     }
-    Command::new(&a.server)
+    let mut command = Command::new(&a.server);
+    command
         .args(["-m"])
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &a.port.to_string()])
@@ -93,8 +95,8 @@ fn start_server(a: &Args, model: &Path, plan: &Plan, pid1: bool) -> std::io::Res
             "--no-webui",
         ])
         .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()
+        .stderr(Stdio::from(log));
+    mouli_utility::child::spawn(&mut command)
 }
 
 fn wait_healthy(port: u16, child: &mut Child, seconds: u32) -> bool {
@@ -585,6 +587,17 @@ fn open_store(pid1: bool) -> Option<Store> {
 }
 
 fn main() -> ExitCode {
+    // `moulid app-run [--root DIR] ID ARGS...` becomes a store app in its sandbox; it must be
+    // the first thing done, while this process has one thread and no signals blocked.
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("app-run") {
+        let (root, rest) = match all.get(1).map(String::as_str) {
+            Some("--root") if all.len() > 2 => (PathBuf::from(&all[2]), &all[3..]),
+            _ => (PathBuf::from(mouli_update::apps::APPS_DIR), &all[1..]),
+        };
+        eprintln!("moulid app-run: {}", moulid::apprun::run(&root, rest));
+        return ExitCode::from(126);
+    }
     // Before any thread exists, so SIGTERM and SIGHUP can be handled instead of killing us.
     #[cfg(target_os = "linux")]
     let _ = moulid::shutdown::block_stop_signals();
@@ -599,6 +612,12 @@ fn main() -> ExitCode {
     if pid1 {
         for w in system::early_setup() {
             say(&format!("moulid: {w}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = moulid::reaper::start() {
+            say(&format!(
+                "moulid: cannot clear away finished processes: {e}"
+            ));
         }
     }
     if cmdline_has(&system::kernel_cmdline(), "mouli.selftest=1") {
@@ -696,11 +715,48 @@ fn main() -> ExitCode {
             }
         }
     }
+    if cmdline_has(&system::kernel_cmdline(), "mouli.role=server") {
+        return server_role(pid1, store.as_ref());
+    }
     if args.selftest {
         selftest(&args, &plan, pid1, store.as_ref())
     } else {
         interactive(&args, &plan, pid1, store.as_ref())
     }
+}
+
+/// `mouli.role=server`: run the server programs headless and keep them running (see
+/// `moulid::server_role`). Stops on a stop signal and powers off when PID 1.
+fn server_role(pid1: bool, store: Option<&Store>) -> ExitCode {
+    let Some(store) = store else {
+        say("MOULI server: no data partition (a filesystem labelled MOULI-DATA); the server role keeps its keys, models and settings there");
+        return finish(pid1, 1);
+    };
+    let (services, notes) = moulid::server_role::services(store.root(), Path::new("/usr/bin"));
+    for n in &notes {
+        say(&format!("MOULI server: {n}"));
+    }
+    say(&format!(
+        "MOULI server: running {} service(s): {}",
+        services.len(),
+        services
+            .iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stopped);
+    let _ = moulid::shutdown::on_stop_signal(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    moulid::server_role::supervise(
+        services,
+        &mut || stopped.load(std::sync::atomic::Ordering::SeqCst),
+        &mut |l| say(l),
+        Duration::from_secs(1),
+    );
+    finish(pid1, 0)
 }
 
 #[cfg(test)]

@@ -660,6 +660,7 @@ impl<B: Backend> Device<B> {
             | Action::HardwareInfo
             | Action::Setting { .. }
             | Action::WifiScan
+            | Action::Store(_)
             | Action::WifiJoin { .. }) => Outcome::Host(other),
         }
     }

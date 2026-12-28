@@ -13,6 +13,81 @@
 //! replace, so the logic is tested with fake `/sys`, `/proc` and commands.
 //! Moved here from `moulid` and `mouli-hw`; behaviour and tests are unchanged.
 
+pub mod child {
+    //! Starting programs from a process that has its stop signals blocked (`moulid` reads them
+    //! from a signal descriptor). A program inherits the signal mask of the thread that starts
+    //! it, so without this nothing started that way could be asked to stop.
+
+    use std::process::{Child, Command};
+
+    /// Starts `command` with SIGTERM and SIGHUP unblocked; the calling thread's own mask is
+    /// put back.
+    ///
+    /// # Errors
+    /// The program cannot be started.
+    pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+        with_stop_signals(|| command.spawn())
+    }
+
+    /// Runs `start` (which starts or becomes another program) with SIGTERM and SIGHUP unblocked.
+    pub fn with_stop_signals<T>(start: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::signal::{SigSet, Signal};
+            let mut stop = SigSet::empty();
+            stop.add(Signal::SIGTERM);
+            stop.add(Signal::SIGHUP);
+            // Failing to change the mask only leaves it as it was.
+            let before = SigSet::thread_get_mask().ok();
+            let _ = stop.thread_unblock();
+            let out = start();
+            if let Some(before) = before {
+                let _ = before.thread_set_mask();
+            }
+            out
+        }
+        #[cfg(not(target_os = "linux"))]
+        start()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::*;
+        use nix::sys::signal::{SigSet, Signal};
+        use std::process::Stdio;
+
+        /// Whether SIGHUP (bit 0) or SIGTERM (bit 14) is in a `SigBlk:` line.
+        fn blocked(status: &[u8]) -> bool {
+            let text = String::from_utf8_lossy(status);
+            let mask = text.split_whitespace().nth(1).unwrap();
+            u64::from_str_radix(mask, 16).unwrap() & 0x4001 != 0
+        }
+
+        fn mask_of_child(start: fn(&mut Command) -> std::io::Result<Child>) -> Vec<u8> {
+            let mut c = Command::new("grep");
+            c.args(["SigBlk", "/proc/self/status"])
+                .stdout(Stdio::piped());
+            start(&mut c).unwrap().wait_with_output().unwrap().stdout
+        }
+
+        #[test]
+        fn a_started_program_can_be_asked_to_stop_and_the_caller_stays_as_it_was() {
+            // The mask belongs to this thread, so other tests are not touched.
+            let mut stop = SigSet::empty();
+            stop.add(Signal::SIGTERM);
+            stop.add(Signal::SIGHUP);
+            stop.thread_block().unwrap();
+            assert!(
+                blocked(&mask_of_child(Command::spawn)),
+                "plain start inherits"
+            );
+            assert!(!blocked(&mask_of_child(spawn)));
+            let mine = SigSet::thread_get_mask().unwrap();
+            assert!(mine.contains(Signal::SIGTERM) && mine.contains(Signal::SIGHUP));
+        }
+    }
+}
+
 pub mod hw {
     //! Hardware probe and run plan for moulid.
     //!
@@ -574,11 +649,15 @@ pub mod net {
     }
 
     fn run(cmd: &str, args: &[&str]) -> Option<String> {
-        let out = Command::new(cmd)
+        let mut command = Command::new(cmd);
+        command
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = crate::child::spawn(&mut command)
+            .ok()?
+            .wait_with_output()
             .ok()?;
         out.status
             .success()
@@ -780,11 +859,16 @@ pub mod wifi {
 
     impl Runner for System {
         fn run(&mut self, cmd: &str, args: &[&str]) -> Option<String> {
-            let out = Command::new(cmd)
+            // Some of these stay running (`wpa_supplicant -B`).
+            let mut command = Command::new(cmd);
+            command
                 .args(args)
                 .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let out = crate::child::spawn(&mut command)
+                .ok()?
+                .wait_with_output()
                 .ok()?;
             out.status
                 .success()
@@ -2476,13 +2560,13 @@ pub mod bluetooth {
 
     impl Tools for crate::wifi::System {
         fn spawn(&mut self, cmd: &str, args: &[&str]) -> bool {
-            Command::new(cmd)
+            let mut command = Command::new(cmd);
+            command
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
+                .stderr(Stdio::null());
+            crate::child::spawn(&mut command).is_ok()
         }
     }
 

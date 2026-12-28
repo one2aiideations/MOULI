@@ -245,7 +245,8 @@ fn draw_icons(c: &mut Canvas, d: &Desktop) {
             | Some(Tab::Timer)
             | Some(Tab::Notes)
             | Some(Tab::Todo)
-            | Some(Tab::Project) => &CODE,
+            | Some(Tab::Project)
+            | Some(Tab::Store) => &CODE,
         };
         let selected = d.selected_icon == Some(i);
         let ix = r.x + (r.w - 32) / 2;

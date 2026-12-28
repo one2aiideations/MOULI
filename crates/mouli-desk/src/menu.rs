@@ -116,6 +116,7 @@ impl MenuBar {
                         item("About MOULI...", "", Command::About),
                         SEP,
                         item("Apps...", "F13", Command::Open(Tab::Apps)),
+                        item("App store...", "F19", Command::Open(Tab::Store)),
                         item("Calculator", "F14", Command::Open(Tab::Calculator)),
                         item("Timer", "F15", Command::Open(Tab::Timer)),
                         item("Notes", "F16", Command::Open(Tab::Notes)),

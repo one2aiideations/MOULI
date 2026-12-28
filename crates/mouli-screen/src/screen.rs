@@ -102,6 +102,8 @@ pub enum Action {
         /// The value chosen.
         value: String,
     },
+    /// Do this with the app store (the words of an `/apps` command; empty only reads the list).
+    Store(String),
     /// Look for Wi-Fi networks.
     WifiScan,
     /// Join a Wi-Fi network (the host does it and reports back).
@@ -188,11 +190,13 @@ pub enum Tab {
     Todo,
     /// Projects and their tasks.
     Project,
+    /// Apps that can be installed.
+    Store,
 }
 
 impl Tab {
     /// All tabs in display order.
-    pub const ALL: [Tab; 21] = [
+    pub const ALL: [Tab; 22] = [
         Tab::Chat,
         Tab::Models,
         Tab::Approvals,
@@ -214,6 +218,7 @@ impl Tab {
         Tab::Notes,
         Tab::Todo,
         Tab::Project,
+        Tab::Store,
     ];
 
     /// The name shown in the tab bar.
@@ -240,6 +245,7 @@ impl Tab {
             Tab::Notes => "Notes",
             Tab::Todo => "To-do",
             Tab::Project => "Project",
+            Tab::Store => "Store",
         }
     }
 
@@ -255,6 +261,7 @@ impl Tab {
             Tab::Notes => Key::F(16),
             Tab::Todo => Key::F(17),
             Tab::Project => Key::F(18),
+            Tab::Store => Key::F(19),
             t => Key::F(t as u8 + 1),
         }
     }
@@ -271,6 +278,7 @@ impl Tab {
             Tab::Notes => "F16".into(),
             Tab::Todo => "F17".into(),
             Tab::Project => "F18".into(),
+            Tab::Store => "F19".into(),
             t => format!("F{}", t as u8 + 1),
         }
     }
@@ -366,9 +374,11 @@ mod tests {
         assert_eq!(Tab::Chat.key(), Key::F(1));
         assert_eq!(Tab::Review.key(), Key::F(6));
         assert_eq!(Tab::Studio.key(), Key::F(8));
-        assert_eq!(Tab::ALL.len(), 21);
+        assert_eq!(Tab::ALL.len(), 22);
         assert_eq!(Tab::Project.key(), Key::F(18));
         assert_eq!(Tab::Project.key_name(), "F18");
+        assert_eq!(Tab::Store.key(), Key::F(19));
+        assert_eq!(Tab::Store.key_name(), "F19");
         assert_eq!(Tab::Apps.key(), Key::F(13));
         assert_eq!(Tab::Wifi.key(), Key::Ctrl('e'));
         assert_eq!(Tab::Settings.key(), Key::Ctrl('o'));
@@ -403,7 +413,8 @@ mod tests {
                 "Timer",
                 "Notes",
                 "To-do",
-                "Project"
+                "Project",
+                "Store"
             ]
         );
     }
